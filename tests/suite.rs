@@ -1306,3 +1306,70 @@ fn cli_version_flag() {
         );
     }
 }
+
+#[test]
+fn phase2_parallel_deflate_incompressible_stored_blocks_scales() {
+    let td = temp_dir("phase2-incomp");
+    // Build deterministic 24 MiB ~2%-compressed payload (97% LCG pseudo-random + 3% periodic markers),
+    // mimicking an already-compressed GeoTIFF wrapped in Deflate (`BTYPE=00` Stored + Dynamic blocks).
+    let total_size = 24 * 1024 * 1024;
+    let mut data = Vec::with_capacity(total_size);
+    let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+    let marker = [0x00u8, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+    while data.len() < total_size {
+        let rand_end = (data.len() + 32_000).min(total_size);
+        while data.len() < rand_end {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bytes = state.to_le_bytes();
+            let take = (rand_end - data.len()).min(8);
+            data.extend_from_slice(&bytes[..take]);
+        }
+        let mark_end = (data.len() + 800).min(total_size);
+        let mut mi = 0usize;
+        while data.len() < mark_end {
+            data.push(marker[mi & 7]);
+            mi += 1;
+        }
+    }
+
+    let z = td.join("incomp.zip");
+    fs::write(
+        &z,
+        build_zip(&[ZipEntrySpec::deflated("fake_geotiff.tif", &data)], b""),
+    )
+    .unwrap();
+
+    let o_par = ExtractOptions {
+        threads: Some(4),
+        whole_buffer_cap: 0,
+        parallel_deflate: true,
+        parallel_deflate_min_comp: 64 * 1024,
+        ..Default::default()
+    };
+    let d_out = td.join("out");
+    let st = run(&z, &d_out, &o_par, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st.files, 1);
+    assert!(
+        st.workers_used >= 2,
+        "expected parallel waves on 2%-compressed Stored+Dynamic stream, got workers_used={}",
+        st.workers_used
+    );
+    assert_eq!(fs::read(d_out.join("fake_geotiff.tif")).unwrap(), data);
+
+    // Verify `-t` mode also executes parallel waves.
+    let o_test = ExtractOptions {
+        verify_only: true,
+        ..o_par
+    };
+    let st_t = run(&z, &td.join("unused"), &o_test, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st_t.files, 1);
+    assert!(
+        st_t.workers_used >= 2,
+        "expected parallel waves in -t mode, got workers_used={}",
+        st_t.workers_used
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}

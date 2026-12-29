@@ -1,6 +1,7 @@
+use std::io::{IsTerminal, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::codec::{
@@ -45,6 +46,13 @@ impl Default for SchedMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressMode {
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     pub overwrite: bool,
@@ -63,6 +71,7 @@ pub struct ExtractOptions {
     pub parallel_deflate: bool,
     pub parallel_deflate_min_comp: u64,
     pub parallel_deflate_max_ratio: u64,
+    pub progress: ProgressMode,
 }
 
 impl Default for ExtractOptions {
@@ -87,6 +96,145 @@ impl Default for ExtractOptions {
             parallel_deflate: true,
             parallel_deflate_min_comp: DEFAULT_PARALLEL_DEFLATE_MIN_COMP,
             parallel_deflate_max_ratio: DEFAULT_PARALLEL_DEFLATE_MAX_RATIO,
+            progress: ProgressMode::Auto,
+        }
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    }
+}
+
+fn write_progress_line(done: u64, total: u64, elapsed: Duration) {
+    let secs = elapsed.as_secs_f64();
+    let pct = if total > 0 {
+        (done as f64 * 100.0 / total as f64).min(100.0)
+    } else {
+        100.0
+    };
+    let mib_s = if secs > 0.0 {
+        (done as f64 / (1024.0 * 1024.0)) / secs
+    } else {
+        0.0
+    };
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(
+        stderr,
+        "\r{pct:5.1}%  {} / {}  {mib_s:.1} MiB/s  {secs:.1}s\x1b[K",
+        format_bytes_human(done),
+        format_bytes_human(total),
+    );
+    let _ = stderr.flush();
+}
+
+fn clear_progress_line() {
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(stderr, "\r\x1b[K");
+    let _ = stderr.flush();
+}
+
+/// Lightweight background stderr progress reporter for multi-threaded runs.
+/// Silent for the first 500 ms; updates every 100 ms; clears the line on Drop if printed.
+struct ProgressReporter {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressReporter {
+    fn start(done: Arc<AtomicU64>, total: u64, t0: Instant) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut printed = false;
+            let delay = Duration::from_millis(500);
+            let tick = Duration::from_millis(100);
+            let (mu, cv) = &*stop_bg;
+            let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if *guard {
+                    break;
+                }
+                let elapsed = t0.elapsed();
+                let wait = if elapsed < delay { delay - elapsed } else { tick };
+                let (g, _) = cv
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+                if *guard {
+                    break;
+                }
+                if t0.elapsed() >= delay {
+                    write_progress_line(done.load(Ordering::Relaxed), total, t0.elapsed());
+                    printed = true;
+                }
+            }
+            drop(guard);
+            if printed {
+                clear_progress_line();
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ProgressReporter {
+    fn drop(&mut self) {
+        let (mu, cv) = &*self.stop;
+        *mu.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Strictly single-threaded inline throttled progress printer (for `-j 1`).
+pub(crate) struct InlineProgress {
+    t0: Instant,
+    last_print: Option<Instant>,
+    total: u64,
+    done: u64,
+}
+
+impl InlineProgress {
+    fn new(t0: Instant, total: u64) -> Self {
+        Self {
+            t0,
+            last_print: None,
+            total,
+            done: 0,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, bytes: u64) {
+        self.done = self.done.saturating_add(bytes);
+        let now = Instant::now();
+        if now.duration_since(self.t0) < Duration::from_millis(500) {
+            return;
+        }
+        if self
+            .last_print
+            .is_some_and(|lp| now.duration_since(lp) < Duration::from_millis(100))
+        {
+            return;
+        }
+        write_progress_line(self.done, self.total, now.duration_since(self.t0));
+        self.last_print = Some(now);
+    }
+
+    fn finish(self) {
+        if self.last_print.is_some() {
+            clear_progress_line();
         }
     }
 }
@@ -253,6 +401,21 @@ pub fn run(
         0
     };
 
+    let show_progress = plan.total_uncomp_bytes > 0
+        && match opts.progress {
+            ProgressMode::Always => true,
+            ProgressMode::Never => false,
+            ProgressMode::Auto => std::io::stderr().is_terminal(),
+        };
+    let live_progress = if show_progress && opts.threads != Some(1) {
+        Some(Arc::new(AtomicU64::new(0)))
+    } else {
+        None
+    };
+    let _reporter = live_progress
+        .as_ref()
+        .map(|p| ProgressReporter::start(Arc::clone(p), plan.total_uncomp_bytes, t0));
+
     if workers <= 1 {
         let mut ws = WorkerState::new(
             &archive,
@@ -260,15 +423,24 @@ pub fn run(
             mem_plan.stream_in_each,
             mem_plan.stream_out_each,
         )?;
+        let mut inline_prog = if show_progress && opts.threads == Some(1) {
+            Some(InlineProgress::new(t0, plan.total_uncomp_bytes))
+        } else {
+            None
+        };
         for &idx in plan
             .large_queue
             .iter()
             .chain(plan.dir_queues.iter().flat_map(|q| q.iter()))
         {
             if cancel.load(Ordering::Relaxed) {
+                if let Some(ip) = inline_prog.take() {
+                    ip.finish();
+                }
                 return Err(UnzippyError::runtime("cancelled"));
             }
-            process_entry(
+            let prev_bytes = ws.bytes_done;
+            let res = process_entry(
                 &archive,
                 &plan,
                 &plan.entries[idx],
@@ -279,8 +451,25 @@ pub fn run(
                 opts,
                 &pool,
                 &cancel,
+                live_progress.as_deref(),
+                inline_prog.as_mut(),
                 &mut ws,
-            )?;
+            );
+            if let Err(e) = res {
+                if let Some(ip) = inline_prog.take() {
+                    ip.finish();
+                }
+                return Err(e);
+            }
+            if let Some(p) = live_progress.as_deref()
+                && ws.bytes_done > prev_bytes
+                && plan.entries[idx].uncomp_size <= opts.whole_buffer_cap as u64
+            {
+                p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
+            }
+        }
+        if let Some(ip) = inline_prog.take() {
+            ip.finish();
         }
         stats.files = ws.files_done;
         stats.dirs_validated = ws.dirs_done;
@@ -320,6 +509,7 @@ pub fn run(
                 let dest_ref = dest_fs.as_ref();
                 let pool_ref = &pool;
                 let cancel_ref = &cancel;
+                let progress_ref = live_progress.as_deref();
                 let large_cur_ref = &large_cursor;
                 let next_dir_ref = &next_unclaimed_dir;
                 let dir_curs_ref = &dir_cursors;
@@ -362,6 +552,8 @@ pub fn run(
                             opts,
                             pool_ref,
                             cancel_ref,
+                            progress_ref,
+                            None,
                             &mut ws,
                         ) {
                             err_cb(e);
@@ -401,6 +593,8 @@ pub fn run(
                                 opts,
                                 pool_ref,
                                 cancel_ref,
+                                progress_ref,
+                                None,
                                 &mut ws,
                             ) {
                                 err_cb(e);
@@ -439,6 +633,8 @@ pub fn run(
                                     opts,
                                     pool_ref,
                                     cancel_ref,
+                                    progress_ref,
+                                    None,
                                     &mut ws,
                                 ) {
                                     err_cb(e);
@@ -496,6 +692,8 @@ pub(crate) fn process_entry(
     opts: &ExtractOptions,
     pool: &SharedBudgetPool,
     cancel: &AtomicBool,
+    live_progress: Option<&AtomicU64>,
+    mut inline_prog: Option<&mut InlineProgress>,
     ws: &mut WorkerState,
 ) -> Result<()> {
     // Explicit directory entry: read-time LFH + empty payload + CRC check (O7/O31).
@@ -654,6 +852,9 @@ pub(crate) fn process_entry(
         ws.whole_count += 1;
         ws.files_done += 1;
         ws.bytes_done += entry.uncomp_size;
+        if let Some(ip) = inline_prog.as_mut() {
+            ip.add(entry.uncomp_size);
+        }
         return Ok(());
     }
 
@@ -742,6 +943,9 @@ pub(crate) fn process_entry(
         ws.whole_count += 1;
         ws.files_done += 1;
         ws.bytes_done += entry.uncomp_size;
+        if let Some(ip) = inline_prog.as_mut() {
+            ip.add(entry.uncomp_size);
+        }
         return Ok(());
     }
 
@@ -781,6 +985,7 @@ pub(crate) fn process_entry(
                         false,
                         &entry.display_name,
                         cancel,
+                        live_progress,
                         |chunk| {
                             wrote_any.store(true, Ordering::Relaxed);
                             guard.write_all(chunk, &entry.display_name)
@@ -825,7 +1030,13 @@ pub(crate) fn process_entry(
                             chunks,
                             &entry.display_name,
                             cancel,
-                            |chunk| guard.write_all(chunk, &entry.display_name),
+                            |chunk| {
+                                guard.write_all(chunk, &entry.display_name)?;
+                                if let Some(p) = live_progress {
+                                    p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                                }
+                                Ok(())
+                            },
                         ),
                         METHOD_STORED => stream_stored_entry_overlapped(
                             &ws.reader,
@@ -835,7 +1046,13 @@ pub(crate) fn process_entry(
                             chunks,
                             &entry.display_name,
                             cancel,
-                            |chunk| guard.write_all(chunk, &entry.display_name),
+                            |chunk| {
+                                guard.write_all(chunk, &entry.display_name)?;
+                                if let Some(p) = live_progress {
+                                    p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                                }
+                                Ok(())
+                            },
                         ),
                         METHOD_ZSTD => {
                             let zdec = match ws.zstd_dec.as_mut() {
@@ -856,7 +1073,13 @@ pub(crate) fn process_entry(
                                 chunks,
                                 &entry.display_name,
                                 cancel,
-                                |chunk| guard.write_all(chunk, &entry.display_name),
+                                |chunk| {
+                                    guard.write_all(chunk, &entry.display_name)?;
+                                    if let Some(p) = live_progress {
+                                        p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                                    }
+                                    Ok(())
+                                },
                             )
                         }
                         _ => unreachable!(),
@@ -873,7 +1096,16 @@ pub(crate) fn process_entry(
                             &mut ws.stream_out,
                             &entry.display_name,
                             cancel,
-                            |chunk| guard.write_all(chunk, &entry.display_name),
+                            |chunk| {
+                                guard.write_all(chunk, &entry.display_name)?;
+                                if let Some(p) = live_progress {
+                                    p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                                }
+                                if let Some(ip) = inline_prog.as_mut() {
+                                    ip.add(chunk.len() as u64);
+                                }
+                                Ok(())
+                            },
                         ),
                         METHOD_STORED => stream_stored_entry(
                             &ws.reader,
@@ -883,7 +1115,16 @@ pub(crate) fn process_entry(
                             &mut ws.stream_out,
                             &entry.display_name,
                             cancel,
-                            |chunk| guard.write_all(chunk, &entry.display_name),
+                            |chunk| {
+                                guard.write_all(chunk, &entry.display_name)?;
+                                if let Some(p) = live_progress {
+                                    p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                                }
+                                if let Some(ip) = inline_prog.as_mut() {
+                                    ip.add(chunk.len() as u64);
+                                }
+                                Ok(())
+                            },
                         ),
                         METHOD_ZSTD => {
                             let zdec = match ws.zstd_dec.as_mut() {
@@ -904,7 +1145,16 @@ pub(crate) fn process_entry(
                                 &mut ws.stream_out,
                                 &entry.display_name,
                                 cancel,
-                                |chunk| guard.write_all(chunk, &entry.display_name),
+                                |chunk| {
+                                    guard.write_all(chunk, &entry.display_name)?;
+                                    if let Some(p) = live_progress {
+                                        p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                                    }
+                                    if let Some(ip) = inline_prog.as_mut() {
+                                        ip.add(chunk.len() as u64);
+                                    }
+                                    Ok(())
+                                },
                             )
                         }
                         _ => unreachable!(),
@@ -929,6 +1179,7 @@ pub(crate) fn process_entry(
                 true,
                 &entry.display_name,
                 cancel,
+                live_progress,
                 |_| Ok(()),
             )?;
             if let ParallelDeflateOutcome::Completed { workers_used } = res {
@@ -950,7 +1201,15 @@ pub(crate) fn process_entry(
                     &mut ws.stream_out,
                     &entry.display_name,
                     cancel,
-                    |_| Ok(()),
+                    |chunk| {
+                        if let Some(p) = live_progress {
+                            p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }
+                        if let Some(ip) = inline_prog.as_mut() {
+                            ip.add(chunk.len() as u64);
+                        }
+                        Ok(())
+                    },
                 )?,
                 METHOD_STORED => stream_stored_entry(
                     &ws.reader,
@@ -960,7 +1219,15 @@ pub(crate) fn process_entry(
                     &mut ws.stream_out,
                     &entry.display_name,
                     cancel,
-                    |_| Ok(()),
+                    |chunk| {
+                        if let Some(p) = live_progress {
+                            p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }
+                        if let Some(ip) = inline_prog.as_mut() {
+                            ip.add(chunk.len() as u64);
+                        }
+                        Ok(())
+                    },
                 )?,
                 METHOD_ZSTD => {
                     let zdec = match ws.zstd_dec.as_mut() {
@@ -981,7 +1248,15 @@ pub(crate) fn process_entry(
                         &mut ws.stream_out,
                         &entry.display_name,
                         cancel,
-                        |_| Ok(()),
+                        |chunk| {
+                            if let Some(p) = live_progress {
+                                p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            }
+                            if let Some(ip) = inline_prog.as_mut() {
+                                ip.add(chunk.len() as u64);
+                            }
+                            Ok(())
+                        },
                     )?
                 }
                 _ => unreachable!(),

@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use unzippy::error::{ExitCode, Result, UnzippyError};
-use unzippy::extract::{ExtractOptions, SchedMode, run};
+use unzippy::extract::{ExtractOptions, ProgressMode, SchedMode, run};
 use unzippy::plan::validate_default_dest_stem;
 
 static GLOBAL_CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -123,7 +123,7 @@ fn parse_args() -> Result<Option<CliArgs>> {
         match s.as_ref() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [-V] [--no-times] [--max-mem <SIZE>] [--max-index-mem <SIZE>] [--max-depth <N>] [--max-dirs <N>] [--max-output <SIZE>] [--stats]"
+                    "Usage: unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [-q] [--progress] [-V] [--no-times] [--max-mem <SIZE>] [--max-index-mem <SIZE>] [--max-depth <N>] [--max-dirs <N>] [--max-output <SIZE>] [--stats]"
                 );
                 return Ok(None);
             }
@@ -145,6 +145,8 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 opts.threads = Some(n);
             }
             "-t" | "--test" => opts.verify_only = true,
+            "-q" | "--quiet" => opts.progress = ProgressMode::Never,
+            "--progress" => opts.progress = ProgressMode::Always,
             "--no-times" => opts.restore_times = false,
             "--stats" => stats = true,
             "--max-mem" => {

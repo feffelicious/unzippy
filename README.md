@@ -25,7 +25,7 @@ Binary output: `target/release/unzippy.exe` (Windows) or `target/release/unzippy
 ## Usage
 
 ```text
-unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [-V] [--no-times]
+unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [-q] [--progress] [-V] [--no-times]
         [--max-mem <SIZE>] [--max-index-mem <SIZE>]
         [--max-depth <N>] [--max-dirs <N>] [--max-output <SIZE>]
         [--stats]
@@ -36,6 +36,8 @@ unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [-V] [--no-times]
 - **`-f`, `--overwrite`:** Atomically replace existing regular files via an exclusive sibling temp file (preserves external hard-link targets, handles read-only targets on NTFS, refuses symlinks/junctions/directories and input-archive self-overwrite).
 - **`-j <N>`:** Worker thread count (`0` or omitted = auto; `1` = strictly single-threaded serial mode with no helper writer threads).
 - **`-t`, `--test`:** Verify archive structure, DEFLATE/Zstd streams, sizes, and CRC-32 without writing to the destination filesystem.
+- **`-q`, `--quiet`:** Disable live progress output on `stderr`.
+- **`--progress`:** Force live progress output on `stderr` (default auto-enables on TTY after 500 ms).
 - **`-V`, `--version`:** Print version and exit.
 - **`--no-times`:** Skip restoring file modification times.
 - **`--max-mem <SIZE>`:** Cap total retained decoder/worker/pool/overlap buffer memory (default `clamp(25% RAM, 8 MiB, 512 MiB)`).
