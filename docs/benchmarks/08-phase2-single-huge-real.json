@@ -1,0 +1,106 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-29T18:41:05.223338+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7",
+    "cpu_count_logical": 16,
+    "windows_info": [
+      "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+      "33190932480",
+      "DefenderRT=True OnAccess=True",
+      "Excl=N/A: Must be an administrator to view exclusions"
+    ],
+    "tool_versions": {
+      "tar": "bsdtar 3.8.9 - libarchive 3.8.9 zlib/1.2.13.1-motley liblzma/5.8.3 bz2lib/1.0.8 libzstd/1.5.7 cng/2.0 libb2/bundled",
+      "7z": "7-Zip 26.05 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-10-21",
+      "unzip": "UnZip 6.00 of 20 April 2009, by Info-ZIP.  Maintained by C. Spieler.  Send",
+      "unzippy-j1": "E:\\Git\\unzippy\\target\\release\\unzippy.exe",
+      "unzippy-t": "E:\\Git\\unzippy\\target\\release\\unzippy.exe",
+      "unzippy": "E:\\Git\\unzippy\\target\\release\\unzippy.exe"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)"
+  },
+  "results": {
+    "single-huge-real": {
+      "tar": {
+        "n": 5,
+        "median_s": 0.9306816000025719,
+        "min_s": 0.9213497000746429,
+        "max_s": 0.9417451999615878,
+        "mad_s": 0.001792500028386712,
+        "rel_sigma": 0.0028554991761723827,
+        "noise": 0.0016004867264806505,
+        "mib_s": 1100.2688782040714,
+        "files_s": 1.0744813263711634,
+        "peak_rss_max": 6266880,
+        "verified": true
+      },
+      "7z": {
+        "n": 5,
+        "median_s": 1.8630618000170216,
+        "min_s": 1.8495782999088988,
+        "max_s": 1.8856084999861196,
+        "mad_s": 0.00640800001565367,
+        "rel_sigma": 0.005099401868001013,
+        "noise": 0.0028581780274460687,
+        "mib_s": 549.6328677828317,
+        "files_s": 0.5367508474441716,
+        "peak_rss_max": 8859648,
+        "verified": true
+      },
+      "unzip": {
+        "n": 5,
+        "median_s": 3.0075740999309346,
+        "min_s": 2.995624899980612,
+        "max_s": 3.018839000025764,
+        "mad_s": 0.007863699924200773,
+        "rel_sigma": 0.0038764536201744107,
+        "noise": 0.002172724340695964,
+        "mib_s": 340.4737392915822,
+        "files_s": 0.33249388602693575,
+        "peak_rss_max": 8851456,
+        "verified": true
+      },
+      "unzippy-j1": {
+        "n": 5,
+        "median_s": 0.9211685999762267,
+        "min_s": 0.9172585000051185,
+        "max_s": 0.9433191999560222,
+        "mad_s": 0.0039100999711081386,
+        "rel_sigma": 0.006293217351649347,
+        "noise": 0.0035273030096522945,
+        "mib_s": 1111.6314646704493,
+        "files_s": 1.0855776022172356,
+        "peak_rss_max": 5267456,
+        "verified": true
+      },
+      "unzippy-t": {
+        "n": 5,
+        "median_s": 0.216548900003545,
+        "min_s": 0.202925999998115,
+        "max_s": 0.24649500008672476,
+        "mad_s": 0.013622900005429983,
+        "rel_sigma": 0.09326905630885152,
+        "noise": 0.05227663445303044,
+        "mib_s": 4728.72408949312,
+        "files_s": 4.617894618645625,
+        "peak_rss_max": 247062528,
+        "verified": false
+      },
+      "unzippy": {
+        "n": 5,
+        "median_s": 0.40319890005048364,
+        "min_s": 0.39470059995073825,
+        "max_s": 0.4208289999514818,
+        "mad_s": 0.006299000000581145,
+        "rel_sigma": 0.023162011105913986,
+        "noise": 0.01298214044078395,
+        "mib_s": 2539.689468080858,
+        "files_s": 2.480165496172713,
+        "peak_rss_max": 310124544,
+        "verified": true
+      }
+    }
+  }
+}

@@ -93,7 +93,7 @@ def discover_tools() -> dict[str, dict[str, object]]:
     if ripunzip:
         tools["ripunzip"] = {
             "exe": ripunzip,
-            "cmd": lambda exe, arc, dest: [exe, "file", str(arc), "-d", str(dest)],
+            "cmd": lambda exe, arc, dest: [exe, "-q", "unzip-file", "-d", str(dest), str(arc)],
             "writes": True,
         }
     unzippy_exe = _find_exe(
@@ -288,6 +288,14 @@ def _collect_env(tools: dict[str, dict[str, object]], tool_names: list[str]) -> 
             elif t == "unzip":
                 r = subprocess.run([exe, "-v"], capture_output=True, text=True)
                 versions[t] = r.stdout.splitlines()[0].strip() if r.stdout else ""
+            elif t == "ripunzip":
+                r = subprocess.run([exe, "--version"], capture_output=True, text=True)
+                out = (r.stdout or r.stderr or "").strip()
+                versions[t] = out.splitlines()[0].strip() if out else exe
+            elif t.startswith("unzippy"):
+                r = subprocess.run([exe, "--version"], capture_output=True, text=True)
+                out = (r.stdout or "").strip()
+                versions[t] = out.splitlines()[0].strip() if r.returncode == 0 and out else exe
             else:
                 versions[t] = exe
         except Exception as exc:

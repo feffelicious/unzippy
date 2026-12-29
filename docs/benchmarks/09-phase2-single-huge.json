@@ -1,0 +1,50 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-29T18:42:05.765073+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7",
+    "cpu_count_logical": 16,
+    "windows_info": [
+      "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+      "33190932480",
+      "DefenderRT=True OnAccess=True",
+      "Excl=N/A: Must be an administrator to view exclusions"
+    ],
+    "tool_versions": {
+      "unzippy": "E:\\Git\\unzippy\\target\\release\\unzippy.exe",
+      "unzippy-t": "E:\\Git\\unzippy\\target\\release\\unzippy.exe"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)"
+  },
+  "results": {
+    "single-huge": {
+      "unzippy": {
+        "n": 5,
+        "median_s": 0.5491890999255702,
+        "min_s": 0.5377500000176951,
+        "max_s": 1.0561317999381572,
+        "mad_s": 0.011439099907875061,
+        "rel_sigma": 0.030881183777525894,
+        "noise": 0.01730868113931337,
+        "mib_s": 3729.1344643904235,
+        "files_s": 1.8208664376906365,
+        "peak_rss_max": 13529088,
+        "verified": true
+      },
+      "unzippy-t": {
+        "n": 5,
+        "median_s": 0.2580444000195712,
+        "min_s": 0.25362069997936487,
+        "max_s": 0.2799817998893559,
+        "mad_s": 0.001750500057823956,
+        "rel_sigma": 0.010057538104035426,
+        "noise": 0.005637177685394757,
+        "mib_s": 7936.6186588225555,
+        "files_s": 3.875302079503201,
+        "peak_rss_max": 5156864,
+        "verified": false
+      }
+    }
+  }
+}
