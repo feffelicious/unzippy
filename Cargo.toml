@@ -17,6 +17,7 @@ crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 libdeflate-sys = "1"
 zlib-rs = "0.6"
+zstd-safe = { version = "7", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

@@ -23,6 +23,13 @@ fn deflate_raw(data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn zstd_raw(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; zstd_safe::compress_bound(data.len())];
+    let n = zstd_safe::compress(&mut out, data, 3).unwrap();
+    out.truncate(n);
+    out
+}
+
 #[derive(Clone)]
 struct ZipEntrySpec<'a> {
     name: &'a [u8],
@@ -70,6 +77,26 @@ impl<'a> ZipEntrySpec<'a> {
             method: 8,
             crc: crc32(data),
             comp: deflate_raw(data),
+            uncomp_size: data.len() as u64,
+            lfh_extra: Vec::new(),
+            cd_extra: Vec::new(),
+            creator_os: 3,
+            ext_attrs: 0o100644 << 16,
+            disk_start: 0,
+            lfh_sig: 0x0403_4B50,
+            cd_sig: 0x0201_4B50,
+            lfh_method_override: None,
+            lfh_flags_override: None,
+        }
+    }
+
+    fn zstd(name: &'a str, data: &[u8]) -> Self {
+        Self {
+            name: name.as_bytes(),
+            flags: 0x0800,
+            method: 93,
+            crc: crc32(data),
+            comp: zstd_raw(data),
             uncomp_size: data.len() as u64,
             lfh_extra: Vec::new(),
             cd_extra: Vec::new(),
@@ -1094,4 +1121,188 @@ fn phase2_parallel_deflate_rejects_bad_crc_trailing_and_truncated() {
     assert!(!d_trunc.join("trunc.bin").exists());
 
     let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn zstd_round_trip_small_medium_large_and_dir() {
+    let td = temp_dir("zstd-rt");
+    let small = b"hello zstd small payload!".repeat(64);
+    let medium: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 17) % 251) as u8).collect();
+    let large: Vec<u8> = (0..(3 * 1024 * 1024)).map(|i| ((i * 31) % 241) as u8).collect();
+    let mut zdir = ZipEntrySpec::zstd("zdir/", &[]);
+    zdir.ext_attrs = 0o040755 << 16;
+
+    let z = td.join("zstd.zip");
+    fs::write(
+        &z,
+        build_zip(
+            &[
+                zdir,
+                ZipEntrySpec::zstd("empty.bin", &[]),
+                ZipEntrySpec::zstd("small.txt", &small),
+                ZipEntrySpec::zstd("med.bin", &medium),
+                ZipEntrySpec::zstd("large.bin", &large),
+            ],
+            b"",
+        ),
+    )
+    .unwrap();
+
+    // 1. Serial (`-j 1`) covering small-scratch, pooled whole-buffer, and streaming.
+    let d_ser = td.join("out_ser");
+    let st_ser = run_serial(&z, &d_ser, ExtractOptions::default()).unwrap();
+    assert_eq!(st_ser.files, 4);
+    assert_eq!(st_ser.dirs_validated, 1);
+    assert_eq!(fs::read(d_ser.join("empty.bin")).unwrap(), b"");
+    assert_eq!(fs::read(d_ser.join("small.txt")).unwrap(), small);
+    assert_eq!(fs::read(d_ser.join("med.bin")).unwrap(), medium);
+    assert_eq!(fs::read(d_ser.join("large.bin")).unwrap(), large);
+
+    // 2. Parallel (`Some(4)`) with forced overlapped streaming (`whole_buffer_cap: 0`).
+    let d_par = td.join("out_par");
+    let o_par = ExtractOptions {
+        whole_buffer_cap: 0,
+        overlap_streaming: true,
+        ..Default::default()
+    };
+    let st_par = run_parallel(&z, &d_par, Some(4), o_par).unwrap();
+    assert_eq!(st_par.files, 4);
+    // `empty.bin` has `uncomp_size == 0 <= whole_buffer_cap (0)`, so it takes whole-buffer;
+    // the 3 non-empty entries (`small.txt`, `med.bin`, `large.bin`) all stream.
+    assert_eq!(st_par.streaming_entries, 3);
+    assert_eq!(st_par.whole_buffer_entries, 1);
+    assert_eq!(fs::read(d_par.join("empty.bin")).unwrap(), b"");
+    assert_eq!(fs::read(d_par.join("small.txt")).unwrap(), small);
+    assert_eq!(fs::read(d_par.join("med.bin")).unwrap(), medium);
+    assert_eq!(fs::read(d_par.join("large.bin")).unwrap(), large);
+
+    // 3. Verify-only (`-t`).
+    let o_test = ExtractOptions {
+        verify_only: true,
+        ..Default::default()
+    };
+    let st_t = run_parallel(&z, &td.join("unused"), Some(4), o_test).unwrap();
+    assert_eq!(st_t.files, 4);
+    assert_eq!(st_t.dirs_validated, 1);
+    assert!(!td.join("unused").exists());
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn zstd_integrity_truncation_trailing_multiframe_overflow_and_rejection() {
+    let td = temp_dir("zstd-int");
+    let data = b"zstd integrity test data line\n".repeat(4096);
+    let comp = zstd_raw(&data);
+    let valid_crc = crc32(&data);
+
+    let o_wb = ExtractOptions {
+        whole_buffer_cap: 16 * 1024 * 1024,
+        ..Default::default()
+    };
+    let o_st = ExtractOptions {
+        whole_buffer_cap: 0,
+        ..Default::default()
+    };
+
+    // 1. Concatenated valid Zstd frames must succeed on both whole-buffer and streaming paths.
+    let part1 = b"first zstd frame payload\n".repeat(128);
+    let part2 = b"second zstd frame payload!\n".repeat(256);
+    let mut joined_raw = part1.clone();
+    joined_raw.extend_from_slice(&part2);
+    let mut joined_comp = zstd_raw(&part1);
+    joined_comp.extend_from_slice(&zstd_raw(&part2));
+    let mut multi_e = ZipEntrySpec::zstd("multi.bin", &[]);
+    multi_e.comp = joined_comp;
+    multi_e.uncomp_size = joined_raw.len() as u64;
+    multi_e.crc = crc32(&joined_raw);
+    let z_multi = td.join("multi.zip");
+    fs::write(&z_multi, build_zip(&[multi_e], b"")).unwrap();
+    let d_m1 = td.join("m_wb");
+    run_serial(&z_multi, &d_m1, o_wb.clone()).unwrap();
+    assert_eq!(fs::read(d_m1.join("multi.bin")).unwrap(), joined_raw);
+    let d_m2 = td.join("m_st");
+    run_serial(&z_multi, &d_m2, o_st.clone()).unwrap();
+    assert_eq!(fs::read(d_m2.join("multi.bin")).unwrap(), joined_raw);
+
+    // 2. Runtime errors on BOTH whole-buffer and streaming paths.
+    let bad_cases: Vec<(&str, Vec<u8>, u64, u32)> = vec![
+        ("trunc", comp[..comp.len() - 5].to_vec(), data.len() as u64, valid_crc),
+        (
+            "trail00",
+            {
+                let mut v = comp.clone();
+                v.push(0x00);
+                v
+            },
+            data.len() as u64,
+            valid_crc,
+        ),
+        (
+            "trailff",
+            {
+                let mut v = comp.clone();
+                v.push(0xFF);
+                v
+            },
+            data.len() as u64,
+            valid_crc,
+        ),
+        ("under_uncomp", comp.clone(), (data.len() - 1) as u64, valid_crc),
+        ("over_uncomp", comp.clone(), (data.len() + 1) as u64, valid_crc),
+        ("bad_crc", comp.clone(), data.len() as u64, valid_crc ^ 0xFFFF_FFFF),
+    ];
+
+    for (label, cbytes, uncomp, crc) in bad_cases {
+        let mut e = ZipEntrySpec::zstd("bad.bin", &[]);
+        e.comp = cbytes;
+        e.uncomp_size = uncomp;
+        e.crc = crc;
+        let zp = td.join(format!("{label}.zip"));
+        fs::write(&zp, build_zip(&[e], b"")).unwrap();
+
+        let dwb = td.join(format!("wb-{label}"));
+        let err_wb = run_serial(&zp, &dwb, o_wb.clone()).unwrap_err();
+        assert_eq!(err_wb.code, ExitCode::Runtime, "whole-buffer should fail for {label}");
+        assert!(!dwb.join("bad.bin").exists());
+
+        let dst = td.join(format!("st-{label}"));
+        let err_st = run_serial(&zp, &dst, o_st.clone()).unwrap_err();
+        assert_eq!(err_st.code, ExitCode::Runtime, "streaming should fail for {label}");
+        assert!(!dst.join("bad.bin").exists());
+    }
+
+    // 3. Upfront rejection (exit 3) for Zstd comp_size < 4 and unsupported method 12 (Bzip2).
+    let mut tiny_z = ZipEntrySpec::zstd("tiny.bin", &[]);
+    tiny_z.comp = vec![0x28, 0xB5, 0x2F];
+    tiny_z.uncomp_size = 0;
+    tiny_z.crc = 0;
+    let z_tiny = td.join("tiny_z.zip");
+    fs::write(&z_tiny, build_zip(&[tiny_z], b"")).unwrap();
+    let d_tiny = td.join("out_tiny");
+    assert_eq!(run_serial(&z_tiny, &d_tiny, ExtractOptions::default()).unwrap_err().code, ExitCode::Rejected);
+    assert!(!d_tiny.exists());
+
+    let mut bz2 = ZipEntrySpec::stored("bz2.bin", b"not actually bzip2");
+    bz2.method = 12;
+    let z_bz2 = td.join("bz2.zip");
+    fs::write(&z_bz2, build_zip(&[bz2], b"")).unwrap();
+    let d_bz2 = td.join("out_bz2");
+    assert_eq!(run_serial(&z_bz2, &d_bz2, ExtractOptions::default()).unwrap_err().code, ExitCode::Rejected);
+    assert!(!d_bz2.exists());
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn cli_version_flag() {
+    let bin = env!("CARGO_BIN_EXE_unzippy");
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag} failed: {:?}", out.status);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            concat!("unzippy ", env!("CARGO_PKG_VERSION"))
+        );
+    }
 }

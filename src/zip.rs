@@ -21,6 +21,7 @@ const SFX64_SCAN_WINDOW: u64 = 64 * 1024 + EOCD64_MIN_LEN as u64;
 
 pub const METHOD_STORED: u16 = 0;
 pub const METHOD_DEFLATE: u16 = 8;
+pub const METHOD_ZSTD: u16 = 93;
 
 pub const FLAG_ENCRYPTED: u16 = 1 << 0;
 pub const FLAG_PATCHED_DATA: u16 = 1 << 5;

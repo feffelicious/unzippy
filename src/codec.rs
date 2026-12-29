@@ -112,6 +112,72 @@ impl Drop for LibdeflateDecoder {
     }
 }
 
+/// Safe wrapper over `zstd_safe::DCtx` supporting strict whole-buffer and streaming decode.
+pub struct ZstdDecoder {
+    dctx: zstd_safe::DCtx<'static>,
+}
+
+unsafe impl Send for ZstdDecoder {}
+
+impl ZstdDecoder {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            dctx: zstd_safe::DCtx::create(),
+        })
+    }
+
+    #[inline]
+    fn reset_session(&mut self, entry_name: &str) -> Result<()> {
+        self.dctx
+            .reset(zstd_safe::ResetDirective::SessionOnly)
+            .map(|_| ())
+            .map_err(|code| {
+                UnzippyError::runtime_entry(
+                    entry_name,
+                    format!("Zstd reset error: {}", zstd_safe::get_error_name(code)),
+                )
+            })
+    }
+
+    /// Decompress a Zstd stream (single or concatenated frames), verifying exact output
+    /// size and complete frame-boundary consumption of `input`.
+    pub fn decompress_exact(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        expected_out: usize,
+        entry_name: &str,
+    ) -> Result<()> {
+        if out.len() < expected_out {
+            return Err(UnzippyError::runtime_entry(
+                entry_name,
+                "internal buffer smaller than expected output size",
+            ));
+        }
+        self.reset_session(entry_name)?;
+        let res = if expected_out == 0 {
+            // Avoid zero-length dst pointer edge cases and detect streams emitting >= 1 byte.
+            let mut scratch = [0u8; 1];
+            self.dctx.decompress(&mut scratch[..], input)
+        } else {
+            self.dctx.decompress(&mut out[..expected_out], input)
+        };
+        let actual_out = res.map_err(|code| {
+            UnzippyError::runtime_entry(
+                entry_name,
+                format!("Zstd decode error: {}", zstd_safe::get_error_name(code)),
+            )
+        })?;
+        if actual_out != expected_out {
+            return Err(UnzippyError::runtime_entry(
+                entry_name,
+                format!("decompressed size mismatch: got {actual_out}, expected {expected_out}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[inline]
 pub fn crc32_whole(data: &[u8]) -> u32 {
     unsafe { libdeflate_sys::libdeflate_crc32(0, data.as_ptr() as *const c_void, data.len()) }
@@ -922,4 +988,322 @@ pub fn stream_stored_entry_overlapped(
 
     writer_res?;
     read_res
+}
+
+/// Stream-decode a Zstd (method 93) entry (single or concatenated frames), strictly
+/// enforcing complete frame completion (`last_hint == 0`), `total_in == comp_size`,
+/// `total_out == uncomp_size`, and CRC-32 match.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_zstd_entry(
+    reader: &ArchiveReader,
+    data_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
+    dec: &mut ZstdDecoder,
+    in_buf: &mut [u8],
+    out_buf: &mut [u8],
+    entry_name: &str,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    dec.reset_session(entry_name)?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut in_rem = comp_size;
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    let mut cur_off = data_offset;
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    let last_hint;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+        }
+        if in_pos == in_len && in_rem > 0 {
+            let want = (in_buf.len() as u64).min(in_rem) as usize;
+            reader.read_exact_at(cur_off, &mut in_buf[..want]).map_err(|e| {
+                UnzippyError::runtime_entry(entry_name, format!("read failed: {e}"))
+            })?;
+            cur_off = cur_off
+                .checked_add(want as u64)
+                .ok_or_else(|| UnzippyError::runtime_entry(entry_name, "offset overflow"))?;
+            in_rem -= want as u64;
+            in_pos = 0;
+            in_len = want;
+        }
+
+        let mut ib = zstd_safe::InBuffer::around(&in_buf[in_pos..in_len]);
+        let mut ob = zstd_safe::OutBuffer::around(out_buf);
+        let hint = dec.dctx.decompress_stream(&mut ob, &mut ib).map_err(|code| {
+            UnzippyError::runtime_entry(
+                entry_name,
+                format!("Zstd decode error: {}", zstd_safe::get_error_name(code)),
+            )
+        })?;
+        let consumed = ib.pos();
+        let produced = ob.pos();
+        in_pos += consumed;
+        total_in = total_in
+            .checked_add(consumed as u64)
+            .ok_or_else(|| UnzippyError::runtime_entry(entry_name, "input size overflow"))?;
+
+        if produced > 0 {
+            total_out = total_out.checked_add(produced as u64).ok_or_else(|| {
+                UnzippyError::runtime_entry(entry_name, "output size overflow")
+            })?;
+            if total_out > uncomp_size {
+                return Err(UnzippyError::runtime_entry(
+                    entry_name,
+                    format!("Zstd stream exceeds declared uncompressed size {uncomp_size}"),
+                ));
+            }
+            let slice = &out_buf[..produced];
+            hasher.update(slice);
+            on_chunk(slice)?;
+        }
+
+        if hint == 0 && in_rem == 0 && in_pos == in_len {
+            last_hint = hint;
+            break;
+        }
+        if hint > 0 && consumed == 0 && produced == 0 && in_rem == 0 && in_pos == in_len {
+            return Err(UnzippyError::runtime_entry(
+                entry_name,
+                "truncated Zstd stream (unexpected end of input)",
+            ));
+        }
+        if consumed == 0 && produced == 0 && in_pos < in_len {
+            return Err(UnzippyError::runtime_entry(
+                entry_name,
+                "Zstd decoder stalled on corrupt input",
+            ));
+        }
+    }
+
+    if last_hint != 0 {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            "Zstd stream did not reach frame end",
+        ));
+    }
+    if total_in != comp_size || in_rem != 0 || in_pos != in_len {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            format!("trailing compressed data: consumed {total_in} of {comp_size} bytes"),
+        ));
+    }
+    if total_out != uncomp_size {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            format!("decompressed size mismatch: got {total_out}, expected {uncomp_size}"),
+        ));
+    }
+    let crc = hasher.finalize();
+    if crc != expected_crc {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            format!("CRC-32 mismatch: got {crc:#010x}, expected {expected_crc:#010x}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Overlapped streaming Zstd (method 93) decode: calling thread reads compressed input,
+/// decodes via `zstd_safe::DCtx`, and updates CRC-32 while a scoped helper thread writes
+/// filled chunks from the pooled ring buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_zstd_entry_overlapped(
+    reader: &ArchiveReader,
+    data_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
+    dec: &mut ZstdDecoder,
+    in_buf: &mut [u8],
+    chunks: Vec<Vec<u8>>,
+    entry_name: &str,
+    cancel: &AtomicBool,
+    mut write_chunk: impl FnMut(&[u8]) -> Result<()> + Send,
+) -> Result<()> {
+    dec.reset_session(entry_name)?;
+    let n = chunks.len();
+    debug_assert!(n >= 2);
+    let (to_writer_tx, to_writer_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(n);
+    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(n);
+    for buf in chunks {
+        let _ = free_tx.send(buf);
+    }
+
+    let mut dec_res: Result<()> = Ok(());
+    let mut writer_res: Result<()> = Ok(());
+
+    std::thread::scope(|s| {
+        let writer = s.spawn(move || -> Result<()> {
+            while let Ok((buf, len)) = to_writer_rx.recv() {
+                if let Err(e) = write_chunk(&buf[..len]) {
+                    drop(to_writer_rx);
+                    return Err(e);
+                }
+                let _ = free_tx.send(buf);
+            }
+            Ok(())
+        });
+
+        let mut hasher = crc32fast::Hasher::new();
+        let mut in_rem = comp_size;
+        let mut in_pos = 0usize;
+        let mut in_len = 0usize;
+        let mut cur_off = data_offset;
+        let mut total_in = 0u64;
+        let mut total_out = 0u64;
+        let mut last_hint = 1usize;
+        let mut stream_done = false;
+
+        'outer: loop {
+            if cancel.load(Ordering::Relaxed) {
+                dec_res = Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                break;
+            }
+            let Ok(mut out_buf) = free_rx.recv() else {
+                break 'outer;
+            };
+            let out_cap = out_buf.len();
+            let mut out_filled = 0usize;
+
+            while out_filled < out_cap {
+                if cancel.load(Ordering::Relaxed) {
+                    dec_res = Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                    break 'outer;
+                }
+                if in_pos == in_len && in_rem > 0 {
+                    let want = (in_buf.len() as u64).min(in_rem) as usize;
+                    if let Err(e) = reader.read_exact_at(cur_off, &mut in_buf[..want]) {
+                        dec_res = Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            format!("read failed: {e}"),
+                        ));
+                        break 'outer;
+                    }
+                    let Some(next_off) = cur_off.checked_add(want as u64) else {
+                        dec_res = Err(UnzippyError::runtime_entry(entry_name, "offset overflow"));
+                        break 'outer;
+                    };
+                    cur_off = next_off;
+                    in_rem -= want as u64;
+                    in_pos = 0;
+                    in_len = want;
+                }
+
+                let mut ib = zstd_safe::InBuffer::around(&in_buf[in_pos..in_len]);
+                let mut ob = zstd_safe::OutBuffer::around(&mut out_buf[out_filled..]);
+                let hint = match dec.dctx.decompress_stream(&mut ob, &mut ib) {
+                    Ok(h) => h,
+                    Err(code) => {
+                        dec_res = Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            format!("Zstd decode error: {}", zstd_safe::get_error_name(code)),
+                        ));
+                        break 'outer;
+                    }
+                };
+                let consumed = ib.pos();
+                let produced = ob.pos();
+                in_pos += consumed;
+                let Some(next_in) = total_in.checked_add(consumed as u64) else {
+                    dec_res = Err(UnzippyError::runtime_entry(entry_name, "input size overflow"));
+                    break 'outer;
+                };
+                total_in = next_in;
+                last_hint = hint;
+
+                if produced > 0 {
+                    let Some(next_out) = total_out.checked_add(produced as u64) else {
+                        dec_res = Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            "output size overflow",
+                        ));
+                        break 'outer;
+                    };
+                    if next_out > uncomp_size {
+                        dec_res = Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            format!("Zstd stream exceeds declared uncompressed size {uncomp_size}"),
+                        ));
+                        break 'outer;
+                    }
+                    total_out = next_out;
+                    hasher.update(&out_buf[out_filled..out_filled + produced]);
+                    out_filled += produced;
+                }
+
+                if last_hint == 0 && in_rem == 0 && in_pos == in_len {
+                    stream_done = true;
+                    break;
+                }
+                if last_hint > 0 && consumed == 0 && produced == 0 && in_rem == 0 && in_pos == in_len
+                {
+                    dec_res = Err(UnzippyError::runtime_entry(
+                        entry_name,
+                        "truncated Zstd stream (unexpected end of input)",
+                    ));
+                    break 'outer;
+                }
+                if consumed == 0 && produced == 0 && in_pos < in_len {
+                    dec_res = Err(UnzippyError::runtime_entry(
+                        entry_name,
+                        "Zstd decoder stalled on corrupt input",
+                    ));
+                    break 'outer;
+                }
+            }
+
+            if out_filled > 0 && to_writer_tx.send((out_buf, out_filled)).is_err() {
+                break 'outer;
+            }
+            if stream_done {
+                break 'outer;
+            }
+        }
+
+        drop(to_writer_tx);
+        drop(free_rx);
+        writer_res = writer.join().unwrap_or_else(|_| {
+            Err(UnzippyError::runtime_entry(
+                entry_name,
+                "writer thread panicked",
+            ))
+        });
+
+        if dec_res.is_ok() && writer_res.is_ok() {
+            if !stream_done || last_hint != 0 {
+                dec_res = Err(UnzippyError::runtime_entry(
+                    entry_name,
+                    "Zstd stream did not reach frame end",
+                ));
+            } else if total_in != comp_size || in_rem != 0 || in_pos != in_len {
+                dec_res = Err(UnzippyError::runtime_entry(
+                    entry_name,
+                    format!("trailing compressed data: consumed {total_in} of {comp_size} bytes"),
+                ));
+            } else if total_out != uncomp_size {
+                dec_res = Err(UnzippyError::runtime_entry(
+                    entry_name,
+                    format!("decompressed size mismatch: got {total_out}, expected {uncomp_size}"),
+                ));
+            } else {
+                let crc = hasher.finalize();
+                if crc != expected_crc {
+                    dec_res = Err(UnzippyError::runtime_entry(
+                        entry_name,
+                        format!("CRC-32 mismatch: got {crc:#010x}, expected {expected_crc:#010x}"),
+                    ));
+                }
+            }
+        }
+    });
+
+    writer_res?;
+    dec_res
 }

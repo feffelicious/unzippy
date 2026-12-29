@@ -1,0 +1,96 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-29T19:20:00.185819+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7",
+    "cpu_count_logical": 16,
+    "windows_info": [
+      "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+      "33190932480",
+      "DefenderRT=True OnAccess=True",
+      "Excl=N/A: Must be an administrator to view exclusions"
+    ],
+    "tool_versions": {
+      "unzippy": "unzippy 0.1.0",
+      "unzippy-j1": "unzippy 0.1.0",
+      "unzippy-t": "unzippy 0.1.0",
+      "ripunzip": "ripunzip 2.0.3",
+      "tar": "bsdtar 3.8.9 - libarchive 3.8.9 zlib/1.2.13.1-motley liblzma/5.8.3 bz2lib/1.0.8 libzstd/1.5.7 cng/2.0 libb2/bundled",
+      "7z": "7-Zip 26.05 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-10-21"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)"
+  },
+  "results": {
+    "zstd-multi": {
+      "unzippy": {
+        "n": 7,
+        "median_s": 0.0794601000379771,
+        "min_s": 0.07842819998040795,
+        "max_s": 0.09146839997265488,
+        "mad_s": 0.0010319000575691462,
+        "rel_sigma": 0.01925362571429962,
+        "noise": 0.009120497836216554,
+        "mib_s": 12886.970939007002,
+        "files_s": 402.7178418439688,
+        "peak_rss_max": 55025664,
+        "verified": true
+      },
+      "unzippy-j1": {
+        "n": 7,
+        "median_s": 0.4838342999573797,
+        "min_s": 0.4647982999449596,
+        "max_s": 0.49401060002855957,
+        "mad_s": 0.008683599880896509,
+        "rel_sigma": 0.026608913804894035,
+        "noise": 0.012604718943994337,
+        "mib_s": 2116.4270496949116,
+        "files_s": 66.13834530296599,
+        "peak_rss_max": 7421952,
+        "verified": true
+      },
+      "unzippy-t": {
+        "n": 7,
+        "median_s": 0.028816199977882206,
+        "min_s": 0.026870800065807998,
+        "max_s": 0.029333499958738685,
+        "mad_s": 0.00046710006427019835,
+        "rel_sigma": 0.024032403849867084,
+        "noise": 0.011384218773350578,
+        "mib_s": 35535.56682650621,
+        "files_s": 1110.4864633283191,
+        "peak_rss_max": 53862400,
+        "verified": false
+      },
+      "ripunzip": {
+        "n": 7,
+        "median_s": 0.10021500010043383,
+        "min_s": 0.09654319996479899,
+        "max_s": 0.10272349999286234,
+        "mad_s": 0.0025084998924285173,
+        "rel_sigma": 0.03711123022289375,
+        "noise": 0.017579696415094114,
+        "mib_s": 10218.03122260903,
+        "files_s": 319.3134757065322,
+        "peak_rss_max": 45457408,
+        "verified": true
+      },
+      "tar": {
+        "error": "exit 1: zstd_00.bin: Truncated zstd file body: Illegal byte sequence\r\ntar.exe: Error exit delayed from previous errors"
+      },
+      "7z": {
+        "n": 7,
+        "median_s": 0.6780833000084385,
+        "min_s": 0.6368907999712974,
+        "max_s": 0.7201692999806255,
+        "mad_s": 0.02474889997392893,
+        "rel_sigma": 0.054112406397400434,
+        "noise": 0.025633202430720183,
+        "mib_s": 1510.1389460369496,
+        "files_s": 47.191842063654676,
+        "peak_rss_max": 10543104,
+        "verified": true
+      }
+    }
+  }
+}

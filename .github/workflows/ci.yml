@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
 
 jobs:
   windows:
@@ -57,3 +60,13 @@ jobs:
               assert r_bad.returncode == 2, f"expected exit 2 for -j 32, got {r_bad.returncode}: {r_bad.stderr}"
           print("ulimit -n 64 check passed!")
           PY
+
+  fuzz-smoke:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run parse_plan -- -max_total_time=15

@@ -4,7 +4,7 @@ use std::time::SystemTime;
 use crate::error::{Result, UnzippyError};
 use crate::zip::{
     ArchiveIndex, CREATOR_MACOS, CREATOR_UNIX, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED,
-    FLAG_STRONG_ENCRYPT, METHOD_DEFLATE, METHOD_STORED,
+    FLAG_STRONG_ENCRYPT, METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD,
 };
 
 pub const MAX_COMPONENT_LEN: usize = 255;
@@ -133,7 +133,7 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
         }
 
         // Check compression method upfront.
-        if raw.method != METHOD_STORED && raw.method != METHOD_DEFLATE {
+        if !matches!(raw.method, METHOD_STORED | METHOD_DEFLATE | METHOD_ZSTD) {
             return Err(UnzippyError::rejected_entry(
                 display,
                 format!("unsupported compression method {}", raw.method),
@@ -179,6 +179,7 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
             }
             if (raw.method == METHOD_STORED && raw.comp_size != 0)
                 || (raw.method == METHOD_DEFLATE && raw.comp_size < 2)
+                || (raw.method == METHOD_ZSTD && raw.comp_size < 4)
             {
                 return Err(UnzippyError::rejected_entry(
                     display,
@@ -208,6 +209,17 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
                             "Deflate entry exceeds theoretical 1032:1 compression limit",
                         ));
                     }
+                }
+                METHOD_ZSTD => {
+                    if raw.comp_size < 4 {
+                        return Err(UnzippyError::rejected_entry(
+                            display,
+                            "Zstd entry compressed size < 4 bytes",
+                        ));
+                    }
+                    // Note: Zstd RLE blocks can legitimately exceed 1032:1 on sparse/zero data,
+                    // so Deflate's mathematical 1032:1 cap is not applied here. Runtime streaming
+                    // enforces exact `total_out == uncomp_size`, and `--max-output` bounds total output.
                 }
                 _ => unreachable!(),
             }

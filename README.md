@@ -6,7 +6,7 @@ Fast, safe, multi-threaded `.zip` extractor written in Rust (Windows-first tunin
 
 ## Features
 
-- **Fast hybrid decoding:** Whole-buffer `libdeflate` (`libdeflate_deflate_decompress_ex`) for small/medium entries and streaming `flate2` (`zlib-rs`) + hardware `crc32fast` for large entries.
+- **Fast hybrid decoding:** Whole-buffer `libdeflate` (`libdeflate_deflate_decompress_ex`) for small/medium Deflate entries, streaming `flate2` (`zlib-rs`) for large Deflate entries, lazy `zstd-safe` (`DCtx`) for Zstd (method `93`) single/concatenated frames, and hardware `crc32fast`.
 - **Contention-aware parallelism:** Directory-batch scheduling on Windows (avoiding NTFS same-directory lock contention), depth-bucketed parallel disjoint-subtree directory creation, LPT large-entry ordering, and adaptive overlapped streaming (`4 × 2 MiB` ring buffer) when spare CPU cores are available.
 - **Speculative parallel DEFLATE (Phase 2):** Single huge compressed entries (`comp_size >= 32 MiB`, `ratio <= 16×`, spare cores available, `-j != 1`) are decoded across all worker threads using RFC 1951 zero-output bit-alignment prefixes, a 42-bit end-of-chunk sentinel, a fast `u64` register-cached `FastBitReader` + 10-bit `HuffTable`, bulk-copy marker decoding, a persistent `Barrier`-synchronized wave pool, parallel marker resolution & CRC-32 with `crc32_combine`, and an overlapped writer thread—with automatic sequential fallback on false-positive splits, single-block streams (e.g., `zlib` level-1 `deflate_quick`), or tight memory caps.
 - **Strict safety & integrity:** Outermost-first EOCD/ZIP64 discovery (blocks nested comment-ZIP takeover), upfront Central Directory non-overlap & `1032:1` zip-bomb checks, anchored parent directory handles (`NtCreateFile` / `openat` + `O_NOFOLLOW`), NTFS `$UpCase`-accurate 1:1 collision checks (`straße.txt` and `strasse.txt` coexist), safe sibling-temp overwrite under `-f`, and universal RAII `FileGuard` cleanup.
@@ -25,7 +25,7 @@ Binary output: `target/release/unzippy.exe` (Windows) or `target/release/unzippy
 ## Usage
 
 ```text
-unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [--no-times]
+unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [-V] [--no-times]
         [--max-mem <SIZE>] [--max-index-mem <SIZE>]
         [--max-depth <N>] [--max-dirs <N>] [--max-output <SIZE>]
         [--stats]
@@ -35,7 +35,8 @@ unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [--no-times]
 - **`-d <DIR>`:** Extract into `<DIR>` (created if missing).
 - **`-f`, `--overwrite`:** Atomically replace existing regular files via an exclusive sibling temp file (preserves external hard-link targets, handles read-only targets on NTFS, refuses symlinks/junctions/directories and input-archive self-overwrite).
 - **`-j <N>`:** Worker thread count (`0` or omitted = auto; `1` = strictly single-threaded serial mode with no helper writer threads).
-- **`-t`, `--test`:** Verify archive structure, DEFLATE streams, sizes, and CRC-32 without writing to the destination filesystem.
+- **`-t`, `--test`:** Verify archive structure, DEFLATE/Zstd streams, sizes, and CRC-32 without writing to the destination filesystem.
+- **`-V`, `--version`:** Print version and exit.
 - **`--no-times`:** Skip restoring file modification times.
 - **`--max-mem <SIZE>`:** Cap total retained decoder/worker/pool/overlap buffer memory (default `clamp(25% RAM, 8 MiB, 512 MiB)`).
 - **`--max-index-mem <SIZE>`:** Cap Stage 1 index and Stage 2 planner memory (default `clamp(10% RAM, 128 MiB, 1 GiB)`).
@@ -55,8 +56,8 @@ unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [--no-times]
 
 ## Supported Features & v1 Limitations
 
-- **Supported ZIP features:** Stored (method `0`) and Deflate (method `8`), ZIP64 archives and extra fields, data descriptors (bit 3), prepended SFX archives, UTF-8 (bit 11) and CP437 filenames, Info-ZIP Extended Timestamp (`0x5455`), NTFS timestamps (`0x000a`), DOS local-time fallback, and Unix permission restoration masked to `mode & 0o777` & umask (setuid/setgid/sticky stripped).
-- **Explicitly rejected in v1 (exit code `3`):** Encrypted entries, multipart/split archives, compression methods other than Stored/Deflate (e.g., Deflate64, Bzip2, LZMA, Zstd), symlinks and special filesystem entries (`creator_os` Unix/macOS).
+- **Supported ZIP features:** Stored (method `0`), Deflate (method `8`), and Zstd (method `93`, single and concatenated frames), ZIP64 archives and extra fields, data descriptors (bit 3), prepended SFX archives, UTF-8 (bit 11) and CP437 filenames, Info-ZIP Extended Timestamp (`0x5455`), NTFS timestamps (`0x000a`), DOS local-time fallback, and Unix permission restoration masked to `mode & 0o777` & umask (setuid/setgid/sticky stripped).
+- **Explicitly rejected (exit code `3`):** Encrypted entries, multipart/split archives, compression methods other than Stored/Deflate/Zstd (e.g., Deflate64, Bzip2, LZMA), symlinks and special filesystem entries (`creator_os` Unix/macOS). Note: Deflate applies a mathematical `1032:1` zip-bomb cap upfront; Zstd RLE blocks can legitimately exceed `1032:1`, so Zstd is bounded by exact `total_out == uncomp_size` at runtime and optional `--max-output`.
 - **No directory mtimes:** Only **file** modification times are restored in v1.
 - **No `fsync`:** `unzippy` verifies `write_all` and `close`/`CloseHandle` errors before committing, but does not call `fsync`/`FlushFileBuffers` for maximum extraction throughput.
 - **Partial output & hard kills:** On handled errors (`exit 1`) or `Ctrl-C`/`SIGINT`, `FileGuard` removes incomplete failing files and un-renamed temp siblings (preserving pre-existing `-f` targets for all failures up through temp write-handle close). Already-completed files and upfront-created directories may remain on disk. On Windows, a post-replacement `DELETE`-handle close error exits `1` and reports that replacement already committed. An uncatchable hard kill (e.g., `SIGKILL` / `TerminateProcess`) can leave a partial file or `.unzippy.*.tmp` sibling, though extent preallocation uses `FileAllocationInfo` / `FALLOC_FL_KEEP_SIZE` / `F_PREALLOCATE` so visible EOF never jumps ahead of written data.
@@ -121,6 +122,30 @@ Optional realistic-ratio corpus generated with `python bench/generate.py --corpo
   - `small-flat` (`n=25`): `1.1227s -> 1.1685s` (`-4.08%`, noise `3.63%`, `FLAT`)
   - `large-multi` (`n=25`): `0.0932s -> 0.0978s` (`-4.87%` / `+4.6 ms`, noise `1.63%`, `REGRESS` — Phase 2 is not invoked on `large-multi` since `large_queue.len() == 32 >= 16`; minor LTO layout/system drift, measured `0.094s` / `10,878 MiB/s` in the head-to-head run).
 
+### Zstd Benchmark (`zstd-multi`, 32 × 32 MiB, 1 GiB, 26.52× Ratio)
+
+Optional Zstd (method `93`) corpus generated with `python bench/generate.py --corpora zstd-multi` (`1024.0 MiB` uncompressed, `38.6 MiB` compressed via Python 3.14 `compression.zstd` level 3). Measured in [`docs/benchmarks/12-zstd-multi.json`](docs/benchmarks/12-zstd-multi.json) (`n=7`, 1 warmup, warm cache, 100% SHA-256 verified):
+
+| Tool | Median Wall Time | Range | Noise | Throughput | Peak RSS | Speedup of `unzippy` |
+|---|---:|---:|---:|---:|---:|---|
+| **`unzippy` (default)** | **0.079s** | [0.078..0.091] | 0.91% | **12,887.0 MiB/s** | 52.5 MiB | **—** |
+| `unzippy -t` | **0.029s** | [0.027..0.029] | 1.14% | **35,535.6 MiB/s** | 51.4 MiB | *(decode ceiling)* |
+| `ripunzip` (2.0.3) | 0.100s | [0.097..0.103] | 1.76% | 10,218.0 MiB/s | 43.4 MiB | **1.26× faster** |
+| `unzippy -j 1` (serial) | 0.484s | [0.465..0.494] | 1.26% | 2,116.4 MiB/s | 7.1 MiB | **6.09× faster** |
+| `7z` (26.05) | 0.678s | [0.637..0.720] | 2.56% | 1,510.1 MiB/s | 10.1 MiB | **8.53× faster** |
+| `tar` (bsdtar 3.8.9) | FAILED | — | — | — | — | `exit 1: Truncated zstd file body` |
+
+*Info-ZIP `unzip 6.00` does not support Zstd (method `93`).*
+
+## Releases & Packaging
+
+Tagging `v*` triggers `.github/workflows/release.yml`, which builds, tests (on native runners), packages, and publishes prebuilt release archives with `SHA256SUMS.txt` for:
+
+- `x86_64-pc-windows-msvc` (`.zip`)
+- `x86_64-unknown-linux-gnu` (`.tar.gz`)
+- `aarch64-apple-darwin` (`.tar.gz`)
+- `x86_64-apple-darwin` (`.tar.gz`)
+
 ## Testing & Fuzzing
 
 ```sh
@@ -128,7 +153,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-A `cargo-fuzz` harness lives in `fuzz/fuzz_targets/parse_plan.rs` (run on Linux with Rust nightly and `cargo fuzz run parse_plan`). Windows runs the same in-memory parser/planner entry point against malformed seeds via `fuzz_parse_plan_seeds_no_panic` in `tests/suite.rs`. GitHub Actions CI is configured in `.github/workflows/ci.yml` (Windows + Linux, including a `ulimit -n 64` FD-clamping check).
+A `cargo-fuzz` harness lives in `fuzz/fuzz_targets/parse_plan.rs` (run on Linux with Rust nightly and `cargo fuzz run parse_plan`). Windows runs the same in-memory parser/planner entry point against malformed seeds via `fuzz_parse_plan_seeds_no_panic` in `tests/suite.rs`. GitHub Actions CI is configured in `.github/workflows/ci.yml` (Windows + Linux, a `ulimit -n 64` FD-clamping check, and a scheduled/`workflow_dispatch` Linux nightly `fuzz-smoke` job).
 
 ## Reproducing Benchmarks
 

@@ -35,6 +35,7 @@ All raw JSON outputs referenced below are committed in [`docs/benchmarks/`](./be
 | `single-huge` | 1 | 0 | 2,048.00 MiB | 59.63 MiB | 34.35× | 1 × 2 GiB Deflate (`> 16×`, streaming) |
 | `stored-large` | 32 | 0 | 1,024.00 MiB | 1,024.00 MiB | 1.00× | 32 × 32 MiB Stored (uncompressed) |
 | `single-huge-real` | 1 | 0 | 1,024.00 MiB | 158.05 MiB | 6.48× | 1 × 1 GiB Deflate (`zlib` L6, Phase 2) |
+| `zstd-multi` | 32 | 0 | 1,024.00 MiB | 38.61 MiB | 26.52× | 32 × 32 MiB Zstd (method `93`, L3) |
 
 ## Head-to-Head Results (All 10 Corpora, Median Wall Time)
 
@@ -137,6 +138,21 @@ All optimizations were gated by interleaved A/B runs (`bench/run.py --compare`, 
 
 *\*Phase 2 is not invoked on `large-multi` (`large_queue.len() == 32 >= 16`). The `+4.6 ms` delta reflects minor LTO layout / system drift; in the subsequent head-to-head run (`10`), `large-multi` measured `0.094s` (`10,878 MiB/s`, `1.18×` faster than `ripunzip` and `4.21×` faster than `tar`).*
 
+## Zstd (Method 93) Benchmark
+
+Optional `zstd-multi` corpus (`32 × 32 MiB`, `1,024.0 MiB` raw, `38.6 MiB` compressed at `26.52×` via Python 3.14 `compression.zstd` level 3). Measured in [`12-zstd-multi.json`](./benchmarks/12-zstd-multi.json) (`n=7`, 1 warmup, warm cache, 100% SHA-256 verified on all succeeding tools):
+
+| Tool | Median Wall Time | Range | Noise | Throughput | Peak RSS | Speedup of `unzippy` |
+|---|---:|---:|---:|---:|---:|---|
+| **`unzippy` (default)** | **0.079s** | [0.078..0.091] | 0.91% | **12,887.0 MiB/s** | 52.5 MiB | **—** |
+| `unzippy -t` | **0.029s** | [0.027..0.029] | 1.14% | **35,535.6 MiB/s** | 51.4 MiB | *(decode ceiling)* |
+| `ripunzip` (2.0.3) | 0.100s | [0.097..0.103] | 1.76% | 10,218.0 MiB/s | 43.4 MiB | **1.26×** |
+| `unzippy -j 1` | 0.484s | [0.465..0.494] | 1.26% | 2,116.4 MiB/s | 7.1 MiB | **6.09×** |
+| `7z` (26.05) | 0.678s | [0.637..0.720] | 2.56% | 1,510.1 MiB/s | 10.1 MiB | **8.53×** |
+| `tar` (bsdtar 3.8.9) | FAILED | — | — | — | — | `exit 1: Truncated zstd file body: Illegal byte sequence` |
+
+*Info-ZIP `unzip 6.00` does not support Zstd (method `93`).*
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |
@@ -152,6 +168,7 @@ All optimizations were gated by interleaved A/B runs (`bench/run.py --compare`, 
 | [`09-phase2-single-huge.json`](./benchmarks/09-phase2-single-huge.json) | `2026-12-29T18:42:05Z` | Phase 2 `single-huge` verification (`unzippy`, `-t`, `n=5`) |
 | [`10-head-to-head-ripunzip-core.json`](./benchmarks/10-head-to-head-ripunzip-core.json) | `2026-12-29T19:05:42Z` | Head-to-head `unzippy` vs `ripunzip 2.0.3` across 9 core corpora (`n=7`) |
 | [`11-head-to-head-ripunzip-single-huge-real.json`](./benchmarks/11-head-to-head-ripunzip-single-huge-real.json) | `2026-12-29T19:11:41Z` | Head-to-head `unzippy` vs `ripunzip 2.0.3` on `single-huge-real` (`n=5`) |
+| [`12-zstd-multi.json`](./benchmarks/12-zstd-multi.json) | `2026-12-29T19:20:00Z` | Zstd method `93` benchmark (`unzippy`, `-j 1`, `-t`, `ripunzip`, `tar`, `7z`, `n=7`) |
 
 ## Reproducing
 

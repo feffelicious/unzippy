@@ -79,16 +79,26 @@ def make_payload(size: int, file_id: int) -> bytes:
 
 
 def _compress_entry(args: tuple[str, int, int, int]) -> tuple[str, int, int, bytes, str]:
-    """Worker: generate payload, compute CRC-32 + SHA-256, compress raw DEFLATE."""
+    """Worker: generate payload, compute CRC-32 + SHA-256, compress payload."""
     rel_path, size, file_id, method = args
     data = make_payload(size, file_id)
     crc = zlib.crc32(data) & 0xFFFFFFFF
     sha = hashlib.sha256(data).hexdigest()
     if method == 0:
         comp = data
-    else:
+    elif method == 8:
         co = zlib.compressobj(6, zlib.DEFLATED, -15)
         comp = co.compress(data) + co.flush()
+    elif method == 93:
+        try:
+            from compression import zstd as _py_zstd
+        except ImportError as exc:
+            raise RuntimeError(
+                "zstd-multi requires Python 3.14+ stdlib compression.zstd"
+            ) from exc
+        comp = _py_zstd.compress(data, level=3)
+    else:
+        raise ValueError(f"unsupported compression method: {method}")
     return rel_path, size, crc, comp, sha
 
 
@@ -314,6 +324,11 @@ def _corpus_specs(name: str) -> tuple[int, list[tuple[str, int, int, int]]]:
             specs.append((f"stored_{i:02d}.bin", 32 << 20, i, 0))
         return 0, specs
 
+    if name == "zstd-multi":
+        for i in range(32):
+            specs.append((f"zstd_{i:02d}.bin", 32 << 20, i, 93))
+        return 93, specs
+
     raise ValueError(f"unknown corpus: {name}")
 
 
@@ -371,7 +386,7 @@ def _generate_single_huge(zip_path: Path, manifest_path: Path) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
-OPTIONAL_CORPORA = ["single-huge-real"]
+OPTIONAL_CORPORA = ["single-huge-real", "zstd-multi"]
 
 
 def _generate_single_huge_real(zip_path: Path, manifest_path: Path) -> None:
@@ -465,7 +480,7 @@ def generate_corpus(name: str, out_dir: Path, force: bool, workers: int) -> None
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         # Process in bounded batches to keep peak RSS low on large-multi / stored-large.
-        batch_size = 2048 if name not in ("large-multi", "stored-large") else 8
+        batch_size = 2048 if name not in ("large-multi", "stored-large", "zstd-multi") else 8
         for start in range(0, len(specs), batch_size):
             batch = specs[start : start + batch_size]
             for rel_path, size, crc, comp, sha in pool.map(_compress_entry, batch):
@@ -478,10 +493,11 @@ def generate_corpus(name: str, out_dir: Path, force: bool, workers: int) -> None
                     parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
 
     zip_bytes = zw.close()
+    method_name = {0: "stored", 8: "deflate", 93: "zstd"}.get(method, str(method))
     manifest = {
         "corpus": name,
         "seed": SEED,
-        "method": "stored" if method == 0 else "deflate",
+        "method": method_name,
         "file_count": len(specs),
         "dir_count": len(dirs_set),
         "total_bytes": total_bytes,

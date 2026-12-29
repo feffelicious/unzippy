@@ -123,8 +123,12 @@ fn parse_args() -> Result<Option<CliArgs>> {
         match s.as_ref() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [--no-times] [--max-mem <SIZE>] [--max-index-mem <SIZE>] [--max-depth <N>] [--max-dirs <N>] [--max-output <SIZE>] [--stats]"
+                    "Usage: unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [-V] [--no-times] [--max-mem <SIZE>] [--max-index-mem <SIZE>] [--max-depth <N>] [--max-dirs <N>] [--max-output <SIZE>] [--stats]"
                 );
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("unzippy {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "-d" => {

@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::codec::{
-    DEFAULT_WHOLE_BUFFER_CAP, LibdeflateDecoder, SharedBudgetPool, compute_memory_plan,
-    crc32_whole, stream_deflate_entry, stream_deflate_entry_overlapped, stream_stored_entry,
-    stream_stored_entry_overlapped,
+    DEFAULT_WHOLE_BUFFER_CAP, LibdeflateDecoder, SharedBudgetPool, ZstdDecoder,
+    compute_memory_plan, crc32_whole, stream_deflate_entry, stream_deflate_entry_overlapped,
+    stream_stored_entry, stream_stored_entry_overlapped, stream_zstd_entry,
+    stream_zstd_entry_overlapped,
 };
 use crate::error::{Result, UnzippyError};
 use crate::fs::{
@@ -16,7 +17,7 @@ use crate::fs::{
 use crate::io::{ArchiveFile, ArchiveReader};
 use crate::parallel_deflate::{ParallelDeflateOutcome, decode_deflate_parallel};
 use crate::plan::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan};
-use crate::zip::{METHOD_DEFLATE, METHOD_STORED, parse_index, read_and_verify_lfh};
+use crate::zip::{METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, parse_index, read_and_verify_lfh};
 
 pub const TINY_MAX_FILES: usize = 8;
 pub const TINY_MAX_BYTES: u64 = 512 * 1024;
@@ -130,6 +131,7 @@ pub fn detect_system_ram_bytes() -> usize {
 pub(crate) struct WorkerState {
     reader: ArchiveReader,
     dec: LibdeflateDecoder,
+    zstd_dec: Option<ZstdDecoder>,
     small_comp: Vec<u8>,
     small_out: Vec<u8>,
     stream_in: Vec<u8>,
@@ -154,6 +156,7 @@ impl WorkerState {
         Ok(Self {
             reader,
             dec,
+            zstd_dec: None,
             small_comp: vec![0u8; small_scratch_each],
             small_out: vec![0u8; small_scratch_each],
             stream_in: vec![0u8; stream_in_each],
@@ -165,6 +168,14 @@ impl WorkerState {
             bytes_done: 0,
             par_workers_used: 0,
         })
+    }
+
+    #[inline]
+    fn zstd_dec(&mut self) -> Result<&mut ZstdDecoder> {
+        if self.zstd_dec.is_none() {
+            self.zstd_dec = Some(ZstdDecoder::new()?);
+        }
+        Ok(self.zstd_dec.as_mut().unwrap())
     }
 }
 
@@ -498,15 +509,14 @@ pub(crate) fn process_entry(
             &entry.display_name,
             Some(&mut ws.small_comp),
         )?;
-        if entry.method == METHOD_DEFLATE {
+        if entry.method == METHOD_DEFLATE || entry.method == METHOD_ZSTD {
             let mut empty_out = [0u8; 0];
-            if let Some((start, end)) = coalesced {
-                let comp_slice = &ws.small_comp[start..end];
-                ws.dec
-                    .decompress_exact(comp_slice, &mut empty_out, 0, &entry.display_name)?;
+            let mut tmp = Vec::new();
+            let comp_slice: &[u8] = if let Some((start, end)) = coalesced {
+                &ws.small_comp[start..end]
             } else {
                 let comp_len = entry.comp_size as usize;
-                let mut tmp = vec![0u8; comp_len];
+                tmp.resize(comp_len, 0);
                 ws.reader
                     .read_exact_at(_lfh.data_offset, &mut tmp)
                     .map_err(|e| {
@@ -515,8 +525,20 @@ pub(crate) fn process_entry(
                             format!("failed reading directory payload: {e}"),
                         )
                     })?;
+                &tmp
+            };
+            if entry.method == METHOD_DEFLATE {
                 ws.dec
-                    .decompress_exact(&tmp, &mut empty_out, 0, &entry.display_name)?;
+                    .decompress_exact(comp_slice, &mut empty_out, 0, &entry.display_name)?;
+            } else {
+                let zdec = match ws.zstd_dec.as_mut() {
+                    Some(d) => d,
+                    None => {
+                        ws.zstd_dec = Some(ZstdDecoder::new()?);
+                        ws.zstd_dec.as_mut().unwrap()
+                    }
+                };
+                zdec.decompress_exact(comp_slice, &mut empty_out, 0, &entry.display_name)?;
             }
         }
         ws.dirs_done += 1;
@@ -564,8 +586,31 @@ pub(crate) fn process_entry(
                 ));
             }
             comp_slice
-        } else {
+        } else if entry.method == METHOD_DEFLATE {
             ws.dec.decompress_exact(
+                comp_slice,
+                &mut ws.small_out[..uncomp_len],
+                uncomp_len,
+                &entry.display_name,
+            )?;
+            let buf = &ws.small_out[..uncomp_len];
+            let crc = crc32_whole(buf);
+            if crc != entry.crc32 {
+                return Err(UnzippyError::runtime_entry(
+                    &entry.display_name,
+                    format!("CRC-32 mismatch: got {crc:#010x}, expected {:#010x}", entry.crc32),
+                ));
+            }
+            buf
+        } else {
+            let zdec = match ws.zstd_dec.as_mut() {
+                Some(d) => d,
+                None => {
+                    ws.zstd_dec = Some(ZstdDecoder::new()?);
+                    ws.zstd_dec.as_mut().unwrap()
+                }
+            };
+            zdec.decompress_exact(
                 comp_slice,
                 &mut ws.small_out[..uncomp_len],
                 uncomp_len,
@@ -653,8 +698,13 @@ pub(crate) fn process_entry(
             &pair.comp
         } else {
             pair.out.resize(uncomp_len, 0);
-            ws.dec
-                .decompress_exact(&pair.comp, &mut pair.out, uncomp_len, &entry.display_name)?;
+            if entry.method == METHOD_DEFLATE {
+                ws.dec
+                    .decompress_exact(&pair.comp, &mut pair.out, uncomp_len, &entry.display_name)?;
+            } else {
+                ws.zstd_dec()?
+                    .decompress_exact(&pair.comp, &mut pair.out, uncomp_len, &entry.display_name)?;
+            }
             let crc = crc32_whole(&pair.out);
             if crc != entry.crc32 {
                 return Err(UnzippyError::runtime_entry(
@@ -787,6 +837,28 @@ pub(crate) fn process_entry(
                             cancel,
                             |chunk| guard.write_all(chunk, &entry.display_name),
                         ),
+                        METHOD_ZSTD => {
+                            let zdec = match ws.zstd_dec.as_mut() {
+                                Some(d) => d,
+                                None => {
+                                    ws.zstd_dec = Some(ZstdDecoder::new()?);
+                                    ws.zstd_dec.as_mut().unwrap()
+                                }
+                            };
+                            stream_zstd_entry_overlapped(
+                                &ws.reader,
+                                lfh.data_offset,
+                                entry.comp_size,
+                                entry.uncomp_size,
+                                entry.crc32,
+                                zdec,
+                                &mut ws.stream_in,
+                                chunks,
+                                &entry.display_name,
+                                cancel,
+                                |chunk| guard.write_all(chunk, &entry.display_name),
+                            )
+                        }
                         _ => unreachable!(),
                     }
                 } else {
@@ -813,6 +885,28 @@ pub(crate) fn process_entry(
                             cancel,
                             |chunk| guard.write_all(chunk, &entry.display_name),
                         ),
+                        METHOD_ZSTD => {
+                            let zdec = match ws.zstd_dec.as_mut() {
+                                Some(d) => d,
+                                None => {
+                                    ws.zstd_dec = Some(ZstdDecoder::new()?);
+                                    ws.zstd_dec.as_mut().unwrap()
+                                }
+                            };
+                            stream_zstd_entry(
+                                &ws.reader,
+                                lfh.data_offset,
+                                entry.comp_size,
+                                entry.uncomp_size,
+                                entry.crc32,
+                                zdec,
+                                &mut ws.stream_in,
+                                &mut ws.stream_out,
+                                &entry.display_name,
+                                cancel,
+                                |chunk| guard.write_all(chunk, &entry.display_name),
+                            )
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -868,6 +962,28 @@ pub(crate) fn process_entry(
                     cancel,
                     |_| Ok(()),
                 )?,
+                METHOD_ZSTD => {
+                    let zdec = match ws.zstd_dec.as_mut() {
+                        Some(d) => d,
+                        None => {
+                            ws.zstd_dec = Some(ZstdDecoder::new()?);
+                            ws.zstd_dec.as_mut().unwrap()
+                        }
+                    };
+                    stream_zstd_entry(
+                        &ws.reader,
+                        lfh.data_offset,
+                        entry.comp_size,
+                        entry.uncomp_size,
+                        entry.crc32,
+                        zdec,
+                        &mut ws.stream_in,
+                        &mut ws.stream_out,
+                        &entry.display_name,
+                        cancel,
+                        |_| Ok(()),
+                    )?
+                }
                 _ => unreachable!(),
             }
         }
