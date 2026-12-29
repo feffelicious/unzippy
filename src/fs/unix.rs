@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use crate::error::{Result, UnzippyError};
 use crate::fs::{DirOpenGate, FileMeta, PREALLOC_MIN_BYTES};
@@ -584,7 +584,7 @@ fn apply_unix_meta(
     entry_display: &str,
 ) -> Result<()> {
     if meta.creator_os == CREATOR_UNIX || meta.creator_os == CREATOR_MACOS {
-        let raw_mode = (meta.external_attrs >> 16) as u32 & 0o777;
+        let raw_mode = (meta.external_attrs >> 16) & 0o777;
         if raw_mode != 0 {
             let mask = unsafe {
                 let m = libc::umask(0);
