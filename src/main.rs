@@ -100,6 +100,22 @@ fn parse_args() -> Result<Option<CliArgs>> {
     if let Ok(v) = std::env::var("UNZIPPY_WHOLE_CAP") {
         opts.whole_buffer_cap = parse_size(&v)?;
     }
+    if let Ok(v) = std::env::var("UNZIPPY_PAR_DEFLATE") {
+        opts.parallel_deflate = match v.to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            _ => return Err(UnzippyError::usage(format!("invalid UNZIPPY_PAR_DEFLATE='{v}'"))),
+        };
+    }
+    if let Ok(v) = std::env::var("UNZIPPY_PAR_DEFLATE_MIN") {
+        opts.parallel_deflate_min_comp = parse_size(&v)? as u64;
+    }
+    if let Ok(v) = std::env::var("UNZIPPY_PAR_DEFLATE_MAX_RATIO") {
+        opts.parallel_deflate_max_ratio = v
+            .trim()
+            .parse()
+            .map_err(|_| UnzippyError::usage(format!("invalid UNZIPPY_PAR_DEFLATE_MAX_RATIO='{v}'")))?;
+    }
     let mut stats = false;
 
     while let Some(arg) = args.next() {

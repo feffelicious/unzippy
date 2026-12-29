@@ -23,6 +23,7 @@ fn deflate_raw(data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[derive(Clone)]
 struct ZipEntrySpec<'a> {
     name: &'a [u8],
     flags: u16,
@@ -861,4 +862,236 @@ fn fuzz_parse_plan_seeds_no_panic() {
             assert!(entry.next_lfh_offset <= index.cd_start);
         }
     }
+}
+
+fn make_realistic_entropy_payload(size: usize) -> Vec<u8> {
+    // Mix structured English/JSON-like records with deterministic PRNG tokens to hit ~3-4x deflate ratio.
+    let templates: [&[u8]; 4] = [
+        b"{\"event\":\"request\",\"service\":\"edge-gw\",\"status\":200,\"region\":\"eu-central-1\",\"payload\":\"",
+        b"SELECT id, user_id, path, size_bytes, crc32 FROM archive_entries ORDER BY offset LIMIT 64; ",
+        b"INFO worker=04 elapsed_ms=12.48 bytes_read=65536 cache=hit retry=0 trace=",
+        b"pub fn decode_block(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> { Ok(0) } // ",
+    ];
+    let mut out = Vec::with_capacity(size);
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    let hex = b"0123456789abcdef";
+    while out.len() < size {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let tpl = templates[((s >> 32) as usize) % templates.len()];
+        let take = tpl.len().min(size - out.len());
+        out.extend_from_slice(&tpl[..take]);
+        if out.len() >= size {
+            break;
+        }
+        // Emit 16..=40 pseudo-random bytes (lowers compressibility toward ~3-4x).
+        let n_hex = 16 + (((s >> 16) as usize) % 24);
+        for _ in 0..n_hex {
+            if out.len() >= size {
+                break;
+            }
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            out.push(hex[((s >> 28) & 0xF) as usize]);
+        }
+        if out.len() < size {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+fn make_mixed_stored_dynamic_payload(size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size);
+    let mut s: u64 = 0x1234_5678_9ABC_DEF0;
+    let chunk = 512 * 1024;
+    let mut idx = 0usize;
+    while out.len() < size {
+        let take = chunk.min(size - out.len());
+        if idx % 2 == 0 {
+            // Incompressible block -> zlib emits Stored (BTYPE=00) block.
+            for _ in 0..take {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                out.push((s >> 33) as u8);
+            }
+        } else {
+            // Compressible text -> zlib emits Dynamic (BTYPE=10) block.
+            out.extend_from_slice(&make_realistic_entropy_payload(take));
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn deflate_default(data: &[u8]) -> Vec<u8> {
+    use flate2::{Compress, Compression, FlushCompress};
+    let mut comp = Compress::new(Compression::default(), false);
+    let mut out = vec![0u8; data.len() + data.len() / 16 + 1024];
+    let st = comp.compress(data, &mut out, FlushCompress::Finish).unwrap();
+    assert_eq!(st, flate2::Status::StreamEnd);
+    out.truncate(comp.total_out() as usize);
+    out
+}
+
+#[test]
+fn phase2_parallel_deflate_round_trip_and_modes() {
+    let td = temp_dir("phase2-rt");
+
+    // 1. Mixed Stored + Dynamic (~16 MiB, ~8 MiB compressed -> triggers parallel splits).
+    let mixed = make_mixed_stored_dynamic_payload(16 * 1024 * 1024);
+    let mixed_spec = ZipEntrySpec {
+        name: b"mixed.bin",
+        flags: 0x0800,
+        method: 8,
+        crc: crc32(&mixed),
+        comp: deflate_default(&mixed),
+        uncomp_size: mixed.len() as u64,
+        lfh_extra: Vec::new(),
+        cd_extra: Vec::new(),
+        creator_os: 3,
+        ext_attrs: 0o100644 << 16,
+        disk_start: 0,
+        lfh_sig: 0x0403_4B50,
+        cd_sig: 0x0201_4B50,
+        lfh_method_override: None,
+        lfh_flags_override: None,
+    };
+    let z_mixed = td.join("mixed.zip");
+    fs::write(&z_mixed, build_zip(&[mixed_spec], b"")).unwrap();
+
+    let o_par = ExtractOptions {
+        threads: Some(4),
+        whole_buffer_cap: 0, // force streaming path so parallel DEFLATE runs on test fixtures
+        parallel_deflate: true,
+        parallel_deflate_min_comp: 64 * 1024,
+        ..Default::default()
+    };
+    let d_mixed = td.join("out_mixed");
+    let st_m = run(&z_mixed, &d_mixed, &o_par, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st_m.files, 1);
+    assert_eq!(fs::read(d_mixed.join("mixed.bin")).unwrap(), mixed);
+
+    // Verify-only `-t` mode matches cleanly too.
+    let o_test = ExtractOptions {
+        verify_only: true,
+        ..o_par.clone()
+    };
+    let st_t = run(&z_mixed, &td.join("unused"), &o_test, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st_t.files, 1);
+    assert!(!td.join("unused").exists());
+
+    // 2. Realistic ~3.5x entropy data (~20 MiB uncompressed -> ~5 MiB compressed, Dynamic blocks).
+    let real = make_realistic_entropy_payload(20 * 1024 * 1024);
+    let real_spec = ZipEntrySpec {
+        name: b"real.txt",
+        flags: 0x0800,
+        method: 8,
+        crc: crc32(&real),
+        comp: deflate_default(&real),
+        uncomp_size: real.len() as u64,
+        lfh_extra: Vec::new(),
+        cd_extra: Vec::new(),
+        creator_os: 3,
+        ext_attrs: 0o100644 << 16,
+        disk_start: 0,
+        lfh_sig: 0x0403_4B50,
+        cd_sig: 0x0201_4B50,
+        lfh_method_override: None,
+        lfh_flags_override: None,
+    };
+    let z_real = td.join("real.zip");
+    fs::write(&z_real, build_zip(&[real_spec], b"")).unwrap();
+    let d_real = td.join("out_real");
+    let st_r = run(&z_real, &d_real, &o_par, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st_r.files, 1);
+    assert!(st_r.workers_used >= 2, "expected parallel DEFLATE workers >= 2, got {}", st_r.workers_used);
+    assert_eq!(fs::read(d_real.join("real.txt")).unwrap(), real);
+
+    // 3. Tight `--max-mem 16 MiB` must complete cleanly without OOM.
+    let o_tight = ExtractOptions {
+        max_mem: 16 * 1024 * 1024,
+        ..o_par.clone()
+    };
+    let d_tight = td.join("out_tight");
+    run(&z_real, &d_tight, &o_tight, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(fs::read(d_tight.join("real.txt")).unwrap(), real);
+
+    // 4. Multi-block small compressible (~2 MiB) & single-block fallback.
+    let small_comp_data = make_realistic_entropy_payload(2 * 1024 * 1024);
+    let z_small = td.join("small.zip");
+    fs::write(&z_small, build_zip(&[ZipEntrySpec::deflated("small.bin", &small_comp_data)], b"")).unwrap();
+    let d_small = td.join("out_small");
+    run(&z_small, &d_small, &o_par, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(fs::read(d_small.join("small.bin")).unwrap(), small_comp_data);
+
+    let single_block = vec![b'A'; 128 * 1024];
+    let z_single = td.join("single.zip");
+    fs::write(&z_single, build_zip(&[ZipEntrySpec::deflated("single.bin", &single_block)], b"")).unwrap();
+    let d_single = td.join("out_single");
+    run(&z_single, &d_single, &o_par, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(fs::read(d_single.join("single.bin")).unwrap(), single_block);
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn phase2_parallel_deflate_rejects_bad_crc_trailing_and_truncated() {
+    let td = temp_dir("phase2-err");
+    let data = make_mixed_stored_dynamic_payload(4 * 1024 * 1024);
+    let comp = deflate_default(&data);
+    let valid_crc = crc32(&data);
+
+    let o_par = ExtractOptions {
+        threads: Some(4),
+        whole_buffer_cap: 0, // force streaming path so parallel DEFLATE runs on test fixtures
+        parallel_deflate: true,
+        parallel_deflate_min_comp: 64 * 1024,
+        ..Default::default()
+    };
+
+    // 1. Corrupt CRC.
+    let mut bad_crc = ZipEntrySpec {
+        name: b"bad_crc.bin",
+        flags: 0x0800,
+        method: 8,
+        crc: valid_crc ^ 0xFFFF_FFFF,
+        comp: comp.clone(),
+        uncomp_size: data.len() as u64,
+        lfh_extra: Vec::new(),
+        cd_extra: Vec::new(),
+        creator_os: 3,
+        ext_attrs: 0o100644 << 16,
+        disk_start: 0,
+        lfh_sig: 0x0403_4B50,
+        cd_sig: 0x0201_4B50,
+        lfh_method_override: None,
+        lfh_flags_override: None,
+    };
+    let z_crc = td.join("crc.zip");
+    fs::write(&z_crc, build_zip(&[bad_crc.clone()], b"")).unwrap();
+    let d_crc = td.join("out_crc");
+    let err = run(&z_crc, &d_crc, &o_par, Arc::new(AtomicBool::new(false))).unwrap_err();
+    assert_eq!(err.code, ExitCode::Runtime);
+    assert!(!d_crc.join("bad_crc.bin").exists());
+
+    // 2. Trailing compressed byte after BFINAL.
+    bad_crc.name = b"trailing.bin";
+    bad_crc.crc = valid_crc;
+    bad_crc.comp.push(0x00);
+    let z_trail = td.join("trail.zip");
+    fs::write(&z_trail, build_zip(&[bad_crc.clone()], b"")).unwrap();
+    let d_trail = td.join("out_trail");
+    let err2 = run(&z_trail, &d_trail, &o_par, Arc::new(AtomicBool::new(false))).unwrap_err();
+    assert_eq!(err2.code, ExitCode::Runtime);
+    assert!(!d_trail.join("trailing.bin").exists());
+
+    // 3. Truncated compressed stream.
+    bad_crc.name = b"trunc.bin";
+    bad_crc.comp = comp[..comp.len() - 64].to_vec();
+    let z_trunc = td.join("trunc.zip");
+    fs::write(&z_trunc, build_zip(&[bad_crc], b"")).unwrap();
+    let d_trunc = td.join("out_trunc");
+    let err3 = run(&z_trunc, &d_trunc, &o_par, Arc::new(AtomicBool::new(false))).unwrap_err();
+    assert_eq!(err3.code, ExitCode::Runtime);
+    assert!(!d_trunc.join("trunc.bin").exists());
+
+    let _ = fs::remove_dir_all(&td);
 }

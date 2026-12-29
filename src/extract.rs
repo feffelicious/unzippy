@@ -14,6 +14,7 @@ use crate::fs::{
     open_and_prepare_dirs,
 };
 use crate::io::{ArchiveFile, ArchiveReader};
+use crate::parallel_deflate::{ParallelDeflateOutcome, decode_deflate_parallel};
 use crate::plan::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan};
 use crate::zip::{METHOD_DEFLATE, METHOD_STORED, parse_index, read_and_verify_lfh};
 
@@ -23,6 +24,8 @@ pub const OVERLAP_CHUNK_COUNT: usize = 4;
 pub const OVERLAP_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub const OVERLAP_FALLBACK_CHUNK_BYTES: usize = 1024 * 1024;
 pub const OVERLAP_MIN_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_PARALLEL_DEFLATE_MIN_COMP: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_PARALLEL_DEFLATE_MAX_RATIO: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedMode {
@@ -56,6 +59,9 @@ pub struct ExtractOptions {
     pub force_parallel: bool,
     pub sched_mode: SchedMode,
     pub overlap_streaming: bool,
+    pub parallel_deflate: bool,
+    pub parallel_deflate_min_comp: u64,
+    pub parallel_deflate_max_ratio: u64,
 }
 
 impl Default for ExtractOptions {
@@ -77,6 +83,9 @@ impl Default for ExtractOptions {
             force_parallel: false,
             sched_mode: SchedMode::default(),
             overlap_streaming: false,
+            parallel_deflate: true,
+            parallel_deflate_min_comp: DEFAULT_PARALLEL_DEFLATE_MIN_COMP,
+            parallel_deflate_max_ratio: DEFAULT_PARALLEL_DEFLATE_MAX_RATIO,
         }
     }
 }
@@ -130,6 +139,7 @@ pub(crate) struct WorkerState {
     files_done: usize,
     dirs_done: usize,
     bytes_done: u64,
+    par_workers_used: usize,
 }
 
 impl WorkerState {
@@ -153,6 +163,7 @@ impl WorkerState {
             files_done: 0,
             dirs_done: 0,
             bytes_done: 0,
+            par_workers_used: 0,
         })
     }
 }
@@ -221,6 +232,15 @@ pub fn run(
     let allow_overlap = dest_fs.is_some()
         && opts.threads != Some(1)
         && (opts.overlap_streaming || spare_cores_overlap);
+    let allow_par_deflate = opts.threads != Some(1)
+        && opts.parallel_deflate
+        && mem_plan.workers >= 2
+        && plan.large_queue.len() < mem_plan.workers;
+    let par_workers = if allow_par_deflate {
+        mem_plan.workers
+    } else {
+        0
+    };
 
     if workers <= 1 {
         let mut ws = WorkerState::new(
@@ -238,11 +258,13 @@ pub fn run(
                 return Err(UnzippyError::runtime("cancelled"));
             }
             process_entry(
+                &archive,
                 &plan,
                 &plan.entries[idx],
                 dest_fs.as_ref(),
                 None,
                 allow_overlap,
+                par_workers,
                 opts,
                 &pool,
                 &cancel,
@@ -254,6 +276,9 @@ pub fn run(
         stats.bytes = ws.bytes_done;
         stats.whole_buffer_entries = ws.whole_count;
         stats.streaming_entries = ws.stream_count;
+        if ws.par_workers_used > stats.workers_used {
+            stats.workers_used = ws.par_workers_used;
+        }
     } else {
         let num_dirs = plan.dir_queues.len();
         let large_cursor = AtomicUsize::new(0);
@@ -276,7 +301,7 @@ pub fn run(
             cancel.store(true, Ordering::Relaxed);
         };
 
-        let worker_results: Vec<(usize, usize, u64, usize, usize)> = std::thread::scope(|s| {
+        let worker_results: Vec<(usize, usize, u64, usize, usize, usize)> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
             for worker_id in 0..workers {
                 let archive_ref = &archive;
@@ -300,7 +325,7 @@ pub fn run(
                         Ok(w) => w,
                         Err(e) => {
                             err_cb(e);
-                            return (0, 0, 0, 0, 0);
+                            return (0, 0, 0, 0, 0, 0);
                         }
                     };
 
@@ -316,11 +341,13 @@ pub fn run(
                         let entry = &plan_ref.entries[idx];
                         let gate = dir_gates_ref.get(entry.parent_dir as usize);
                         if let Err(e) = process_entry(
+                            archive_ref,
                             plan_ref,
                             entry,
                             dest_ref,
                             gate,
                             allow_overlap,
+                            par_workers,
                             opts,
                             pool_ref,
                             cancel_ref,
@@ -353,11 +380,13 @@ pub fn run(
                             let entry = &plan_ref.entries[idx];
                             let gate = dir_gates_ref.get(entry.parent_dir as usize);
                             if let Err(e) = process_entry(
+                                archive_ref,
                                 plan_ref,
                                 entry,
                                 dest_ref,
                                 gate,
                                 allow_overlap,
+                                par_workers,
                                 opts,
                                 pool_ref,
                                 cancel_ref,
@@ -389,11 +418,13 @@ pub fn run(
                                 let entry = &plan_ref.entries[idx];
                                 let gate = dir_gates_ref.get(entry.parent_dir as usize);
                                 if let Err(e) = process_entry(
+                                    archive_ref,
                                     plan_ref,
                                     entry,
                                     dest_ref,
                                     gate,
                                     allow_overlap,
+                                    par_workers,
                                     opts,
                                     pool_ref,
                                     cancel_ref,
@@ -412,24 +443,28 @@ pub fn run(
                         ws.bytes_done,
                         ws.whole_count,
                         ws.stream_count,
+                        ws.par_workers_used,
                     )
                 }));
             }
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or((0, 0, 0, 0, 0)))
+                .map(|h| h.join().unwrap_or((0, 0, 0, 0, 0, 0)))
                 .collect()
         });
 
         if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
         }
-        for (f, d, b, w, st) in worker_results {
+        for (f, d, b, w, st, pw) in worker_results {
             stats.files += f;
             stats.dirs_validated += d;
             stats.bytes += b;
             stats.whole_buffer_entries += w;
             stats.streaming_entries += st;
+            if pw > stats.workers_used {
+                stats.workers_used = pw;
+            }
         }
     }
 
@@ -440,11 +475,13 @@ pub fn run(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_entry(
+    archive: &ArchiveFile,
     plan: &ExtractionPlan,
     entry: &PlannedEntry,
     dest_fs: Option<&DestFs>,
     open_gate: Option<&DirOpenGate>,
     allow_overlap: bool,
+    par_workers: usize,
     opts: &ExtractOptions,
     pool: &SharedBudgetPool,
     cancel: &AtomicBool,
@@ -659,23 +696,17 @@ pub(crate) fn process_entry(
     }
 
     // Streaming bounded-memory fallback (always used above whole_buffer_cap or when pool is full).
+    let try_par_deflate = par_workers >= 2
+        && entry.method == METHOD_DEFLATE
+        && entry.comp_size >= opts.parallel_deflate_min_comp
+        && entry.uncomp_size <= entry.comp_size.saturating_mul(opts.parallel_deflate_max_ratio);
     if let Some(fs) = dest_fs {
         let meta = FileMeta {
             mtime: entry.mtime,
             creator_os: entry.creator_os,
             external_attrs: entry.external_attrs,
         };
-        let overlap = if allow_overlap && entry.uncomp_size >= OVERLAP_MIN_ENTRY_BYTES {
-            pool.try_acquire_overlap_chunks(OVERLAP_CHUNK_COUNT, OVERLAP_CHUNK_BYTES)
-                .or_else(|| {
-                    pool.try_acquire_overlap_chunks(
-                        OVERLAP_CHUNK_COUNT,
-                        OVERLAP_FALLBACK_CHUNK_BYTES,
-                    )
-                })
-        } else {
-            None
-        };
+        let mut par_used = 0usize;
         fs.write_entry_file(
             &plan.dirs,
             entry.parent_dir,
@@ -687,6 +718,50 @@ pub(crate) fn process_entry(
             open_gate,
             &entry.display_name,
             |guard| {
+                if try_par_deflate {
+                    let wrote_any = AtomicBool::new(false);
+                    let res = decode_deflate_parallel(
+                        archive,
+                        lfh.data_offset,
+                        entry.comp_size,
+                        entry.uncomp_size,
+                        entry.crc32,
+                        par_workers,
+                        pool.cap(),
+                        false,
+                        &entry.display_name,
+                        cancel,
+                        |chunk| {
+                            wrote_any.store(true, Ordering::Relaxed);
+                            guard.write_all(chunk, &entry.display_name)
+                        },
+                    )?;
+                    match res {
+                        ParallelDeflateOutcome::Completed { workers_used } => {
+                            par_used = workers_used;
+                            return Ok(());
+                        }
+                        ParallelDeflateOutcome::FallbackToSerial
+                            if !wrote_any.load(Ordering::Relaxed) => {}
+                        ParallelDeflateOutcome::FallbackToSerial => {
+                            return Err(UnzippyError::runtime_entry(
+                                &entry.display_name,
+                                "parallel DEFLATE fell back after emitting bytes",
+                            ));
+                        }
+                    }
+                }
+                let overlap = if allow_overlap && entry.uncomp_size >= OVERLAP_MIN_ENTRY_BYTES {
+                    pool.try_acquire_overlap_chunks(OVERLAP_CHUNK_COUNT, OVERLAP_CHUNK_BYTES)
+                        .or_else(|| {
+                            pool.try_acquire_overlap_chunks(
+                                OVERLAP_CHUNK_COUNT,
+                                OVERLAP_FALLBACK_CHUNK_BYTES,
+                            )
+                        })
+                } else {
+                    None
+                };
                 if let Some(mut ov) = overlap {
                     let chunks = std::mem::take(&mut ov.chunks);
                     match entry.method {
@@ -743,31 +818,58 @@ pub(crate) fn process_entry(
                 }
             },
         )?;
+        if par_used > ws.par_workers_used {
+            ws.par_workers_used = par_used;
+        }
     } else {
-        match entry.method {
-            METHOD_DEFLATE => stream_deflate_entry(
-                &ws.reader,
+        let mut par_done = false;
+        if try_par_deflate {
+            let res = decode_deflate_parallel(
+                archive,
                 lfh.data_offset,
                 entry.comp_size,
                 entry.uncomp_size,
                 entry.crc32,
-                &mut ws.stream_in,
-                &mut ws.stream_out,
+                par_workers,
+                pool.cap(),
+                true,
                 &entry.display_name,
                 cancel,
                 |_| Ok(()),
-            )?,
-            METHOD_STORED => stream_stored_entry(
-                &ws.reader,
-                lfh.data_offset,
-                entry.comp_size,
-                entry.crc32,
-                &mut ws.stream_out,
-                &entry.display_name,
-                cancel,
-                |_| Ok(()),
-            )?,
-            _ => unreachable!(),
+            )?;
+            if let ParallelDeflateOutcome::Completed { workers_used } = res {
+                if workers_used > ws.par_workers_used {
+                    ws.par_workers_used = workers_used;
+                }
+                par_done = true;
+            }
+        }
+        if !par_done {
+            match entry.method {
+                METHOD_DEFLATE => stream_deflate_entry(
+                    &ws.reader,
+                    lfh.data_offset,
+                    entry.comp_size,
+                    entry.uncomp_size,
+                    entry.crc32,
+                    &mut ws.stream_in,
+                    &mut ws.stream_out,
+                    &entry.display_name,
+                    cancel,
+                    |_| Ok(()),
+                )?,
+                METHOD_STORED => stream_stored_entry(
+                    &ws.reader,
+                    lfh.data_offset,
+                    entry.comp_size,
+                    entry.crc32,
+                    &mut ws.stream_out,
+                    &entry.display_name,
+                    cancel,
+                    |_| Ok(()),
+                )?,
+                _ => unreachable!(),
+            }
         }
     }
     ws.stream_count += 1;

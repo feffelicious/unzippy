@@ -371,6 +371,68 @@ def _generate_single_huge(zip_path: Path, manifest_path: Path) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
+OPTIONAL_CORPORA = ["single-huge-real"]
+
+
+def _generate_single_huge_real(zip_path: Path, manifest_path: Path) -> None:
+    """Stream-compress an optional 1 GiB corpus with realistic ~3-4x deflate ratio."""
+    total_size = 1 << 30
+    chunk_size = 8 << 20
+    templates = (
+        b'{"event":"request","service":"edge-gw","status":200,"region":"eu-central-1","payload":"',
+        b"SELECT id, user_id, path, size_bytes, crc32 FROM archive_entries ORDER BY offset LIMIT 64; ",
+        b"INFO worker=04 elapsed_ms=12.48 bytes_read=65536 cache=hit retry=0 trace=",
+        b"pub fn decode_block(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> { Ok(0) } // ",
+    )
+    slab = bytearray()
+    s = SEED ^ 0x9E3779B97F4A7C15
+    while len(slab) < (16 << 20):
+        s = (s * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        slab.extend(templates[(s >> 32) & 3])
+        n_hex = 16 + ((s >> 16) % 24)
+        tok = f"{s:016x}{(s ^ 0xA5A5A5A5A5A5A5A5):016x}{(s.bit_count() ^ (s >> 11)) & 0xFFFFFFFF:08x}".encode("ascii")
+        slab.extend(tok[:n_hex])
+        slab.append(10)
+    slab_bytes = bytes(slab[: 16 << 20])
+    slab_len = len(slab_bytes)
+
+    sha = hashlib.sha256()
+    crc = 0
+    co = zlib.compressobj(6, zlib.DEFLATED, -15)
+    comp_parts: list[bytes] = []
+    written = 0
+    idx = 0
+    while written < total_size:
+        take = min(chunk_size, total_size - written)
+        off = ((idx * 104729) % (slab_len - take)) if take < slab_len else 0
+        chunk = slab_bytes[off : off + take]
+        sha.update(chunk)
+        crc = zlib.crc32(chunk, crc) & 0xFFFFFFFF
+        comp_parts.append(co.compress(chunk))
+        written += take
+        idx += 1
+    comp_parts.append(co.flush())
+    comp = b"".join(comp_parts)
+    del comp_parts
+
+    zw = _ZipWriter(zip_path)
+    zw.add_file("huge_1g_real.log", 8, comp, total_size, crc)
+    zip_bytes = zw.close()
+
+    manifest = {
+        "corpus": "single-huge-real",
+        "seed": SEED,
+        "method": "deflate",
+        "file_count": 1,
+        "dir_count": 0,
+        "total_bytes": total_size,
+        "zip_bytes": zip_bytes,
+        "dirs": [],
+        "files": {"huge_1g_real.log": {"size": total_size, "sha256": sha.hexdigest()}},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
 def generate_corpus(name: str, out_dir: Path, force: bool, workers: int) -> None:
     zip_path = out_dir / f"{name}.zip"
     manifest_path = out_dir / f"{name}.manifest.json"
@@ -379,8 +441,11 @@ def generate_corpus(name: str, out_dir: Path, force: bool, workers: int) -> None
         return
 
     t0 = time.perf_counter()
-    if name == "single-huge":
-        _generate_single_huge(zip_path, manifest_path)
+    if name in ("single-huge", "single-huge-real"):
+        if name == "single-huge":
+            _generate_single_huge(zip_path, manifest_path)
+        else:
+            _generate_single_huge_real(zip_path, manifest_path)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         dt = time.perf_counter() - t0
         ratio = manifest["total_bytes"] / max(1, manifest["zip_bytes"])
@@ -443,10 +508,11 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 4))
     args = ap.parse_args()
 
+    valid_corpora = ALL_CORPORA + OPTIONAL_CORPORA
     selected = [c.strip() for c in args.corpora.split(",") if c.strip()] if args.corpora else ALL_CORPORA
     for c in selected:
-        if c not in ALL_CORPORA:
-            ap.error(f"unknown corpus '{c}'; choose from: {', '.join(ALL_CORPORA)}")
+        if c not in valid_corpora:
+            ap.error(f"unknown corpus '{c}'; choose from: {', '.join(valid_corpora)}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for name in selected:

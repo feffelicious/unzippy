@@ -16,6 +16,7 @@ path = "src/main.rs"
 crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 libdeflate-sys = "1"
+zlib-rs = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

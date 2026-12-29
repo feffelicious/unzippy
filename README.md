@@ -8,6 +8,7 @@ Fast, safe, multi-threaded `.zip` extractor written in Rust (Windows-first tunin
 
 - **Fast hybrid decoding:** Whole-buffer `libdeflate` (`libdeflate_deflate_decompress_ex`) for small/medium entries and streaming `flate2` (`zlib-rs`) + hardware `crc32fast` for large entries.
 - **Contention-aware parallelism:** Directory-batch scheduling on Windows (avoiding NTFS same-directory lock contention), depth-bucketed parallel disjoint-subtree directory creation, LPT large-entry ordering, and adaptive overlapped streaming (`4 × 2 MiB` ring buffer) when spare CPU cores are available.
+- **Speculative parallel DEFLATE (Phase 2):** Single huge compressed entries (`comp_size >= 32 MiB`, `ratio <= 16×`, spare cores available, `-j != 1`) are decoded across all worker threads using RFC 1951 zero-output bit-alignment prefixes, a 42-bit end-of-chunk sentinel, a fast `u64` register-cached `FastBitReader` + 10-bit `HuffTable`, bulk-copy marker decoding, a persistent `Barrier`-synchronized wave pool, parallel marker resolution & CRC-32 with `crc32_combine`, and an overlapped writer thread—with automatic sequential fallback on false-positive splits, single-block streams (e.g., `zlib` level-1 `deflate_quick`), or tight memory caps.
 - **Strict safety & integrity:** Outermost-first EOCD/ZIP64 discovery (blocks nested comment-ZIP takeover), upfront Central Directory non-overlap & `1032:1` zip-bomb checks, anchored parent directory handles (`NtCreateFile` / `openat` + `O_NOFOLLOW`), NTFS `$UpCase`-accurate 1:1 collision checks (`straße.txt` and `strasse.txt` coexist), safe sibling-temp overwrite under `-f`, and universal RAII `FileGuard` cleanup.
 - **Bounded memory:** Both Stage 1/2 index/planner memory (`--max-index-mem`) and retained worker/pool/overlap buffers (`--max-mem`) are strictly capped.
 
@@ -89,15 +90,34 @@ unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [--no-times]
 | `many-dirs` (30k f, 5,220 dirs) | **1.202s** | 1.94% | 24,968 f/s / 22.2 MiB | 1.921s | 0.073s | 3.183s | 3.079s | 9.526s | **2.56× vs `7z`** |
 | `mixed-tree` (5k f, 518.3 MiB) | **0.177s** | 1.54% | 2,924.7 MiB/s / 180.7 MiB | 0.491s | 0.042s | 0.838s | 1.191s | 2.774s | **4.73× vs `tar`** |
 | `large-multi` (32×32 MiB, 1 GiB) | **0.114s** | 0.21% | 8,958.5 MiB/s / 15.4 MiB | 0.446s | 0.023s | 0.396s | 0.962s | 2.212s | **3.47× vs `tar`** |
-| `single-huge` (1×2 GiB) | **0.628s** | 5.63% | 3,259.7 MiB/s / 12.8 MiB | 0.929s | 0.361s | 0.833s | 1.842s | 4.345s | **1.33× vs `tar`** |
+| `single-huge` (1×2 GiB, 34×) | **0.549s** | — | 3,729.1 MiB/s / 12.9 MiB | 0.929s | 0.258s | 0.833s | 1.842s | 4.345s | **1.52× vs `tar`** |
 | `stored-large` (32×32 MiB, 1 GiB) | **0.111s** | 2.08% | 9,212.8 MiB/s / 14.7 MiB | 0.419s | 0.064s | 0.447s | 0.628s | 2.916s | **4.03× vs `tar`** |
 
-*Noise = `1.2533 × (1.4826 × MAD / median) / sqrt(n)`. `unzippy -t` throughput on `large-multi` reached 45.2 GiB/s (synthetic template corpus).*
+*Noise = `1.2533 × (1.4826 × MAD / median) / sqrt(n)`. `unzippy -t` throughput on `large-multi` reached 45.2 GiB/s (synthetic template corpus). `single-huge` Phase 2 numbers from `bench/results/20261229-194218.json` (`n=5`; ratio `34× > 16×` stays on overlapped `zlib-rs` streaming, `-t` 7.94 GiB/s).*
 
-### Milestone 4 Interleaved A/B Gates
+### Phase 2 Speculative Parallel DEFLATE (`single-huge-real`, 1 GiB, 6.48× Ratio)
+
+Optional realistic-ratio corpus generated with `python bench/generate.py --corpora single-huge-real` (`1024.0 MiB` uncompressed, `158.0 MiB` compressed with `zlib` level 6 Dynamic Huffman blocks). Measured in `bench/results/20261229-194205.json` (`n=5`, 1 warmup, warm cache, 100% SHA-256 verified):
+
+| Tool | Median Wall Time | Range | Throughput | Peak RSS | Speedup of `unzippy` |
+|---|---:|---:|---:|---:|---|
+| **`unzippy` (Phase 2)** | **0.403s** | [0.395..0.421] | **2,539.7 MiB/s** | 295.8 MiB | **—** |
+| `unzippy -t` (Phase 2) | **0.217s** | [0.203..0.246] | **4,728.7 MiB/s** | 235.6 MiB | *(decode ceiling)* |
+| `unzippy -j 1` (serial) | 0.921s | [0.917..0.943] | 1,111.6 MiB/s | 5.0 MiB | **2.29× faster** |
+| `tar` (bsdtar 3.8.9) | 0.931s | [0.921..0.942] | 1,100.3 MiB/s | 6.0 MiB | **2.31× faster** |
+| `7z` (26.05) | 1.863s | [1.850..1.886] | 549.6 MiB/s | 8.4 MiB | **4.62× faster** |
+| `unzip` (Info-ZIP 6.00) | 3.008s | [2.996..3.019] | 340.5 MiB/s | 8.4 MiB | **7.46× faster** |
+
+### Interleaved A/B Gates
 
 - **4A-1 (Adaptive `4 × 2 MiB` overlapped streaming when spare cores exist, `20261229-172355.json`):** `single-huge` `0.8822s -> 0.5613s` (**+36.37%**, noise `0.37%`, `GAIN`); all other tested corpora `FLAT`.
 - **4B (Depth-bucketed parallel disjoint-subtree dir creation + `DEFAULT_DIR_CACHE_CAP = 1024`, `20261229-173421.json`):** `many-dirs` `1.4087s -> 1.1914s` (**+15.43%**, noise `1.27%`, `GAIN`); all other tested corpora `FLAT`.
+- **Phase 2 (Persistent `Barrier` wave speculative parallel DEFLATE, `ratio <= 16×`, `20261229-194105.json`):**
+  - `single-huge-real` (`n=7`): `0.7385s -> 0.4055s` (**+45.09%**, noise `0.35%`, `GAIN`)
+  - `single-huge` (`n=8`): `0.5386s -> 0.5459s` (`-1.36%`, noise `0.86%`, `FLAT`)
+  - `mixed-tree` (`n=25`): `0.1812s -> 0.1859s` (`-2.59%`, noise `2.23%`, `FLAT`)
+  - `small-flat` (`n=25`): `1.1227s -> 1.1685s` (`-4.08%`, noise `3.63%`, `FLAT`)
+  - `large-multi` (`n=25`): `0.0932s -> 0.0978s` (`-4.87%` / `+4.6 ms`, noise `1.63%`, `REGRESS` — Phase 2 is not invoked on `large-multi` since `large_queue.len() == 32 >= 16`; minor LTO layout/system drift, still `10,470 MiB/s` / **4.05× vs `tar`**).
 
 ## Testing & Fuzzing
 

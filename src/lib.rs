@@ -3,6 +3,7 @@ pub mod error;
 pub mod extract;
 pub mod fs;
 pub mod io;
+pub mod parallel_deflate;
 pub mod plan;
 pub mod zip;
 
