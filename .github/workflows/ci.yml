@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - name: Verify RLIMIT_NOFILE=64 clamping
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tempfile, zipfile
+          with tempfile.TemporaryDirectory() as td:
+              arc = os.path.join(td, "nested.zip")
+              with zipfile.ZipFile(arc, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for d in range(20):
+                      for f in range(5):
+                          zf.writestr(f"dir_{d}/file_{f}.txt", f"payload {d}-{f}\n" * 64)
+              bin_path = os.path.abspath("target/release/unzippy")
+              out_ok = os.path.join(td, "out_ok")
+              # Auto -j must clamp cleanly under ulimit -n 64 and exit 0.
+              r_ok = subprocess.run(
+                  ["bash", "-c", f"ulimit -n 64 && exec '{bin_path}' '{arc}' -d '{out_ok}'"],
+                  capture_output=True, text=True
+              )
+              assert r_ok.returncode == 0, f"auto -j failed: {r_ok.returncode} {r_ok.stderr}"
+              # Explicit -j 32 must fail upfront with exit code 2.
+              out_bad = os.path.join(td, "out_bad")
+              r_bad = subprocess.run(
+                  ["bash", "-c", f"ulimit -n 64 && exec '{bin_path}' '{arc}' -d '{out_bad}' -j 32"],
+                  capture_output=True, text=True
+              )
+              assert r_bad.returncode == 2, f"expected exit 2 for -j 32, got {r_bad.returncode}: {r_bad.stderr}"
+          print("ulimit -n 64 check passed!")
+          PY

@@ -1,0 +1,864 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use unzippy::extract::{ExtractOptions, run};
+use unzippy::plan::validate_default_dest_stem;
+use unzippy::{ExitCode, UnzippyError};
+
+fn crc32(data: &[u8]) -> u32 {
+    unsafe {
+        libdeflate_sys::libdeflate_crc32(0, data.as_ptr() as *const _, data.len())
+    }
+}
+
+fn deflate_raw(data: &[u8]) -> Vec<u8> {
+    use flate2::{Compress, Compression, FlushCompress};
+    let mut comp = Compress::new(Compression::default(), false);
+    let mut out = vec![0u8; data.len() + 64];
+    comp.compress(data, &mut out, FlushCompress::Finish).unwrap();
+    out.truncate(comp.total_out() as usize);
+    out
+}
+
+struct ZipEntrySpec<'a> {
+    name: &'a [u8],
+    flags: u16,
+    method: u16,
+    crc: u32,
+    comp: Vec<u8>,
+    uncomp_size: u64,
+    lfh_extra: Vec<u8>,
+    cd_extra: Vec<u8>,
+    creator_os: u8,
+    ext_attrs: u32,
+    disk_start: u16,
+    lfh_sig: u32,
+    cd_sig: u32,
+    lfh_method_override: Option<u16>,
+    lfh_flags_override: Option<u16>,
+}
+
+impl<'a> ZipEntrySpec<'a> {
+    fn stored(name: &'a str, data: &[u8]) -> Self {
+        Self {
+            name: name.as_bytes(),
+            flags: 0x0800,
+            method: 0,
+            crc: crc32(data),
+            comp: data.to_vec(),
+            uncomp_size: data.len() as u64,
+            lfh_extra: Vec::new(),
+            cd_extra: Vec::new(),
+            creator_os: 3,
+            ext_attrs: 0o100644 << 16,
+            disk_start: 0,
+            lfh_sig: 0x0403_4B50,
+            cd_sig: 0x0201_4B50,
+            lfh_method_override: None,
+            lfh_flags_override: None,
+        }
+    }
+
+    fn deflated(name: &'a str, data: &[u8]) -> Self {
+        Self {
+            name: name.as_bytes(),
+            flags: 0x0800,
+            method: 8,
+            crc: crc32(data),
+            comp: deflate_raw(data),
+            uncomp_size: data.len() as u64,
+            lfh_extra: Vec::new(),
+            cd_extra: Vec::new(),
+            creator_os: 3,
+            ext_attrs: 0o100644 << 16,
+            disk_start: 0,
+            lfh_sig: 0x0403_4B50,
+            cd_sig: 0x0201_4B50,
+            lfh_method_override: None,
+            lfh_flags_override: None,
+        }
+    }
+}
+
+fn build_zip(entries: &[ZipEntrySpec<'_>], comment: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    for e in entries {
+        offsets.push(out.len() as u32);
+        out.extend_from_slice(&e.lfh_sig.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // ver needed
+        out.extend_from_slice(&e.lfh_flags_override.unwrap_or(e.flags).to_le_bytes());
+        out.extend_from_slice(&e.lfh_method_override.unwrap_or(e.method).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // dos time
+        out.extend_from_slice(&((2026 - 1980) << 9 | 12 << 5 | 29u16).to_le_bytes()); // dos date
+        out.extend_from_slice(&e.crc.to_le_bytes());
+        out.extend_from_slice(&(e.comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(e.uncomp_size as u32).to_le_bytes());
+        out.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(e.lfh_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(e.name);
+        out.extend_from_slice(&e.lfh_extra);
+        out.extend_from_slice(&e.comp);
+    }
+    let cd_start = out.len() as u32;
+    for (i, e) in entries.iter().enumerate() {
+        out.extend_from_slice(&e.cd_sig.to_le_bytes());
+        let vmb = ((e.creator_os as u16) << 8) | 20;
+        out.extend_from_slice(&vmb.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&e.flags.to_le_bytes());
+        out.extend_from_slice(&e.method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&((2026 - 1980) << 9 | 12 << 5 | 29u16).to_le_bytes());
+        out.extend_from_slice(&e.crc.to_le_bytes());
+        out.extend_from_slice(&(e.comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(e.uncomp_size as u32).to_le_bytes());
+        out.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(e.cd_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&e.disk_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&e.ext_attrs.to_le_bytes());
+        out.extend_from_slice(&offsets[i].to_le_bytes());
+        out.extend_from_slice(e.name);
+        out.extend_from_slice(&e.cd_extra);
+    }
+    let cd_size = (out.len() as u32) - cd_start;
+    let cnt = entries.len() as u16;
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&cnt.to_le_bytes());
+    out.extend_from_slice(&cnt.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_start.to_le_bytes());
+    out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+    out.extend_from_slice(comment);
+    out
+}
+
+fn empty_eocd(cd_offset: u32) -> Vec<u8> {
+    let mut e = Vec::with_capacity(22);
+    e.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    e.extend_from_slice(&0u16.to_le_bytes());
+    e.extend_from_slice(&0u16.to_le_bytes());
+    e.extend_from_slice(&0u16.to_le_bytes());
+    e.extend_from_slice(&0u16.to_le_bytes());
+    e.extend_from_slice(&0u32.to_le_bytes());
+    e.extend_from_slice(&cd_offset.to_le_bytes());
+    e.extend_from_slice(&0u16.to_le_bytes());
+    e
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("unzippy-test-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn run_serial(zip_path: &Path, dest: &Path, opts: ExtractOptions) -> Result<unzippy::ExtractStats, UnzippyError> {
+    let mut o = opts;
+    o.threads = Some(1);
+    run(zip_path, dest, &o, Arc::new(AtomicBool::new(false)))
+}
+
+#[test]
+fn round_trip_empty_and_root_markers() {
+    let td = temp_dir("empty-root");
+    // Genuine empty ordinary archive at offset 0.
+    let z_empty = td.join("empty.zip");
+    fs::write(&z_empty, empty_eocd(0)).unwrap();
+    let d1 = td.join("d1");
+    let st = run_serial(&z_empty, &d1, ExtractOptions::default()).unwrap();
+    assert_eq!(st.files, 0);
+
+    // Genuine root directory markers (`./` and `././`).
+    let mut r1 = ZipEntrySpec::stored("./", &[]);
+    r1.ext_attrs = 0o040755 << 16;
+    let mut r2 = ZipEntrySpec::stored("././", &[]);
+    r2.ext_attrs = 0o040755 << 16;
+    let f = ZipEntrySpec::deflated("dir/hello.txt", b"hello world");
+    let z_root = td.join("root.zip");
+    fs::write(&z_root, build_zip(&[r1, r2, f], b"")).unwrap();
+    let d2 = td.join("d2");
+    let st = run_serial(&z_root, &d2, ExtractOptions::default()).unwrap();
+    assert_eq!(st.files, 1);
+    assert_eq!(st.dirs_validated, 2);
+    assert_eq!(fs::read(d2.join("dir/hello.txt")).unwrap(), b"hello world");
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn default_dest_stem_rules() {
+    assert_eq!(validate_default_dest_stem(Path::new("foo.zip")).unwrap(), "foo");
+    assert_eq!(validate_default_dest_stem(Path::new("archive.tar.zip")).unwrap(), "archive.tar");
+    if cfg!(windows) {
+        assert_eq!(validate_default_dest_stem(Path::new("NUL.zip")).unwrap_err().code, ExitCode::Usage);
+        assert_eq!(validate_default_dest_stem(Path::new("COM1.zip")).unwrap_err().code, ExitCode::Usage);
+    }
+    assert_eq!(validate_default_dest_stem(Path::new(".zip")).unwrap_err().code, ExitCode::Usage);
+}
+
+#[test]
+fn creator_os_unix_bits_only_checked_for_unix() {
+    let td = temp_dir("creator-os");
+    // DOS creator (0) with misleading symlink mode bits in upper 16 bits must extract normally!
+    let mut e = ZipEntrySpec::stored("dos_file.txt", b"ok");
+    e.creator_os = 0;
+    e.ext_attrs = 0o120777 << 16;
+    let z = td.join("dos.zip");
+    fs::write(&z, build_zip(&[e], b"")).unwrap();
+    let d = td.join("out");
+    run_serial(&z, &d, ExtractOptions::default()).unwrap();
+    assert_eq!(fs::read(d.join("dos_file.txt")).unwrap(), b"ok");
+
+    // Unix creator (3) with symlink mode MUST be rejected with exit code 3.
+    let mut u = ZipEntrySpec::stored("link", b"target");
+    u.creator_os = 3;
+    u.ext_attrs = 0o120777 << 16;
+    let z2 = td.join("unix_sym.zip");
+    fs::write(&z2, build_zip(&[u], b"")).unwrap();
+    let err = run_serial(&z2, &td.join("out2"), ExtractOptions::default()).unwrap_err();
+    assert_eq!(err.code, ExitCode::Rejected);
+    assert!(!td.join("out2").exists());
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_ntfs_sharp_s_coexists() {
+    let td = temp_dir("sharp-s");
+    let e1 = ZipEntrySpec::stored("straße.txt", b"sharp");
+    let e2 = ZipEntrySpec::stored("strasse.txt", b"double");
+    let z = td.join("de.zip");
+    fs::write(&z, build_zip(&[e1, e2], b"")).unwrap();
+    let d = td.join("out");
+    run_serial(&z, &d, ExtractOptions::default()).unwrap();
+    assert_eq!(fs::read(d.join("straße.txt")).unwrap(), b"sharp");
+    assert_eq!(fs::read(d.join("strasse.txt")).unwrap(), b"double");
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn o30_comment_zip_never_hijacks_damaged_outer() {
+    let td = temp_dir("o30");
+    let nested = build_zip(&[ZipEntrySpec::stored("b.txt", b"nested")], b"");
+    // 1. Intact outer + intact nested => ambiguous (exit 3).
+    let both = build_zip(&[ZipEntrySpec::stored("a.txt", b"outer")], &nested);
+    let p_both = td.join("both.zip");
+    fs::write(&p_both, &both).unwrap();
+    assert_eq!(
+        run_serial(&p_both, &td.join("o1"), ExtractOptions::default()).unwrap_err().code,
+        ExitCode::Rejected
+    );
+
+    // 2. Corrupted outer LFH + intact nested => exit 3.
+    let mut bad_lfh = both.clone();
+    bad_lfh[0] = b'X';
+    let p_lfh = td.join("bad_lfh.zip");
+    fs::write(&p_lfh, &bad_lfh).unwrap();
+    assert_eq!(
+        run_serial(&p_lfh, &td.join("o2"), ExtractOptions::default()).unwrap_err().code,
+        ExitCode::Rejected
+    );
+
+    // 3. Corrupted outer CD signature + intact nested => exit 3.
+    let mut bad_cd = both.clone();
+    let cd_pos = bad_cd.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
+    bad_cd[cd_pos] = b'X';
+    let p_cd = td.join("bad_cd.zip");
+    fs::write(&p_cd, &bad_cd).unwrap();
+    assert_eq!(
+        run_serial(&p_cd, &td.join("o3"), ExtractOptions::default()).unwrap_err().code,
+        ExitCode::Rejected
+    );
+
+    // 4. Corrupted outer EOCD cd_size (47->45) + intact nested => exit 3.
+    let outer_eocd_pos = both.windows(4).position(|w| w == [0x50, 0x4b, 0x05, 0x06]).unwrap();
+    let mut bad_size = both.clone();
+    bad_size[outer_eocd_pos + 12] = bad_size[outer_eocd_pos + 12].saturating_sub(2);
+    let p_sz = td.join("bad_size.zip");
+    fs::write(&p_sz, &bad_size).unwrap();
+    assert_eq!(
+        run_serial(&p_sz, &td.join("o4"), ExtractOptions::default()).unwrap_err().code,
+        ExitCode::Rejected
+    );
+
+    // 5. Corrupted outer EOCD entry count (1->2) + intact nested => exit 3.
+    let mut bad_cnt = both.clone();
+    bad_cnt[outer_eocd_pos + 8] = 2;
+    bad_cnt[outer_eocd_pos + 10] = 2;
+    let p_cnt = td.join("bad_cnt.zip");
+    fs::write(&p_cnt, &bad_cnt).unwrap();
+    assert_eq!(
+        run_serial(&p_cnt, &td.join("o5"), ExtractOptions::default()).unwrap_err().code,
+        ExitCode::Rejected
+    );
+
+    // 6. Embedded empty EOCD in comment of valid 2-entry archive => extracts both files!
+    let valid_two = build_zip(
+        &[ZipEntrySpec::stored("x.txt", b"1"), ZipEntrySpec::stored("y.txt", b"2")],
+        &empty_eocd(0),
+    );
+    let p_empty_cmt = td.join("empty_cmt.zip");
+    fs::write(&p_empty_cmt, &valid_two).unwrap();
+    let d_ok = td.join("ok");
+    let st = run_serial(&p_empty_cmt, &d_ok, ExtractOptions::default()).unwrap();
+    assert_eq!(st.files, 2);
+
+    // 7. Embedded empty EOCD with cd_offset=180 in comment of valid archive => still extracts both!
+    let valid_two_180 = build_zip(
+        &[ZipEntrySpec::stored("x.txt", b"1"), ZipEntrySpec::stored("y.txt", b"2")],
+        &empty_eocd(180),
+    );
+    let p_180 = td.join("empty_cmt_180.zip");
+    fs::write(&p_180, &valid_two_180).unwrap();
+    let st = run_serial(&p_180, &td.join("ok180"), ExtractOptions::default()).unwrap();
+    assert_eq!(st.files, 2);
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn o31_deflate_stream_end_and_exact_consumption() {
+    let td = temp_dir("o31");
+    let cases: &[(&str, &[u8], u32, u64)] = &[
+        // Truncated missing final block (`73 04`)
+        ("trunc.bin", &[0x73, 0x04], crc32(b"a"), 1),
+        // Trailing compressed byte (`03 00 00`)
+        ("trail.bin", &[0x03, 0x00, 0x00], crc32(b""), 0),
+        // Non-final empty stored block (`00 00 00 ff ff`)
+        ("nonfinal.bin", &[0x00, 0x00, 0x00, 0xff, 0xff], crc32(b""), 0),
+    ];
+    for (name, bytes, crc, uncomp) in cases {
+        let mut e = ZipEntrySpec::stored(name, &[]);
+        e.method = 8;
+        e.comp = bytes.to_vec();
+        e.uncomp_size = *uncomp;
+        e.crc = *crc;
+        let z = td.join(format!("{name}.zip"));
+        fs::write(&z, build_zip(&[e], b"")).unwrap();
+
+        // Whole-buffer path must reject.
+        let o_wb = ExtractOptions {
+            whole_buffer_cap: 1024,
+            ..Default::default()
+        };
+        let err = run_serial(&z, &td.join(format!("wb-{name}")), o_wb).unwrap_err();
+        assert_eq!(err.code, ExitCode::Runtime, "whole-buffer should fail for {name}");
+
+        // Forced streaming path must reject (cap = 0? Use verify_only with whole_buffer_cap=0).
+        let o_st = ExtractOptions {
+            whole_buffer_cap: 0,
+            verify_only: true,
+            ..Default::default()
+        };
+        let err2 = run_serial(&z, &td.join("unused"), o_st).unwrap_err();
+        assert_eq!(err2.code, ExitCode::Runtime, "streaming -t should fail for {name}");
+    }
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn o7_lfh_extra_overlap_and_bad_entry_exit_codes() {
+    let td = temp_dir("o7");
+    // Entry 0 bad LFH signature => exit code 3, untouched destination.
+    let mut e0_bad = ZipEntrySpec::stored("a.txt", b"a");
+    e0_bad.lfh_sig = 0xDEAD_BEEF;
+    let z0 = td.join("bad0.zip");
+    fs::write(&z0, build_zip(&[e0_bad], b"")).unwrap();
+    let d0 = td.join("d0");
+    assert_eq!(run_serial(&z0, &d0, ExtractOptions::default()).unwrap_err().code, ExitCode::Rejected);
+    assert!(!d0.exists());
+
+    // Entry 1 bad LFH signature => exit code 1.
+    let e0 = ZipEntrySpec::stored("a.txt", b"a");
+    let mut e1_bad = ZipEntrySpec::stored("b.txt", b"b");
+    e1_bad.lfh_sig = 0xDEAD_BEEF;
+    let z1 = td.join("bad1.zip");
+    fs::write(&z1, build_zip(&[e0, e1_bad], b"")).unwrap();
+    let d1 = td.join("d1");
+    assert_eq!(run_serial(&z1, &d1, ExtractOptions::default()).unwrap_err().code, ExitCode::Runtime);
+
+    // Differing LFH extra vs CD extra that actually pushes payload past next_lfh_offset => exit 1.
+    let mut raw = build_zip(
+        &[ZipEntrySpec::stored("a", b"x"), ZipEntrySpec::stored("b", b"y")],
+        b"",
+    );
+    // Patch entry 0's LFH extra_len field (bytes 28..30) from 0 to 4 WITHOUT shifting entry 1.
+    raw[28] = 4;
+    raw[29] = 0;
+    let z_ov = td.join("ov.zip");
+    fs::write(&z_ov, raw).unwrap();
+    let d_ov = td.join("dov");
+    assert_eq!(run_serial(&z_ov, &d_ov, ExtractOptions::default()).unwrap_err().code, ExitCode::Runtime);
+    assert!(!d_ov.join("a").exists());
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn o20_o34_deep_path_rejected_without_oom() {
+    let td = temp_dir("deep");
+    let mut deep = String::new();
+    for _ in 0..32_767 {
+        deep.push_str("a/");
+    }
+    deep.push('x');
+    let e = ZipEntrySpec::stored(&deep, b"");
+    let z = td.join("deep.zip");
+    fs::write(&z, build_zip(&[e], b"")).unwrap();
+    let d = td.join("out");
+    assert_eq!(run_serial(&z, &d, ExtractOptions::default()).unwrap_err().code, ExitCode::Rejected);
+    assert!(!d.exists());
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn o10_memory_admission_and_whole_buffer_boundary() {
+    let td = temp_dir("mem");
+    let payload: Vec<u8> = (0..(128 * 1024 + 1)).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    let z = td.join("boundary.zip");
+    fs::write(
+        &z,
+        build_zip(
+            &[
+                ZipEntrySpec::deflated("below.bin", &payload[..64 * 1024 - 1]),
+                ZipEntrySpec::deflated("at.bin", &payload[..64 * 1024]),
+                ZipEntrySpec::deflated("above.bin", &payload[..64 * 1024 + 1]),
+            ],
+            b"",
+        ),
+    )
+    .unwrap();
+
+    // Explicit -j 32 under 8 MiB must fail upfront with exit code 2.
+    let o_bad = ExtractOptions {
+        max_mem: 8 * 1024 * 1024,
+        threads: Some(32),
+        ..Default::default()
+    };
+    assert_eq!(
+        run(&z, &td.join("bad"), &o_bad, Arc::new(AtomicBool::new(false)))
+            .unwrap_err()
+            .code,
+        ExitCode::Usage
+    );
+
+    // Check boundary with whole_buffer_cap = 64 KiB.
+    let o = ExtractOptions {
+        whole_buffer_cap: 64 * 1024,
+        ..Default::default()
+    };
+    let d = td.join("out");
+    let st = run_serial(&z, &d, o).unwrap();
+    assert_eq!(st.whole_buffer_entries, 2);
+    assert_eq!(st.streaming_entries, 1);
+    assert_eq!(fs::read(d.join("below.bin")).unwrap(), &payload[..64 * 1024 - 1]);
+    assert_eq!(fs::read(d.join("at.bin")).unwrap(), &payload[..64 * 1024]);
+    assert_eq!(fs::read(d.join("above.bin")).unwrap(), &payload[..64 * 1024 + 1]);
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn overwrite_protects_hardlink_readonly_and_self_archive() {
+    let td = temp_dir("overwrite");
+    let ext_file = td.join("external.txt");
+    fs::write(&ext_file, b"EXTERNAL-ORIGINAL").unwrap();
+
+    let d = td.join("dest");
+    fs::create_dir_all(&d).unwrap();
+    let target = d.join("target.txt");
+    fs::hard_link(&ext_file, &target).unwrap();
+
+    // Mark target read-only on Windows/Unix to verify `-f` handles read-only targets too!
+    let mut perms = fs::metadata(&target).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&target, perms).unwrap();
+
+    let z = td.join("upd.zip");
+    fs::write(&z, build_zip(&[ZipEntrySpec::deflated("target.txt", b"NEW-CONTENT")], b"")).unwrap();
+
+    // Without `-f` => refuses overwrite (exit code 1).
+    let err = run_serial(&z, &d, ExtractOptions::default()).unwrap_err();
+    assert_eq!(err.code, ExitCode::Runtime);
+
+    // With `-f` => atomically replaces directory entry WITHOUT modifying external hard-link peer!
+    let o_f = ExtractOptions {
+        overwrite: true,
+        ..Default::default()
+    };
+    run_serial(&z, &d, o_f.clone()).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"NEW-CONTENT");
+    assert_eq!(fs::read(&ext_file).unwrap(), b"EXTERNAL-ORIGINAL");
+
+    // Failed streamed overwrite must preserve previous target intact and remove temp sibling!
+    let mut bad_e = ZipEntrySpec::deflated("target.txt", b"SHOULD-FAIL");
+    bad_e.crc ^= 0xFFFF_FFFF;
+    let z_bad = td.join("bad_upd.zip");
+    fs::write(&z_bad, build_zip(&[bad_e], b"")).unwrap();
+    let mut o_bad = o_f.clone();
+    o_bad.whole_buffer_cap = 0; // force streaming
+    assert_eq!(run_serial(&z_bad, &d, o_bad).unwrap_err().code, ExitCode::Runtime);
+    assert_eq!(fs::read(&target).unwrap(), b"NEW-CONTENT");
+    let leftovers: Vec<_> = fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".unzippy."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+    // Self-archive overwrite rejected cleanly.
+    let self_zip = d.join("self.zip");
+    fs::write(&self_zip, build_zip(&[ZipEntrySpec::stored("self.zip", b"clobber")], b"")).unwrap();
+    assert_eq!(run_serial(&self_zip, &d, o_f).unwrap_err().code, ExitCode::Runtime);
+
+    // Clean read-only flag before removing temp_dir.
+    #[cfg(windows)]
+    {
+        let mut p = fs::metadata(&ext_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        let _ = fs::set_permissions(&ext_file, p);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&ext_file, fs::Permissions::from_mode(0o644));
+    }
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn cli_auto_dest_stem_extraction() {
+    let td = temp_dir("cli-stem");
+    let zip_path = td.join("sample_bundle.zip");
+    fs::write(&zip_path, build_zip(&[ZipEntrySpec::deflated("hi.txt", b"yo")], b"")).unwrap();
+    let bin = env!("CARGO_BIN_EXE_unzippy");
+    let status = Command::new(bin)
+        .current_dir(&td)
+        .args(["sample_bundle.zip", "-j", "1"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "expected exit 0, got {status}");
+    assert_eq!(fs::read(td.join("sample_bundle/hi.txt")).unwrap(), b"yo");
+    let _ = fs::remove_dir_all(&td);
+}
+
+fn run_parallel(
+    zip_path: &Path,
+    dest: &Path,
+    threads: Option<usize>,
+    mut opts: ExtractOptions,
+) -> Result<unzippy::ExtractStats, UnzippyError> {
+    opts.threads = threads;
+    opts.force_parallel = true;
+    run(zip_path, dest, &opts, Arc::new(AtomicBool::new(false)))
+}
+
+#[test]
+fn parallel_suite_multi_dir_and_workers() {
+    let td = temp_dir("par-suite");
+    let mut specs = Vec::new();
+    let names: Vec<String> = (0..64).map(|i| format!("d{}/f{i}.bin", i % 8)).collect();
+    let payloads: Vec<Vec<u8>> = (0..64)
+        .map(|i| vec![(i * 37) as u8; 1024 + (i % 7) * 512])
+        .collect();
+    for i in 0..64 {
+        let s = if i % 2 == 0 {
+            ZipEntrySpec::deflated(&names[i], &payloads[i])
+        } else {
+            ZipEntrySpec::stored(&names[i], &payloads[i])
+        };
+        specs.push(s);
+    }
+    let z = td.join("many.zip");
+    fs::write(&z, build_zip(&specs, b"")).unwrap();
+
+    for threads in [Some(1), Some(2), None] {
+        let d = td.join(format!("out-{threads:?}"));
+        let st = run_parallel(&z, &d, threads, ExtractOptions::default()).unwrap();
+        assert_eq!(st.files, 64);
+        for i in 0..64 {
+            assert_eq!(fs::read(d.join(&names[i])).unwrap(), payloads[i]);
+        }
+    }
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn parallel_streaming_overlap_and_error_cleanup() {
+    let td = temp_dir("par-overlap");
+    let big_def: Vec<u8> = (0..(3 * 1024 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+    let big_sto: Vec<u8> = (0..(3 * 1024 * 1024)).map(|i| ((i * 29) % 241) as u8).collect();
+
+    let z = td.join("big.zip");
+    fs::write(
+        &z,
+        build_zip(
+            &[
+                ZipEntrySpec::deflated("big_def.bin", &big_def),
+                ZipEntrySpec::stored("big_sto.bin", &big_sto),
+            ],
+            b"",
+        ),
+    )
+    .unwrap();
+
+    let d = td.join("out");
+    let o = ExtractOptions {
+        whole_buffer_cap: 0, // force streaming + overlap ring buffers (>= 2 MiB)
+        overlap_streaming: true,
+        ..Default::default()
+    };
+    let st = run_parallel(&z, &d, Some(4), o.clone()).unwrap();
+    assert_eq!(st.files, 2);
+    assert_eq!(st.streaming_entries, 2);
+    assert!(st.peak_pool_retained > 0, "expected overlap pool chunks to be reserved");
+    assert_eq!(fs::read(d.join("big_def.bin")).unwrap(), big_def);
+    assert_eq!(fs::read(d.join("big_sto.bin")).unwrap(), big_sto);
+
+    // Corrupt CRC of a >2 MiB overlapped streamed file -> must fail (exit 1) and remove partial file!
+    let mut bad = ZipEntrySpec::deflated("corrupt_big.bin", &big_def);
+    bad.crc ^= 0xDEAD_BEEF;
+    let z_bad = td.join("bad_big.zip");
+    fs::write(&z_bad, build_zip(&[bad], b"")).unwrap();
+    let d_bad = td.join("out_bad");
+    let err = run_parallel(&z_bad, &d_bad, Some(4), o).unwrap_err();
+    assert_eq!(err.code, ExitCode::Runtime);
+    assert!(!d_bad.join("corrupt_big.bin").exists());
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn parallel_max_mem_budget_enforced() {
+    let td = temp_dir("par-mem");
+    let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 199) as u8).collect();
+    let names: Vec<String> = (0..12).map(|i| format!("f{i}.bin")).collect();
+    let specs: Vec<ZipEntrySpec<'_>> = names
+        .iter()
+        .map(|n| ZipEntrySpec::deflated(n, &payload))
+        .collect();
+    let z = td.join("mem.zip");
+    fs::write(&z, build_zip(&specs, b"")).unwrap();
+
+    let d = td.join("out");
+    let o = ExtractOptions {
+        max_mem: 8 * 1024 * 1024,
+        whole_buffer_cap: 16 * 1024 * 1024,
+        ..Default::default()
+    };
+    let st = run_parallel(&z, &d, Some(4), o).unwrap();
+    assert_eq!(st.files, 12);
+    assert!(
+        st.peak_pool_retained <= 8 * 1024 * 1024,
+        "peak_pool_retained {} exceeded 8 MiB",
+        st.peak_pool_retained
+    );
+    for n in &names {
+        assert_eq!(fs::read(d.join(n)).unwrap(), payload);
+    }
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn tiled_2979_eocd_dos_rejected_fast() {
+    let td = temp_dir("eocd-dos");
+    // 2,979 back-to-back 22-byte EOCD records (65,538 bytes).
+    let mut data = Vec::with_capacity(2979 * 22);
+    for i in 0..2979usize {
+        let comment_len = ((2979 - 1 - i) * 22) as u16;
+        let mut rec = Vec::with_capacity(22);
+        rec.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&1u16.to_le_bytes());
+        rec.extend_from_slice(&1u16.to_le_bytes());
+        rec.extend_from_slice(&46u32.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&comment_len.to_le_bytes());
+        data.extend_from_slice(&rec);
+    }
+    let z = td.join("dos.zip");
+    fs::write(&z, &data).unwrap();
+    let t0 = std::time::Instant::now();
+    let err = run_serial(&z, &td.join("out"), ExtractOptions::default()).unwrap_err();
+    assert_eq!(err.code, ExitCode::Rejected);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    assert!(!td.join("out").exists());
+    let _ = fs::remove_dir_all(&td);
+}
+
+fn build_zip64_single(name: &str, data: &[u8], bad_record_size: bool) -> Vec<u8> {
+    let comp = deflate_raw(data);
+    let crc = crc32(data);
+    let mut out = Vec::new();
+    let lfh_off = out.len() as u64;
+    let mut z64_extra = Vec::new();
+    z64_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+    z64_extra.extend_from_slice(&24u16.to_le_bytes()); // uncomp + comp + offset
+    z64_extra.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    z64_extra.extend_from_slice(&(comp.len() as u64).to_le_bytes());
+    z64_extra.extend_from_slice(&lfh_off.to_le_bytes());
+
+    // LFH
+    out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&0x0800u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&((2026 - 1980) << 9 | 12 << 5 | 29u16).to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&comp);
+
+    // CD
+    let cd_start = out.len() as u64;
+    out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+    out.extend_from_slice(&((3u16 << 8) | 45).to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&0x0800u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&((2026 - 1980) << 9 | 12 << 5 | 29u16).to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // sentinel comp
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // sentinel uncomp
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(z64_extra.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // sentinel lfh_off
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&z64_extra);
+    let cd_size = (out.len() as u64) - cd_start;
+
+    // ZIP64 EOCD
+    let eocd64_off = out.len() as u64;
+    let rec_size: u64 = if bad_record_size { 40 } else { 44 };
+    out.extend_from_slice(&0x0606_4B50u32.to_le_bytes());
+    out.extend_from_slice(&rec_size.to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // disk_num
+    out.extend_from_slice(&0u32.to_le_bytes()); // cd_start_disk
+    out.extend_from_slice(&1u64.to_le_bytes()); // entries_on_disk
+    out.extend_from_slice(&1u64.to_le_bytes()); // total_entries
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_start.to_le_bytes());
+
+    // ZIP64 EOCD Locator
+    out.extend_from_slice(&0x0706_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&eocd64_off.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+
+    // Legacy EOCD with sentinels
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn zip64_extra_and_locator_round_trip() {
+    let td = temp_dir("zip64");
+    let z_ok = td.join("ok64.zip");
+    fs::write(&z_ok, build_zip64_single("hello64.txt", b"zip64 works!", false)).unwrap();
+    let d = td.join("out");
+    run_parallel(&z_ok, &d, Some(2), ExtractOptions::default()).unwrap();
+    assert_eq!(fs::read(d.join("hello64.txt")).unwrap(), b"zip64 works!");
+
+    let z_bad = td.join("bad64.zip");
+    fs::write(&z_bad, build_zip64_single("bad64.txt", b"nope", true)).unwrap();
+    let err = run_serial(&z_bad, &td.join("out_bad"), ExtractOptions::default()).unwrap_err();
+    assert_eq!(err.code, ExitCode::Rejected);
+    assert!(!td.join("out_bad").exists());
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn extended_timestamp_0x5455_restored_and_skipped() {
+    let td = temp_dir("mtime-5455");
+    let target_epoch: u32 = 1_700_000_000; // 2023-11-14T22:13:20Z
+    let mut cd_extra = Vec::new();
+    cd_extra.extend_from_slice(&0x5455u16.to_le_bytes());
+    cd_extra.extend_from_slice(&5u16.to_le_bytes());
+    cd_extra.push(0x01); // mtime present
+    cd_extra.extend_from_slice(&target_epoch.to_le_bytes());
+
+    let mut e = ZipEntrySpec::stored("ts.txt", b"timestamped");
+    e.cd_extra = cd_extra;
+    let z = td.join("ts.zip");
+    fs::write(&z, build_zip(&[e], b"")).unwrap();
+
+    let d1 = td.join("with_times");
+    run_parallel(&z, &d1, Some(2), ExtractOptions::default()).unwrap();
+    let m1 = fs::metadata(d1.join("ts.txt")).unwrap().modified().unwrap();
+    let secs1 = m1.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(secs1, target_epoch as u64);
+
+    let d2 = td.join("no_times");
+    let o2 = ExtractOptions {
+        restore_times: false,
+        ..Default::default()
+    };
+    run_parallel(&z, &d2, Some(2), o2).unwrap();
+    let m2 = fs::metadata(d2.join("ts.txt")).unwrap().modified().unwrap();
+    let secs2 = m2.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert_ne!(secs2, target_epoch as u64);
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn fuzz_parse_plan_seeds_no_panic() {
+    use unzippy::plan::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, PlanLimits, build_plan};
+    use unzippy::zip::parse_index_from_slice;
+
+    let seeds: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0u8; 21],
+        vec![0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0],
+        empty_eocd(0),
+        empty_eocd(123),
+        build_zip(&[ZipEntrySpec::deflated("ok/a.txt", b"hello")], b""),
+        build_zip64_single("z64.bin", b"zip64 payload", false),
+        build_zip64_single("z64_bad.bin", b"bad", true),
+        (0..2048u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect(),
+    ];
+    let limits = PlanLimits {
+        max_index_mem: 4 * 1024 * 1024,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_dirs: DEFAULT_MAX_DIRS,
+        max_output: Some(64 * 1024 * 1024),
+    };
+    for seed in &seeds {
+        let Ok(index) = parse_index_from_slice(seed, 4 * 1024 * 1024) else {
+            continue;
+        };
+        let Ok(plan) = build_plan(&index, &limits) else {
+            continue;
+        };
+        for dir in &plan.dirs[1..] {
+            assert!(!dir.name.is_empty());
+            assert_ne!(dir.name, "..");
+            assert!(!dir.name.contains('/'));
+        }
+        for entry in &plan.entries {
+            assert!(entry.next_lfh_offset <= index.cd_start);
+        }
+    }
+}

@@ -1,0 +1,10 @@
+pub mod codec;
+pub mod error;
+pub mod extract;
+pub mod fs;
+pub mod io;
+pub mod plan;
+pub mod zip;
+
+pub use error::{ExitCode, Result, UnzippyError};
+pub use extract::{ExtractOptions, ExtractStats, run};
