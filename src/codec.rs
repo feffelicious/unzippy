@@ -104,6 +104,51 @@ impl LibdeflateDecoder {
             )),
         }
     }
+
+    /// Decompress raw DEFLATE into uninitialized spare capacity of `out`, writing starting at
+    /// `out.len() == 0` up to `max_out` bytes.
+    pub fn decompress_into_vec(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        max_out: usize,
+    ) -> RawDecompressStatus {
+        out.clear();
+        out.reserve(max_out);
+        let mut actual_in: usize = 0;
+        let mut actual_out: usize = 0;
+        let res = unsafe {
+            libdeflate_sys::libdeflate_deflate_decompress_ex(
+                self.ptr.as_ptr(),
+                input.as_ptr() as *const c_void,
+                input.len(),
+                out.spare_capacity_mut().as_mut_ptr() as *mut c_void,
+                max_out,
+                &mut actual_in,
+                &mut actual_out,
+            )
+        };
+        match res {
+            libdeflate_sys::libdeflate_result_LIBDEFLATE_SUCCESS => {
+                unsafe { out.set_len(actual_out) };
+                RawDecompressStatus::Ok {
+                    actual_in,
+                    actual_out,
+                }
+            }
+            libdeflate_sys::libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE => {
+                RawDecompressStatus::InsufficientSpace
+            }
+            _ => RawDecompressStatus::BadData,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawDecompressStatus {
+    Ok { actual_in: usize, actual_out: usize },
+    InsufficientSpace,
+    BadData,
 }
 
 impl Drop for LibdeflateDecoder {

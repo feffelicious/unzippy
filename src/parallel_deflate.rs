@@ -1,10 +1,11 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use zlib_rs::crc32::crc32_combine;
 use zlib_rs::{Inflate, InflateFlush, Status};
 
+use crate::codec::{LibdeflateDecoder, RawDecompressStatus, crc32_whole};
 use crate::error::{Result, UnzippyError};
 use crate::io::{ArchiveFile, ArchiveReader};
 
@@ -14,9 +15,11 @@ const MIN_SHARED_POOL_BYTES: usize = 12 * 1024 * 1024;
 const MIN_CHUNK_COMP_BYTES: u64 = 128 * 1024;
 const MAX_CHUNK_COMP_BYTES: u64 = 8 * 1024 * 1024;
 const TARGET_CHUNK_UNCOMP_BYTES: u64 = 4 * 1024 * 1024;
+const SCAN_FAST_BYTES: usize = 192 * 1024;
 const SCAN_WINDOW_BYTES: u64 = 384 * 1024;
 const PROBE_MAX_SYMBOLS: usize = 128 * 1024;
 const MAX_CHUNK_OUT_CAP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WAVE_BATCH: usize = 64;
 const MAX_WAVE_RECOVERIES: usize = 32;
 const MARKER_BIT: u16 = 0x8000;
 const MARKER_MASK: u16 = 0x7FFF;
@@ -888,16 +891,19 @@ fn verify_block_chain(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InflateRangeResult {
-    Ok { saw_bfinal: bool },
+    Ok { saw_bfinal: bool, out_offset: usize },
     ExceededMaxOut,
     Failed,
 }
 
-/// Feed a compressed bit range `[handoff_bit .. end_bit)` into `zlib_rs::Inflate`,
-/// appending the 42-bit sentinel on non-last chunks (and verifying exact consumption +
-/// trailing `SENTINEL` bytes).
+/// Feed a compressed bit range `[handoff_bit .. end_bit)` into `libdeflate`, priming
+/// any prior sliding window via a zero-cost RFC 1951 byte-aligned `BTYPE=00` Stored block
+/// prefix and appending the 42-bit sentinel on non-last chunks.
+/// Returns `out_offset = dlen` so callers can slice `&out[out_offset..]` with zero `memmove`.
 #[allow(clippy::too_many_arguments)]
 fn inflate_bit_range(
+    dec: &mut LibdeflateDecoder,
+    in_scratch: &mut Vec<u8>,
     data: &[u8],
     base_byte: usize,
     handoff_bit: usize,
@@ -917,68 +923,30 @@ fn inflate_bit_range(
         return InflateRangeResult::Failed;
     }
 
-    let mut inf = Inflate::new(false, 15);
-    if let Some(d) = dict
-        && !d.is_empty()
-        && inf.set_dictionary(d).is_err()
-    {
-        return InflateRangeResult::Failed;
-    }
-
     let start_byte = rel_start >> 3;
     let start_b = (rel_start & 7) as u8;
     let end_byte = rel_end >> 3;
     let end_b = (rel_end & 7) as u8;
 
-    let limit = if is_last_chunk {
-        max_out_bytes
+    let dslice = dict.unwrap_or(&[]);
+    if dslice.len() > WINDOW_SIZE {
+        return InflateRangeResult::Failed;
+    }
+    let dlen = dslice.len();
+
+    in_scratch.clear();
+    if dlen > 0 {
+        let len_u16 = dlen as u16;
+        in_scratch.reserve(5 + dlen + (data.len().saturating_sub(start_byte)) + 32);
+        in_scratch.push(0x00); // BFINAL=0, BTYPE=00 (byte-aligned Stored block)
+        in_scratch.extend_from_slice(&len_u16.to_le_bytes());
+        in_scratch.extend_from_slice(&(!len_u16).to_le_bytes());
+        in_scratch.extend_from_slice(dslice);
     } else {
-        max_out_bytes.saturating_add(SENTINEL.len())
-    };
-    let mut scratch = vec![0u8; 64 * 1024];
-    let mut expected_total_in = 0u64;
+        in_scratch.reserve(data.len().saturating_sub(start_byte) + 32);
+    }
 
-    let mut feed_all = |slice: &[u8], flush: InflateFlush, out: &mut Vec<u8>| -> InflateRangeResult {
-        expected_total_in += slice.len() as u64;
-        let mut off = 0usize;
-        loop {
-            let before_in = inf.total_in();
-            let before_out = inf.total_out();
-            let Ok(st) = inf.decompress(&slice[off..], &mut scratch, flush) else {
-                return InflateRangeResult::Failed;
-            };
-            let consumed = (inf.total_in() - before_in) as usize;
-            let produced = (inf.total_out() - before_out) as usize;
-            off += consumed;
-            if produced > 0 {
-                if out.len() + produced > limit {
-                    return InflateRangeResult::ExceededMaxOut;
-                }
-                out.extend_from_slice(&scratch[..produced]);
-            }
-            match st {
-                Status::StreamEnd => return InflateRangeResult::Ok { saw_bfinal: true },
-                Status::Ok => {
-                    if matches!(flush, InflateFlush::NoFlush) && off == slice.len() {
-                        return InflateRangeResult::Ok { saw_bfinal: false };
-                    }
-                    if consumed == 0 && produced == 0 && off == slice.len() {
-                        return InflateRangeResult::Failed;
-                    }
-                }
-                Status::BufError => {
-                    if matches!(flush, InflateFlush::NoFlush) && off == slice.len() {
-                        return InflateRangeResult::Ok { saw_bfinal: false };
-                    }
-                    if consumed == 0 && produced == 0 {
-                        return InflateRangeResult::Failed;
-                    }
-                }
-            }
-        }
-    };
-
-    let saw_end = if start_byte == end_byte && !is_last_chunk {
+    if start_byte == end_byte && !is_last_chunk {
         let mut bw = SmallBitWriter::new();
         let (align, align_len) = build_align_prefix(start_b, 0);
         let align_bits = if start_b == 0 {
@@ -997,10 +965,7 @@ fn inflate_bit_range(
         }
         write_sentinel_bits(&mut bw);
         let nbytes = bw.bit_pos.div_ceil(8);
-        match feed_all(&bw.buf[..nbytes], InflateFlush::Finish, out) {
-            InflateRangeResult::Ok { saw_bfinal } => saw_bfinal,
-            other => return other,
-        }
+        in_scratch.extend_from_slice(&bw.buf[..nbytes]);
     } else {
         let Some(&first_byte) = data.get(start_byte) else {
             return InflateRangeResult::Failed;
@@ -1012,33 +977,18 @@ fn inflate_bit_range(
             start_byte + 1
         };
         if align_len > 0 {
-            match feed_all(&align[..align_len], InflateFlush::NoFlush, out) {
-                InflateRangeResult::Ok { saw_bfinal: false } => {}
-                InflateRangeResult::Ok { saw_bfinal: true } => return InflateRangeResult::Failed,
-                other => return other,
-            }
+            in_scratch.extend_from_slice(&align[..align_len]);
         }
         if is_last_chunk {
             let Some(mid) = data.get(mid_start..) else {
                 return InflateRangeResult::Failed;
             };
-            match feed_all(mid, InflateFlush::Finish, out) {
-                InflateRangeResult::Ok { saw_bfinal } => saw_bfinal,
-                other => return other,
-            }
+            in_scratch.extend_from_slice(mid);
         } else {
             let Some(mid) = data.get(mid_start..end_byte) else {
                 return InflateRangeResult::Failed;
             };
-            if !mid.is_empty() {
-                match feed_all(mid, InflateFlush::NoFlush, out) {
-                    InflateRangeResult::Ok { saw_bfinal: false } => {}
-                    InflateRangeResult::Ok { saw_bfinal: true } => {
-                        return InflateRangeResult::Failed;
-                    }
-                    other => return other,
-                }
-            }
+            in_scratch.extend_from_slice(mid);
             let last_partial = if end_b > 0 {
                 let Some(&b) = data.get(end_byte) else {
                     return InflateRangeResult::Failed;
@@ -1048,24 +998,44 @@ fn inflate_bit_range(
                 0
             };
             let (tail, tail_len) = build_sentinel_tail(last_partial, end_b);
-            match feed_all(&tail[..tail_len], InflateFlush::Finish, out) {
-                InflateRangeResult::Ok { saw_bfinal } => saw_bfinal,
-                other => return other,
+            in_scratch.extend_from_slice(&tail[..tail_len]);
+        }
+    }
+
+    let cap = dlen
+        .saturating_add(max_out_bytes)
+        .saturating_add(if is_last_chunk { 0 } else { SENTINEL.len() });
+    match dec.decompress_into_vec(in_scratch, out, cap) {
+        RawDecompressStatus::InsufficientSpace => InflateRangeResult::ExceededMaxOut,
+        RawDecompressStatus::BadData => InflateRangeResult::Failed,
+        RawDecompressStatus::Ok {
+            actual_in,
+            actual_out,
+        } => {
+            if actual_in != in_scratch.len() || actual_out < dlen {
+                return InflateRangeResult::Failed;
+            }
+            if is_last_chunk {
+                if actual_out - dlen > max_out_bytes {
+                    return InflateRangeResult::ExceededMaxOut;
+                }
+                InflateRangeResult::Ok {
+                    saw_bfinal: true,
+                    out_offset: dlen,
+                }
+            } else {
+                if actual_out < dlen + SENTINEL.len()
+                    || out[actual_out - SENTINEL.len()..actual_out] != SENTINEL
+                {
+                    return InflateRangeResult::Failed;
+                }
+                out.truncate(actual_out - SENTINEL.len());
+                InflateRangeResult::Ok {
+                    saw_bfinal: false,
+                    out_offset: dlen,
+                }
             }
         }
-    };
-
-    if !saw_end || inf.total_in() != expected_total_in {
-        return InflateRangeResult::Failed;
-    }
-    if is_last_chunk {
-        InflateRangeResult::Ok { saw_bfinal: true }
-    } else {
-        if out.len() < SENTINEL.len() || out[out.len() - SENTINEL.len()..] != SENTINEL {
-            return InflateRangeResult::Failed;
-        }
-        out.truncate(out.len() - SENTINEL.len());
-        InflateRangeResult::Ok { saw_bfinal: false }
     }
 }
 
@@ -1091,38 +1061,46 @@ fn update_tail_window(tail: &mut [u8; WINDOW_SIZE], tail_len: &mut usize, data: 
     }
 }
 
-/// Persistent reusable per-worker slot across waves (zero per-wave page-fault churn).
+/// Persistent reusable slot across dynamic work-stealing waves.
 struct WaveSlot {
-    comp_buf: Vec<u8>,
     prefix: Vec<u16>,
     body: Vec<u8>,
+    body_offset: usize,
+    body_len: usize,
     out: Vec<u8>,
+    out_offset: usize,
+    out_len: usize,
     tail_u16: Vec<u16>,
+    s0_tail: Vec<u8>,
     ok: bool,
     start_bit: usize,
     end_bit: usize,
     saw_bfinal: bool,
     prefix_crc: u32,
     body_crc: u32,
-    used_direct_zlib: bool,
+    used_direct: bool,
     slot0_overflow: bool,
 }
 
 impl WaveSlot {
     fn new() -> Self {
         Self {
-            comp_buf: Vec::new(),
             prefix: Vec::new(),
             body: Vec::new(),
+            body_offset: 0,
+            body_len: 0,
             out: Vec::new(),
+            out_offset: 0,
+            out_len: 0,
             tail_u16: Vec::with_capacity(WINDOW_SIZE),
+            s0_tail: Vec::new(),
             ok: false,
             start_bit: 0,
             end_bit: 0,
             saw_bfinal: false,
             prefix_crc: 0,
             body_crc: 0,
-            used_direct_zlib: false,
+            used_direct: false,
             slot0_overflow: false,
         }
     }
@@ -1130,30 +1108,39 @@ impl WaveSlot {
     fn reset(&mut self) {
         self.prefix.clear();
         self.body.clear();
+        self.body_offset = 0;
+        self.body_len = 0;
         self.out.clear();
+        self.out_offset = 0;
+        self.out_len = 0;
         self.tail_u16.clear();
+        self.s0_tail.clear();
         self.ok = false;
         self.saw_bfinal = false;
         self.prefix_crc = 0;
         self.body_crc = 0;
-        self.used_direct_zlib = false;
+        self.used_direct = false;
         self.slot0_overflow = false;
     }
 
-    fn extract_tail_u16(&mut self) {
-        self.tail_u16.clear();
-        let blen = self.body.len();
-        if blen >= WINDOW_SIZE {
-            for &b in &self.body[blen - WINDOW_SIZE..] {
-                self.tail_u16.push(b as u16);
-            }
-        } else {
-            let need_from_prefix = (WINDOW_SIZE - blen).min(self.prefix.len());
-            let pstart = self.prefix.len() - need_from_prefix;
-            self.tail_u16.extend_from_slice(&self.prefix[pstart..]);
-            for &b in &self.body {
-                self.tail_u16.push(b as u16);
-            }
+    fn extract_tail_u16_from(&mut self, body_slice: &[u8]) {
+        fill_tail_u16(&mut self.tail_u16, &self.prefix, body_slice);
+    }
+}
+
+fn fill_tail_u16(tail_u16: &mut Vec<u16>, prefix: &[u16], body_slice: &[u8]) {
+    tail_u16.clear();
+    let blen = body_slice.len();
+    if blen >= WINDOW_SIZE {
+        for &b in &body_slice[blen - WINDOW_SIZE..] {
+            tail_u16.push(b as u16);
+        }
+    } else {
+        let need_from_prefix = (WINDOW_SIZE - blen).min(prefix.len());
+        let pstart = prefix.len() - need_from_prefix;
+        tail_u16.extend_from_slice(&prefix[pstart..]);
+        for &b in body_slice {
+            tail_u16.push(b as u16);
         }
     }
 }
@@ -1399,8 +1386,8 @@ where
     let fixed = fixed_tables();
     let stage_a_t0 = Instant::now();
 
-    // Stage A: parallel block-boundary discovery.
-    let next_target = std::sync::atomic::AtomicUsize::new(0);
+    // Stage A: parallel two-step block-boundary discovery (192 KiB first, 384 KiB on miss).
+    let next_target = AtomicUsize::new(0);
     let found_bits: Mutex<Vec<usize>> = Mutex::new(Vec::with_capacity(targets.len()));
     let disc_workers = workers.min(targets.len());
 
@@ -1427,20 +1414,48 @@ where
                         continue;
                     }
                     let avail = (comp_size - start_byte).min(SCAN_WINDOW_BYTES) as usize;
+                    let first_avail = avail.min(SCAN_FAST_BYTES);
                     if reader
-                        .read_exact_at(data_offset + start_byte, &mut win[..avail])
+                        .read_exact_at(data_offset + start_byte, &mut win[..first_avail])
                         .is_err()
                     {
                         continue;
                     }
-                    let scan_bytes = (avail / 2).max(avail.min(32 * 1024));
-                    if let Some(rel_bit) =
-                        find_candidate_block_start(&win[..avail], scan_bytes * 8, avail * 8, fixed_ref)
-                    {
+                    let first_scan = (first_avail / 3).max(first_avail.min(64 * 1024));
+                    if let Some(rel_bit) = find_candidate_block_start(
+                        &win[..first_avail],
+                        first_scan * 8,
+                        first_avail * 8,
+                        fixed_ref,
+                    ) {
                         found_ref
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push((start_byte as usize) * 8 + rel_bit);
+                        continue;
+                    }
+                    if avail > first_avail {
+                        if reader
+                            .read_exact_at(
+                                data_offset + start_byte + first_avail as u64,
+                                &mut win[first_avail..avail],
+                            )
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let full_scan = avail / 2;
+                        if let Some(rel_bit) = find_candidate_block_start(
+                            &win[..avail],
+                            full_scan * 8,
+                            avail * 8,
+                            fixed_ref,
+                        ) {
+                            found_ref
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((start_byte as usize) * 8 + rel_bit);
+                        }
                     }
                 }
             });
@@ -1472,24 +1487,47 @@ where
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
 
-    // Budget wave_workers and max_chunk_out_bytes strictly inside `shared_pool_cap`.
-    // Each slot holds `out` (`1x`) + `prefix` (`2x` as u16) + spare recycled wave (`1x` if writing).
-    let mult = if skip_write { 3 } else { 4 };
+    // Budget wave_workers, dynamic work-stealing batch_size, and max_chunk_out_bytes
+    // strictly inside `shared_pool_cap`.
     let mut wave_workers = workers.min(num_chunks);
-    let mut max_chunk_out_bytes = (shared_pool_cap / (wave_workers * mult))
-        .min(MAX_CHUNK_OUT_CAP_BYTES);
-    while max_chunk_out_bytes < 2 * 1024 * 1024 && wave_workers > 2 {
-        wave_workers = (wave_workers / 2).max(2);
-        max_chunk_out_bytes = (shared_pool_cap / (wave_workers * mult))
-            .min(MAX_CHUNK_OUT_CAP_BYTES);
-    }
+    let (batch_size, max_chunk_out_bytes) = if skip_write {
+        let mut batch = (wave_workers * 3).min(32).min(num_chunks);
+        while batch > wave_workers
+            && shared_pool_cap / (batch * 2 + wave_workers) < 8 * 1024 * 1024
+        {
+            batch = (batch - wave_workers).max(wave_workers);
+        }
+        let mut cap =
+            (shared_pool_cap / (batch * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+            wave_workers = (wave_workers / 2).max(2);
+            batch = batch.min(wave_workers);
+            cap = (shared_pool_cap / (batch * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+        }
+        (batch, cap)
+    } else {
+        let mut batch = (wave_workers * 3).min(32).min(num_chunks);
+        while batch > wave_workers
+            && shared_pool_cap / (batch * 2 + wave_workers * 2) < 7 * 1024 * 1024
+        {
+            batch = (batch - wave_workers).max(wave_workers);
+        }
+        let mut cap =
+            (shared_pool_cap / (batch * 2 + wave_workers * 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
+        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+            wave_workers = (wave_workers / 2).max(2);
+            batch = batch.min(wave_workers);
+            cap = (shared_pool_cap / (batch * 2 + wave_workers * 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
+        }
+        (batch, cap)
+    };
     if max_chunk_out_bytes < 512 * 1024 {
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
     // Scale `max_prefix_symbols` = `max_chunk_out_bytes` (so a full chunk fits in `prefix: Vec<u16>`).
     let max_prefix_symbols = max_chunk_out_bytes;
 
-    let slots: Vec<Mutex<WaveSlot>> = (0..wave_workers)
+    let slots: Vec<Mutex<WaveSlot>> = (0..batch_size)
         .map(|_| Mutex::new(WaveSlot::new()))
         .collect();
     let mut readers: Vec<ArchiveReader> = Vec::with_capacity(wave_workers);
@@ -1498,11 +1536,13 @@ where
     }
     let ordered_reader = archive.open_worker_handle()?;
 
-    let win_before: Vec<Mutex<(Box<[u8; WINDOW_SIZE]>, usize)>> = (0..wave_workers)
+    let win_before: Vec<Mutex<(Box<[u8; WINDOW_SIZE]>, usize)>> = (0..batch_size)
         .map(|_| Mutex::new((Box::new([0u8; WINDOW_SIZE]), 0usize)))
         .collect();
     let slot0_tail: Mutex<[u8; WINDOW_SIZE]> = Mutex::new([0u8; WINDOW_SIZE]);
     let cmd_mu: Mutex<WaveCmd> = Mutex::new(WaveCmd::Done);
+    let decode_cursor = AtomicUsize::new(0);
+    let resolve_cursor = AtomicUsize::new(1);
     let barrier = std::sync::Barrier::new(wave_workers + 1);
 
     let mut tail_window = [0u8; WINDOW_SIZE];
@@ -1519,10 +1559,11 @@ where
     // Dedicated writer thread (active only when `!skip_write`) overlaps Wave m disk I/O
     // with Wave m+1 parallel decode & resolve using 1 recycled wave vector.
     let (to_writer_tx, to_writer_rx) =
-        std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(1);
+        std::sync::mpsc::sync_channel::<Vec<(Vec<u8>, usize)>>(1);
     let (recycled_tx, recycled_rx) =
-        std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(1);
-    let mut spare_wave: Vec<Vec<u8>> = (0..(wave_workers * 2)).map(|_| Vec::new()).collect();
+        std::sync::mpsc::sync_channel::<Vec<(Vec<u8>, usize)>>(1);
+    let mut spare_wave: Vec<(Vec<u8>, usize)> =
+        (0..(batch_size * 2)).map(|_| (Vec::new(), 0usize)).collect();
     if !skip_write {
         let _ = recycled_tx.send(std::mem::take(&mut spare_wave));
     }
@@ -1534,13 +1575,14 @@ where
         let writer_handle = if !skip_write {
             Some(s.spawn(move || -> (F, Option<UnzippyError>) {
                 while let Ok(mut wave_bufs) = to_writer_rx.recv() {
-                    for b in &mut wave_bufs {
-                        if !b.is_empty()
-                            && let Err(e) = on_chunk(b)
+                    for (b, off) in &mut wave_bufs {
+                        if *off < b.len()
+                            && let Err(e) = on_chunk(&b[*off..])
                         {
                             return (on_chunk, Some(e));
                         }
                         b.clear();
+                        *off = 0;
                     }
                     let _ = recycled_tx.send(wave_bufs);
                 }
@@ -1550,17 +1592,37 @@ where
             None
         };
 
-        // Spawn `wave_workers` persistent threads ONCE for the entire entry (zero per-wave spawn overhead).
+        // Spawn `wave_workers` persistent threads ONCE for the entire entry.
+        // Worker-local `comp_buf`, `inflate_in`, `LibdeflateDecoder` (and `work_out`/`work_body`
+        // in `-t` mode) stay O(wave_workers) regardless of `batch_size`.
         let mut worker_handles = Vec::with_capacity(wave_workers);
-        for (i, reader) in readers.into_iter().enumerate() {
+        for reader in readers {
             let slots_ref = &slots;
             let wb_ref = &win_before;
             let s0_tail_ref = &slot0_tail;
             let cmd_ref = &cmd_mu;
+            let dec_cur_ref = &decode_cursor;
+            let res_cur_ref = &resolve_cursor;
             let bar_ref = &barrier;
             let fixed_ref = &fixed;
 
             worker_handles.push(s.spawn(move || {
+                let Ok(mut ld) = LibdeflateDecoder::new() else {
+                    loop {
+                        bar_ref.wait();
+                        let cur_cmd = *cmd_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if matches!(cur_cmd, WaveCmd::Done) {
+                            break;
+                        }
+                        bar_ref.wait();
+                    }
+                    return;
+                };
+                let mut comp_buf = Vec::new();
+                let mut inflate_in = Vec::new();
+                let mut work_out = Vec::new();
+                let mut work_body = Vec::new();
+
                 loop {
                     bar_ref.wait();
                     let cur_cmd = *cmd_ref.lock().unwrap_or_else(|e| e.into_inner());
@@ -1572,143 +1634,179 @@ where
                             is_last: is_last_arr,
                             w,
                             slot0_tail_len,
-                        } => {
-                            if i < w {
-                                let mut slot_guard = slots_ref[i].lock().unwrap_or_else(|e| e.into_inner());
-                                let slot = &mut *slot_guard;
-                                let start_bit = start_bits[i];
-                                let end_bit = end_bits[i];
-                                let is_last = is_last_arr[i];
-                                slot.reset();
-                                slot.start_bit = start_bit;
-                                slot.end_bit = end_bit;
+                        } => loop {
+                            let i = dec_cur_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= w {
+                                break;
+                            }
+                            let start_bit = start_bits[i];
+                            let end_bit = end_bits[i];
+                            let is_last = is_last_arr[i];
 
-                                let start_byte = start_bit >> 3;
-                                let end_byte_incl = if is_last {
-                                    (comp_size as usize).saturating_sub(1)
+                            let start_byte = start_bit >> 3;
+                            let end_byte_incl = if is_last {
+                                (comp_size as usize).saturating_sub(1)
+                            } else {
+                                (end_bit >> 3).min((comp_size as usize).saturating_sub(1))
+                            };
+                            let read_len = end_byte_incl.saturating_sub(start_byte) + 1;
+                            if comp_buf.len() < read_len {
+                                comp_buf.resize(read_len, 0);
+                            }
+                            let read_ok = reader
+                                .read_exact_at(
+                                    data_offset + start_byte as u64,
+                                    &mut comp_buf[..read_len],
+                                )
+                                .is_ok();
+
+                            let mut slot_guard =
+                                slots_ref[i].lock().unwrap_or_else(|e| e.into_inner());
+                            let slot = &mut *slot_guard;
+                            slot.reset();
+                            slot.start_bit = start_bit;
+                            slot.end_bit = end_bit;
+                            if !read_ok {
+                                continue;
+                            }
+                            let comp = &comp_buf[..read_len];
+
+                            if i == 0 {
+                                let tail_guard =
+                                    s0_tail_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                let dict = if slot0_tail_len == 0 {
+                                    None
                                 } else {
-                                    (end_bit >> 3).min((comp_size as usize).saturating_sub(1))
+                                    Some(&tail_guard[..slot0_tail_len])
                                 };
-                                let read_len = end_byte_incl.saturating_sub(start_byte) + 1;
-                                if slot.comp_buf.len() < read_len {
-                                    slot.comp_buf.resize(read_len, 0);
+                                let out_vec = if skip_write { &mut work_out } else { &mut slot.out };
+                                match inflate_bit_range(
+                                    &mut ld,
+                                    &mut inflate_in,
+                                    comp,
+                                    start_byte,
+                                    start_bit,
+                                    end_bit,
+                                    is_last,
+                                    dict,
+                                    max_chunk_out_bytes,
+                                    out_vec,
+                                ) {
+                                    InflateRangeResult::Ok {
+                                        saw_bfinal,
+                                        out_offset,
+                                    } => {
+                                        let slice = &out_vec[out_offset..];
+                                        slot.prefix_crc = crc32_whole(slice);
+                                        slot.out_offset = out_offset;
+                                        slot.out_len = slice.len();
+                                        let ttake = slice.len().min(WINDOW_SIZE);
+                                        slot.s0_tail.extend_from_slice(&slice[slice.len() - ttake..]);
+                                        if skip_write {
+                                            out_vec.clear();
+                                        }
+                                        slot.saw_bfinal = saw_bfinal;
+                                        slot.used_direct = true;
+                                        slot.ok = true;
+                                    }
+                                    InflateRangeResult::ExceededMaxOut => {
+                                        slot.slot0_overflow = true;
+                                    }
+                                    InflateRangeResult::Failed => {}
                                 }
-                                if reader
-                                    .read_exact_at(
-                                        data_offset + start_byte as u64,
-                                        &mut slot.comp_buf[..read_len],
-                                    )
-                                    .is_ok()
-                                {
-                                    let comp = &slot.comp_buf[..read_len];
-                                    if i == 0 {
-                                        let tail_guard =
-                                            s0_tail_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                        let dict = if slot0_tail_len == 0 {
-                                            None
+                            } else {
+                                let rel_start = start_bit - start_byte * 8;
+                                let rel_end = end_bit - start_byte * 8;
+                                match decode_chunk_markers(
+                                    comp,
+                                    rel_start,
+                                    rel_end,
+                                    is_last,
+                                    max_prefix_symbols,
+                                    true,
+                                    &mut slot.prefix,
+                                    fixed_ref,
+                                ) {
+                                    MarkerStep::Cleared { handoff_bit, dict } => {
+                                        let abs_handoff = start_byte * 8 + handoff_bit;
+                                        let body_vec = if skip_write {
+                                            &mut work_body
                                         } else {
-                                            Some(&tail_guard[..slot0_tail_len])
+                                            &mut slot.body
                                         };
-                                        match inflate_bit_range(
+                                        if let InflateRangeResult::Ok {
+                                            saw_bfinal,
+                                            out_offset,
+                                        } = inflate_bit_range(
+                                            &mut ld,
+                                            &mut inflate_in,
                                             comp,
                                             start_byte,
-                                            start_bit,
+                                            abs_handoff,
                                             end_bit,
                                             is_last,
-                                            dict,
+                                            Some(&dict[..]),
                                             max_chunk_out_bytes,
-                                            &mut slot.out,
+                                            body_vec,
                                         ) {
-                                            InflateRangeResult::Ok { saw_bfinal } => {
-                                                let mut h = crc32fast::Hasher::new();
-                                                h.update(&slot.out);
-                                                slot.prefix_crc = h.finalize();
-                                                slot.saw_bfinal = saw_bfinal;
-                                                slot.used_direct_zlib = true;
-                                                slot.ok = true;
+                                            let bslice = &body_vec[out_offset..];
+                                            slot.body_crc = crc32_whole(bslice);
+                                            slot.body_offset = out_offset;
+                                            slot.body_len = bslice.len();
+                                            fill_tail_u16(&mut slot.tail_u16, &slot.prefix, bslice);
+                                            if skip_write {
+                                                body_vec.clear();
                                             }
-                                            InflateRangeResult::ExceededMaxOut => {
-                                                slot.slot0_overflow = true;
-                                            }
-                                            InflateRangeResult::Failed => {}
-                                        }
-                                    } else {
-                                        let rel_start = start_bit - start_byte * 8;
-                                        let rel_end = end_bit - start_byte * 8;
-                                        match decode_chunk_markers(
-                                            comp,
-                                            rel_start,
-                                            rel_end,
-                                            is_last,
-                                            max_prefix_symbols,
-                                            true,
-                                            &mut slot.prefix,
-                                            fixed_ref,
-                                        ) {
-                                            MarkerStep::Cleared { handoff_bit, dict } => {
-                                                let abs_handoff = start_byte * 8 + handoff_bit;
-                                                if let InflateRangeResult::Ok { saw_bfinal } =
-                                                    inflate_bit_range(
-                                                        comp,
-                                                        start_byte,
-                                                        abs_handoff,
-                                                        end_bit,
-                                                        is_last,
-                                                        Some(&dict[..]),
-                                                        max_chunk_out_bytes,
-                                                        &mut slot.body,
-                                                    )
-                                                {
-                                                    let mut h = crc32fast::Hasher::new();
-                                                    h.update(&slot.body);
-                                                    slot.body_crc = h.finalize();
-                                                    slot.saw_bfinal = saw_bfinal;
-                                                    slot.extract_tail_u16();
-                                                    slot.ok = true;
-                                                }
-                                            }
-                                            MarkerStep::ReachedEnd {
-                                                saw_bfinal,
-                                                end_bit: rel_end_done,
-                                            } => {
-                                                slot.end_bit = start_byte * 8 + rel_end_done;
-                                                slot.saw_bfinal = saw_bfinal;
-                                                slot.extract_tail_u16();
-                                                slot.ok = true;
-                                            }
-                                            MarkerStep::Failed => {}
+                                            slot.saw_bfinal = saw_bfinal;
+                                            slot.ok = true;
                                         }
                                     }
+                                    MarkerStep::ReachedEnd {
+                                        saw_bfinal,
+                                        end_bit: rel_end_done,
+                                    } => {
+                                        slot.end_bit = start_byte * 8 + rel_end_done;
+                                        slot.saw_bfinal = saw_bfinal;
+                                        slot.extract_tail_u16_from(&[]);
+                                        slot.ok = true;
+                                    }
+                                    MarkerStep::Failed => {}
                                 }
                             }
-                        }
-                        WaveCmd::Resolve { good_count } => {
-                            if i >= 1 && i < good_count {
-                                let mut slot_guard = slots_ref[i].lock().unwrap_or_else(|e| e.into_inner());
-                                let slot = &mut *slot_guard;
-                                let plen = slot.prefix.len();
-                                if plen > 0 {
-                                    let wb_guard =
-                                        wb_ref[i].lock().unwrap_or_else(|e| e.into_inner());
-                                    let wlen = wb_guard.1;
-                                    let win = &wb_guard.0[..wlen];
-                                    let WaveSlot { prefix, out, .. } = &mut *slot;
-                                    out.clear();
-                                    out.reserve(plen);
-                                    out.extend(prefix.iter().map(|&sym| {
-                                        if sym < MARKER_BIT {
-                                            sym as u8
-                                        } else {
-                                            let win_dist = (sym & MARKER_MASK) as usize + 1;
-                                            win[wlen - win_dist]
-                                        }
-                                    }));
-                                    let mut h = crc32fast::Hasher::new();
-                                    h.update(out);
-                                    slot.prefix_crc = h.finalize();
+                        },
+                        WaveCmd::Resolve { good_count } => loop {
+                            let i = res_cur_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= good_count {
+                                break;
+                            }
+                            let mut slot_guard =
+                                slots_ref[i].lock().unwrap_or_else(|e| e.into_inner());
+                            let slot = &mut *slot_guard;
+                            let plen = slot.prefix.len();
+                            if plen > 0 {
+                                let wb_guard =
+                                    wb_ref[i].lock().unwrap_or_else(|e| e.into_inner());
+                                let wlen = wb_guard.1;
+                                let win = &wb_guard.0[..wlen];
+                                let out_vec = if skip_write { &mut work_out } else { &mut slot.out };
+                                out_vec.clear();
+                                out_vec.reserve(plen);
+                                out_vec.extend(slot.prefix.iter().map(|&sym| {
+                                    if sym < MARKER_BIT {
+                                        sym as u8
+                                    } else {
+                                        let win_dist = (sym & MARKER_MASK) as usize + 1;
+                                        win[wlen - win_dist]
+                                    }
+                                }));
+                                slot.prefix_crc = crc32_whole(out_vec);
+                                slot.out_offset = 0;
+                                slot.out_len = out_vec.len();
+                                if skip_write {
+                                    out_vec.clear();
                                 }
                             }
-                        }
+                        },
                     }
                     bar_ref.wait();
                 }
@@ -1716,7 +1814,7 @@ where
         }
 
         let mut wave_start = 0usize;
-        let max_cmd_w = wave_workers.min(64);
+        let max_cmd_w = batch_size.min(MAX_WAVE_BATCH);
         while wave_start < num_chunks {
             if cancel.load(Ordering::Relaxed) {
                 outcome = Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
@@ -1735,11 +1833,12 @@ where
                 is_last_arr[j] = k == num_chunks - 1;
             }
 
-            // Phase 1: Parallel decode across `w` persistent workers (Slot 0 uses SIMD zlib_rs!).
+            // Phase 1: Dynamic work-stealing Decode across `w` chunks on `wave_workers` threads.
             if tail_len > 0 {
                 let mut s0 = slot0_tail.lock().unwrap_or_else(|e| e.into_inner());
                 s0[..tail_len].copy_from_slice(&tail_window[..tail_len]);
             }
+            decode_cursor.store(0, Ordering::Relaxed);
             *cmd_mu.lock().unwrap_or_else(|e| e.into_inner()) = WaveCmd::Decode {
                 start_bits,
                 end_bits,
@@ -1762,8 +1861,8 @@ where
                     break;
                 }
                 if i == 0 {
-                    if slot.used_direct_zlib {
-                        update_tail_window(&mut tail_window, &mut tail_len, &slot.out);
+                    if slot.used_direct {
+                        update_tail_window(&mut tail_window, &mut tail_len, &slot.s0_tail);
                     }
                     verified_bit = slot.end_bit;
                     wave_end_bit = slot.end_bit;
@@ -1808,8 +1907,9 @@ where
                 }
             }
 
-            // Phase 3: Parallel resolve `prefix -> out` and parallel CRC-32 across `1..good_count`.
+            // Phase 3: Dynamic work-stealing Resolve `prefix -> out` & CRC-32 across `1..good_count`.
             if good_count > 1 {
+                resolve_cursor.store(1, Ordering::Relaxed);
                 *cmd_mu.lock().unwrap_or_else(|e| e.into_inner()) = WaveCmd::Resolve { good_count };
                 barrier.wait(); // start Resolve
                 barrier.wait(); // wait for Resolve completion
@@ -1820,7 +1920,7 @@ where
             let mut wave_bytes = 0u64;
             for slot_mu in &slots[..good_count] {
                 let slot = slot_mu.lock().unwrap_or_else(|e| e.into_inner());
-                let chunk_bytes = slot.out.len() as u64 + slot.body.len() as u64;
+                let chunk_bytes = slot.out_len as u64 + slot.body_len as u64;
                 let Some(next_total) = total_written.checked_add(chunk_bytes) else {
                     outcome = Err(UnzippyError::runtime_entry(entry_name, "output size overflow"));
                     size_err = true;
@@ -1836,12 +1936,12 @@ where
                 }
                 total_written = next_total;
                 wave_bytes += chunk_bytes;
-                if !slot.out.is_empty() {
+                if slot.out_len > 0 {
                     running_crc =
-                        crc32_combine(running_crc, slot.prefix_crc, slot.out.len() as u64);
+                        crc32_combine(running_crc, slot.prefix_crc, slot.out_len as u64);
                 }
-                if !slot.body.is_empty() {
-                    running_crc = crc32_combine(running_crc, slot.body_crc, slot.body.len() as u64);
+                if slot.body_len > 0 {
+                    running_crc = crc32_combine(running_crc, slot.body_crc, slot.body_len as u64);
                 }
             }
             if size_err {
@@ -1862,8 +1962,12 @@ where
                 };
                 for (i, slot_mu) in slots[..good_count].iter().enumerate() {
                     let mut slot = slot_mu.lock().unwrap_or_else(|e| e.into_inner());
-                    std::mem::swap(&mut wave_bufs[i * 2], &mut slot.out);
-                    std::mem::swap(&mut wave_bufs[i * 2 + 1], &mut slot.body);
+                    std::mem::swap(&mut wave_bufs[i * 2].0, &mut slot.out);
+                    wave_bufs[i * 2].1 = slot.out_offset;
+                    slot.out_offset = 0;
+                    std::mem::swap(&mut wave_bufs[i * 2 + 1].0, &mut slot.body);
+                    wave_bufs[i * 2 + 1].1 = slot.body_offset;
+                    slot.body_offset = 0;
                 }
                 if to_writer_tx.send(wave_bufs).is_err() {
                     break;
@@ -2007,11 +2111,13 @@ where
         .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
     {
         let mib = 1024.0 * 1024.0;
+        eprint!("\r\x1b[K");
         eprintln!(
-            "par_deflate: targets={} splits={} waves={} recoveries={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} stage_a_ms={:.1}",
+            "par_deflate: targets={} splits={} waves={} batch={} recoveries={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} stage_a_ms={:.1}",
             num_targets_total,
             num_chunks,
             waves_run,
+            batch_size,
             recoveries,
             parallel_bytes as f64 / mib,
             seq_bytes as f64 / mib,
@@ -2052,12 +2158,30 @@ mod tests {
 
         let dict = [0xABu8; WINDOW_SIZE];
         let total_bits = comp.len() * 8;
+        let real_end_bit = match decode_chunk_markers(
+            &comp,
+            0,
+            total_bits,
+            true,
+            payload.len() + 16,
+            false,
+            &mut Vec::new(),
+            &fixed_tables(),
+        ) {
+            MarkerStep::ReachedEnd {
+                saw_bfinal: true,
+                end_bit,
+            } => end_bit,
+            _ => panic!("failed to find exact DEFLATE end bit"),
+        };
+        let mut ld = LibdeflateDecoder::new().unwrap();
+        let mut in_scratch = Vec::new();
 
         for start_off in 0..8usize {
             for end_off in 0..8usize {
                 let total_shifted_bits = start_off + total_bits + end_off;
                 let mut shifted = vec![0u8; total_shifted_bits.div_ceil(8) + 2];
-                for bit_i in 0..total_bits {
+                for bit_i in 0..real_end_bit {
                     let v = (comp[bit_i >> 3] >> (bit_i & 7)) & 1;
                     let dst = start_off + bit_i;
                     shifted[dst >> 3] |= v << (dst & 7);
@@ -2082,8 +2206,71 @@ mod tests {
                 assert_eq!(st, Status::StreamEnd, "failed for ({start_off}, {end_off})");
                 written = inf.total_out() as usize;
                 assert_eq!(&out[..written], payload.as_slice());
+
+                // Verify `libdeflate` dict-primed `inflate_bit_range` with None, 100B, and 32KiB dicts.
+                let exact_len = (start_off + real_end_bit).div_ceil(8);
+                for dopt in [None, Some(&dict[..100]), Some(&dict[..])] {
+                    let mut lout = Vec::new();
+                    let res = inflate_bit_range(
+                        &mut ld,
+                        &mut in_scratch,
+                        &shifted[..exact_len],
+                        0,
+                        start_off,
+                        start_off + real_end_bit,
+                        true,
+                        dopt,
+                        payload.len(),
+                        &mut lout,
+                    );
+                    let expected_off = dopt.map_or(0, |d| d.len());
+                    assert_eq!(
+                        res,
+                        InflateRangeResult::Ok {
+                            saw_bfinal: true,
+                            out_offset: expected_off
+                        },
+                        "libdeflate failed for ({start_off}, {end_off}, dlen={expected_off})"
+                    );
+                    assert_eq!(&lout[expected_off..], payload.as_slice());
+                }
             }
         }
+
+        // Verify `ExceededMaxOut` and trailing-byte rejection on `libdeflate` `inflate_bit_range`.
+        let mut lout = Vec::new();
+        assert_eq!(
+            inflate_bit_range(
+                &mut ld,
+                &mut in_scratch,
+                &comp,
+                0,
+                0,
+                total_bits,
+                true,
+                Some(&dict[..]),
+                payload.len() - 1,
+                &mut lout,
+            ),
+            InflateRangeResult::ExceededMaxOut
+        );
+        let mut comp_trail = comp.clone();
+        comp_trail.push(0x00);
+        assert_eq!(
+            inflate_bit_range(
+                &mut ld,
+                &mut in_scratch,
+                &comp_trail,
+                0,
+                0,
+                comp_trail.len() * 8,
+                true,
+                Some(&dict[..]),
+                payload.len(),
+                &mut lout,
+            ),
+            InflateRangeResult::Failed
+        );
 
         let msg = b"hello world from sentinel test!!";
         for start_off in 0..8usize {
@@ -2102,6 +2289,8 @@ mod tests {
                 if end_off == 0 {
                     let mut out = Vec::new();
                     let saw = inflate_bit_range(
+                        &mut ld,
+                        &mut in_scratch,
                         &raw,
                         0,
                         start_off,
@@ -2111,8 +2300,14 @@ mod tests {
                         1024,
                         &mut out,
                     );
-                    assert_eq!(saw, InflateRangeResult::Ok { saw_bfinal: false });
-                    assert_eq!(out.as_slice(), msg.as_slice());
+                    assert_eq!(
+                        saw,
+                        InflateRangeResult::Ok {
+                            saw_bfinal: false,
+                            out_offset: WINDOW_SIZE
+                        }
+                    );
+                    assert_eq!(&out[WINDOW_SIZE..], msg.as_slice());
                 } else {
                     let mut inf = Inflate::new(false, 15);
                     inf.set_dictionary(&dict).unwrap();
