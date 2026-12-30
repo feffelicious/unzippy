@@ -40,7 +40,9 @@ pub const OVERLAP_CHUNK_COUNT: usize = 4;
 pub const OVERLAP_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub const OVERLAP_FALLBACK_CHUNK_BYTES: usize = 1024 * 1024;
 pub const OVERLAP_MIN_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
-pub const DEFAULT_PARALLEL_DEFLATE_MIN_COMP: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_PARALLEL_DEFLATE_MIN_COMP: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_PARALLEL_DEFLATE_HIGH_RATIO_MIN_COMP: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_PARALLEL_STORED_MIN_COMP: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_PARALLEL_DEFLATE_MAX_RATIO: u64 = 16;
 pub const DEFAULT_PARALLEL_DEFLATE_VERIFY_MAX_RATIO: u64 = 64;
 const MIN_PAR_DEFLATE_POOL_BYTES: usize = 12 * 1024 * 1024;
@@ -365,6 +367,7 @@ pub struct ExtractOptions {
     pub overlap_streaming: bool,
     pub parallel_deflate: bool,
     pub parallel_deflate_min_comp: u64,
+    pub parallel_stored_min_comp: u64,
     pub parallel_deflate_max_ratio: u64,
     pub parallel_deflate_verify_max_ratio: u64,
     pub progress: ProgressMode,
@@ -394,6 +397,7 @@ impl Default for ExtractOptions {
             overlap_streaming: false,
             parallel_deflate: true,
             parallel_deflate_min_comp: DEFAULT_PARALLEL_DEFLATE_MIN_COMP,
+            parallel_stored_min_comp: DEFAULT_PARALLEL_STORED_MIN_COMP,
             parallel_deflate_max_ratio: DEFAULT_PARALLEL_DEFLATE_MAX_RATIO,
             parallel_deflate_verify_max_ratio: DEFAULT_PARALLEL_DEFLATE_VERIFY_MAX_RATIO,
             progress: ProgressMode::Auto,
@@ -1214,11 +1218,6 @@ pub fn run(
     } else {
         0
     };
-    let eff_par_max_ratio = if opts.verify_only {
-        opts.parallel_deflate_verify_max_ratio
-    } else {
-        opts.parallel_deflate_max_ratio
-    };
     let huge_entry_count = plan
         .large_queue
         .iter()
@@ -1236,25 +1235,21 @@ pub fn run(
             let has_seek_cand = loaded_seek_index.as_ref().is_some_and(|s| {
                 s.has_candidate(e.comp_size, e.uncomp_size, e.crc32, &e.display_name)
             });
-            let entry_max_ratio = if has_seek_cand {
-                opts.parallel_deflate_verify_max_ratio
-            } else {
-                eff_par_max_ratio
-            };
             let par_eligible = opts.threads != Some(1)
                 && match e.method {
-                    METHOD_DEFLATE => {
-                        opts.parallel_deflate
-                            && e.comp_size >= opts.parallel_deflate_min_comp
-                            && e.uncomp_size <= e.comp_size.saturating_mul(entry_max_ratio)
-                    }
+                    METHOD_DEFLATE => deflate_entry_par_eligible(
+                        e.comp_size,
+                        e.uncomp_size,
+                        has_seek_cand,
+                        opts,
+                    ),
                     // M2.4 + M3.2: Parallel Stored and multi-frame Zstd accelerate `-t`, and
                     // Windows/Linux extract >= 64 MiB via positioned writes when fewer than 4
                     // huge entries already run concurrently.
                     METHOD_STORED => {
                         (allow_stored_verify
                             || (allow_pos_multi && e.uncomp_size >= POSITIONED_MIN_BYTES))
-                            && e.comp_size >= opts.parallel_deflate_min_comp
+                            && e.comp_size >= opts.parallel_stored_min_comp
                     }
                     METHOD_ZSTD => {
                         (opts.verify_only
@@ -2301,20 +2296,19 @@ pub(crate) fn process_entry(
         .as_ref()
         .and_then(|k| seek_store.and_then(|s| s.find(k)))
         .map(|h| h.splits.as_slice());
-    let eff_par_max_ratio = if opts.verify_only || entry_seek_hints_for_par.is_some() {
-        opts.parallel_deflate_verify_max_ratio
-    } else {
-        opts.parallel_deflate_max_ratio
-    };
     let try_par_deflate = par_workers >= 2
         && entry.method == METHOD_DEFLATE
-        && entry.comp_size >= opts.parallel_deflate_min_comp
-        && entry.uncomp_size <= entry.comp_size.saturating_mul(eff_par_max_ratio);
+        && deflate_entry_par_eligible(
+            entry.comp_size,
+            entry.uncomp_size,
+            entry_seek_hints_for_par.is_some(),
+            opts,
+        );
     let try_par_stored = (opts.verify_only
         || (cfg!(any(windows, target_os = "linux")) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
         && par_workers >= 2
         && entry.method == METHOD_STORED
-        && entry.comp_size >= opts.parallel_deflate_min_comp;
+        && entry.comp_size >= opts.parallel_stored_min_comp;
     let try_par_zstd = (opts.verify_only
         || (cfg!(any(windows, target_os = "linux")) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
         && par_workers >= 2
@@ -2854,6 +2848,33 @@ pub(crate) fn process_entry(
     Ok(())
 }
 
+fn deflate_entry_par_eligible(
+    comp_size: u64,
+    uncomp_size: u64,
+    has_seek_hints: bool,
+    opts: &ExtractOptions,
+) -> bool {
+    if !opts.parallel_deflate || comp_size < opts.parallel_deflate_min_comp {
+        return false;
+    }
+    let eff_max_ratio = if opts.verify_only || has_seek_hints {
+        opts.parallel_deflate_verify_max_ratio
+    } else {
+        opts.parallel_deflate_max_ratio
+    };
+    if uncomp_size > comp_size.saturating_mul(eff_max_ratio) {
+        return false;
+    }
+    // Wave 1D: Unhinted high-ratio Deflate (> parallel_deflate_max_ratio, e.g. 16x..64x in -t)
+    // spends ~10x CPU resolving markers, so retain the 32 MiB floor for unhinted high-ratio
+    // entries at the default threshold while still honoring explicit overrides.
+    let is_unhinted_high_ratio =
+        !has_seek_hints && uncomp_size > comp_size.saturating_mul(opts.parallel_deflate_max_ratio);
+    !(is_unhinted_high_ratio
+        && opts.parallel_deflate_min_comp == DEFAULT_PARALLEL_DEFLATE_MIN_COMP
+        && comp_size < DEFAULT_PARALLEL_DEFLATE_HIGH_RATIO_MIN_COMP)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2943,5 +2964,26 @@ mod tests {
         let pst = compute_launch_plan(8, pool, 0, false, 1, 0, 0, 0, &st5);
         assert_eq!(pst.other_outer, 5);
         assert!(pst.grants.iter().all(|g| g.overlap_writer));
+    }
+
+    #[test]
+    fn wave1d_deflate_and_stored_thresholds_stay_decoupled_and_guard_high_ratio() {
+        let mut opts = ExtractOptions::default();
+        assert_eq!(opts.parallel_deflate_min_comp, 8 * 1024 * 1024);
+        assert_eq!(opts.parallel_stored_min_comp, 32 * 1024 * 1024);
+
+        const MIB: u64 = 1024 * 1024;
+        // Normal-ratio (~2.5x) entries parallelize from 8 MiB compressed up in both modes.
+        assert!(!deflate_entry_par_eligible(5 * MIB, 12 * MIB, false, &opts));
+        assert!(deflate_entry_par_eligible(10 * MIB, 25 * MIB, false, &opts));
+        assert!(deflate_entry_par_eligible(20 * MIB, 50 * MIB, false, &opts));
+
+        // Unhinted high-ratio (34x, e.g. huge-plus-many 15 MiB -> 512 MiB) stays serial below 32 MiB
+        // even in `-t`, while >= 32 MiB high-ratio (e.g. single-huge 48 MiB -> 1 GiB) still runs parallel.
+        opts.verify_only = true;
+        assert!(!deflate_entry_par_eligible(15 * MIB, 512 * MIB, false, &opts));
+        assert!(deflate_entry_par_eligible(48 * MIB, 1024 * MIB, false, &opts));
+        // Hinted high-ratio entries skip marker decoding and remain eligible from 8 MiB.
+        assert!(deflate_entry_par_eligible(15 * MIB, 512 * MIB, true, &opts));
     }
 }

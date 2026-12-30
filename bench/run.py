@@ -908,7 +908,15 @@ def main() -> int:
             if args.require_mechanism != "none":
                 da, db = diag_data[a_key], diag_data[b_key]
                 if args.require_mechanism == "path-change":
-                    if (da.get("whole"), da.get("stream")) != (db.get("whole"), db.get("stream")):
+                    if (
+                        da.get("whole"),
+                        da.get("stream"),
+                        int(da.get("par_deflate_entries", 0) or 0),
+                    ) != (
+                        db.get("whole"),
+                        db.get("stream"),
+                        int(db.get("par_deflate_entries", 0) or 0),
+                    ):
                         mechanism_exercised = True
                 elif args.require_mechanism == "dos-time":
                     if int(db.get("dos_time_os", 0) or 0) < int(da.get("dos_time_os", 0) or 0):
