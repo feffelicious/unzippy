@@ -459,7 +459,8 @@ pub fn list_archive(archive_path: &Path, opts: &ExtractOptions) -> Result<ListSu
             crc32: raw.crc32,
             comp_size: raw.comp_size,
             uncomp_size: raw.uncomp_size,
-            mtime: raw.mtime,
+            // Always resolve listing timestamps even if `--no-times` was supplied (Wave 1A-1).
+            mtime: raw.resolve_mtime(),
         });
     }
 
@@ -1052,6 +1053,7 @@ pub fn run(
         max_depth: opts.max_depth,
         max_dirs: opts.max_dirs,
         max_output: opts.max_output,
+        resolve_times: !opts.verify_only && opts.restore_times,
     };
     let plan = build_plan(&index, &limits)?;
     drop(index);

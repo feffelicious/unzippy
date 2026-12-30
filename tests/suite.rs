@@ -872,6 +872,7 @@ fn fuzz_parse_plan_seeds_no_panic() {
         max_depth: DEFAULT_MAX_DEPTH,
         max_dirs: DEFAULT_MAX_DIRS,
         max_output: Some(64 * 1024 * 1024),
+        resolve_times: true,
     };
     for seed in &seeds {
         let Ok(index) = parse_index_from_slice(seed, 4 * 1024 * 1024) else {
@@ -1879,6 +1880,85 @@ fn wave03_seek_index_safety_exclusion_and_preservation() {
             "unrecognized file {fname} must be preserved byte-for-byte"
         );
     }
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn wave1a1_lazy_dos_time_skips_verify_and_no_times_while_preserving_list() {
+    let td = temp_dir("wave1a1_lazy_dos_time");
+    let z = td.join("dos_only.zip");
+    let specs: Vec<ZipEntrySpec> = (0..64)
+        .map(|i| {
+            let name = Box::leak(format!("f_{i:02}.txt").into_boxed_str()).as_bytes();
+            ZipEntrySpec {
+                name,
+                flags: 0x0800,
+                method: 0,
+                crc: crc32(b"abc"),
+                comp: b"abc".to_vec(),
+                uncomp_size: 3,
+                lfh_extra: Vec::new(),
+                cd_extra: Vec::new(),
+                creator_os: 3,
+                ext_attrs: 0o100644 << 16,
+                disk_start: 0,
+                lfh_sig: 0x0403_4B50,
+                cd_sig: 0x0201_4B50,
+                lfh_method_override: None,
+                lfh_flags_override: None,
+            }
+        })
+        .collect();
+    fs::write(&z, build_zip(&specs, b"")).unwrap();
+
+    // 1. `-t` must perform ZERO DOS-time OS conversions.
+    let st_t = run(
+        &z,
+        &td.join("unused"),
+        &ExtractOptions {
+            verify_only: true,
+            threads: Some(1),
+            ..ExtractOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_t.files, 64);
+    assert_eq!(st_t.dos_time_os_calls, 0, "-t must skip all DOS-time OS calls");
+
+    // 2. `--no-times` extract must perform ZERO DOS-time OS conversions.
+    let st_nt = run(
+        &z,
+        &td.join("out_nt"),
+        &ExtractOptions {
+            restore_times: false,
+            threads: Some(1),
+            ..ExtractOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_nt.files, 64);
+    assert_eq!(
+        st_nt.dos_time_os_calls, 0,
+        "--no-times extract must skip all DOS-time OS calls"
+    );
+
+    // 3. `-l` MUST still resolve and display timestamps even when `restore_times: false` (`--no-times`).
+    let list = unzippy::extract::list_archive(
+        &z,
+        &ExtractOptions {
+            restore_times: false,
+            ..ExtractOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(list.entries.len(), 64);
+    assert!(
+        list.entries.iter().all(|e| e.mtime.is_some()),
+        "-l must preserve timestamps even under --no-times"
+    );
 
     let _ = fs::remove_dir_all(&td);
 }

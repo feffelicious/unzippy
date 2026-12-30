@@ -1,11 +1,14 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-static DOS_TIME_OS_CALLS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static DOS_TIME_OS_CALLS: Cell<u64> = const { Cell::new(0) };
+}
 
-/// Total OS local-time conversion calls performed by `dos_datetime_to_local_system_time`.
+/// Total OS local-time conversion calls performed on the current thread by
+/// `dos_datetime_to_local_system_time`.
 pub fn dos_time_os_calls() -> u64 {
-    DOS_TIME_OS_CALLS.load(Ordering::Relaxed)
+    DOS_TIME_OS_CALLS.with(Cell::get)
 }
 
 use crate::error::{Result, UnzippyError};
@@ -52,7 +55,20 @@ pub struct RawEntry {
     pub local_header_offset: u64,
     pub creator_os: u8,
     pub external_attrs: u32,
-    pub mtime: Option<SystemTime>,
+    /// Authoritative UTC timestamp from `0x5455` (Extended Timestamp) or `0x000A` (NTFS) extra.
+    pub utc_mtime: Option<SystemTime>,
+    /// Raw DOS date/time fields for lazy local-timezone conversion (Wave 1A-1).
+    pub dos_date: u16,
+    pub dos_time: u16,
+}
+
+impl RawEntry {
+    /// Resolve entry mtime, preserving `0x5455` / `0x000A` UTC precedence over DOS local time.
+    #[inline]
+    pub fn resolve_mtime(&self) -> Option<SystemTime> {
+        self.utc_mtime
+            .or_else(|| dos_datetime_to_local_system_time(self.dos_date, self.dos_time))
+    }
 }
 
 pub struct ArchiveIndex {
@@ -665,10 +681,6 @@ fn load_and_validate_cd(
             )));
         }
 
-        if mtime.is_none() {
-            mtime = dos_datetime_to_local_system_time(dos_date, dos_time);
-        }
-
         entries.push(RawEntry {
             name_start,
             name_len,
@@ -680,7 +692,9 @@ fn load_and_validate_cd(
             local_header_offset,
             creator_os,
             external_attrs,
-            mtime,
+            utc_mtime: mtime,
+            dos_date,
+            dos_time,
         });
         pos = rec_end;
     }
@@ -938,7 +952,7 @@ fn local_ymdhms_to_system_time(
     min: u32,
     sec: u32,
 ) -> Option<SystemTime> {
-    DOS_TIME_OS_CALLS.fetch_add(1, Ordering::Relaxed);
+    DOS_TIME_OS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
     let local = SYSTEMTIME {
@@ -974,7 +988,7 @@ fn local_ymdhms_to_system_time(
     min: u32,
     sec: u32,
 ) -> Option<SystemTime> {
-    DOS_TIME_OS_CALLS.fetch_add(1, Ordering::Relaxed);
+    DOS_TIME_OS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = year - 1900;
     tm.tm_mon = month as i32 - 1;

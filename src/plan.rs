@@ -19,6 +19,8 @@ pub struct PlanLimits {
     pub max_depth: usize,
     pub max_dirs: usize,
     pub max_output: Option<u64>,
+    /// Whether file DOS timestamps must be converted to local `SystemTime` (false in `-t` / `--no-times`).
+    pub resolve_times: bool,
 }
 
 /// Compact directory trie node: NEVER stores full concatenated path strings.
@@ -262,7 +264,7 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
                     next_lfh_offset: 0,
                     creator_os: raw.creator_os,
                     external_attrs: raw.external_attrs,
-                    mtime: raw.mtime,
+                    mtime: raw.utc_mtime,
                 });
                 continue;
             }
@@ -346,6 +348,11 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
             .base_offset
             .checked_add(raw.local_header_offset)
             .ok_or_else(|| UnzippyError::rejected("entry LFH offset overflow"))?;
+        let mtime = if is_dir || !limits.resolve_times {
+            raw.utc_mtime
+        } else {
+            raw.resolve_mtime()
+        };
         entries.push(PlannedEntry {
             index_pos: entry_idx,
             display_name: display,
@@ -361,7 +368,7 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
             next_lfh_offset: 0,
             creator_os: raw.creator_os,
             external_attrs: raw.external_attrs,
-            mtime: raw.mtime,
+            mtime,
         });
     }
 
