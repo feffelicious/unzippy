@@ -391,6 +391,34 @@ Joint interleaved A/B gate on Windows (`ReFS`/NVMe, Ryzen 7 9800X3D 8C/16T) comp
 
 *Wave `0.2b` hinted-extract survival checks (`hint_rejected=false`, `seq_mib=0.0` across all cases): `uneven-binary-512m` record@`-t` → extract at `512M` (`211.5 ms`), `256M` (`200.5 ms`), `192M` (`199.0 ms`), and `record@1G → extract@512M` (`198.9 ms`); `single-huge-real` hinted `-t` at `96M` (`71.5 ms`, `workers=8`) / `80M` (`79.5 ms`, `workers=7`), and hinted extract at `192M` (`286.6 ms`, `workers=14`) / `160M` (`267.1 ms`, `workers=10`).*
 
+## Plan v3 — Wave 1 (`1A-1` through `1F`)
+
+Each sub-wave was gated independently with interleaved A/B pairs (`bench/run.py --compare`, SHA-256 verified) on both Windows (`ReFS`/NVMe) and Linux `ext4` (WSL 2, Ryzen 7 9800X3D 8C/16T), with `clippy --all-targets -- -D warnings` and release tests green across Windows, Linux, and macOS CI:
+
+| Sub-Wave | Target Workload / Mode | OS | Previous Wave | New Wave | Delta | Mechanism / Notes |
+|---|---|---|---:|---:|---:|---|
+| **`1A-1`** (`7f6ccd0`) | `small-nested -t` | Linux `ext4` | 99.4 ms | **33.3 ms** | **+66.53%** (**2.98×**) | `dos_time_os: 40000 → 0` |
+| **`1A-1`** | `small-flat -t` | Linux `ext4` | 47.8 ms | **15.6 ms** | **+67.38%** (**3.06×**) | `dos_time_os: 20000 → 0` |
+| **`1A-1`** | `dir-ordered-tree -t` | Linux `ext4` | 53.3 ms | **21.0 ms** | **+60.59%** (**2.54×**) | `dos_time_os: 20000 → 0` |
+| **`1A-1`** | `dir-ordered-tree -t` / `small-flat -t` / `small-nested -t` | Windows | 49.6 / 30.7 / 145.6 ms | **36.4 / 24.7 / 133.7 ms** | **+26.7% / +19.6% / +8.1%** | `dos_time_os → 0`; `-l --no-times` preserved |
+| **`1A-2`** (`b6c5763`) | `small-nested` extract | Linux `ext4` | 254.9 ms | **182.4 ms** | **+28.44%** (**1.40×**) | Bounded exact `(dos_date, dos_time)` memoization |
+| **`1A-2`** | `many-dirs` extract | Linux `ext4` | 399.4 ms | **344.6 ms** | **+13.73%** | `dir-ordered-tree` (20k unique timestamps) FLAT |
+| **`1A-2`** | `small-nested -l` / `many-dirs -l` (median of 7) | Linux `ext4` | 93.9 / 70.3 ms | **28.1 / 21.5 ms** | **3.34× / 3.27×** | 1-entry inline + 16,384-entry map |
+| **`1B`** (`738af9f`) | `small-flat` extract | Linux `ext4` | 550.1 ms | **326.6 ms** | **+40.63%** (**1.68×**) | `PerDirActiveCap(4)`: `dir_active_peak: 16 → 4` |
+| **`1B`** | `flat-medium` extract | Linux `ext4` | 234.8 ms | **136.3 ms** | **+41.96%** (**1.72×**) | Nested/mixed trees FLAT (`-3.4%` to `+3.4%`) |
+| **`1C`** (`a96576e`) | `mixed-tree -t` / extract | Linux `ext4` | 29.2 / 155.0 ms | **14.0 / 127.2 ms** | **+52.16% (2.09×) / +17.95%** | Worker-scaled `whole_buffer_cap` + pool reuse |
+| **`1C`** | `real-bins-1m-16m -t` / extract | Linux `ext4` | 126.5 / 206.3 ms | **104.5 / 158.1 ms** | **+17.44% / +23.35% (1.30×)** | `pool_peak: 330 MiB → 1 MiB` (`path-change` verified) |
+| **`1C`** | `real-bins-1m-16m -j 1` extract / `-j 2` controls | Linux `ext4` | 1097.1 / 487.2 ms | **890.1 / 487.1 ms** | **+18.87% / +0.01% (FLAT)** | Partial-pair reuse speeds `-j 1`; zero `-j 2` regress |
+| **`1C`** | `mixed-tree -t` / `real-bins-1m-16m` extract | Windows | 37.4 / 164.6 ms | **26.0 / 141.3 ms** | **+30.57% (1.44×) / +14.18%** | `-j 1`/`-j 2` & `stored-large`/`stored-huge` FLAT |
+| **`1D`** (`290b45c`) | `single-comp-10m / 20m / 30m -t` | Linux `ext4` | 26.3 / 51.4 / 76.1 ms | **20.0 / 29.7 / 42.0 ms** | **+23.9% / +42.2% / +44.8%** | Deflate min `8 MiB`, Stored decoupled at `32 MiB` |
+| **`1D`** | `single-comp-20m / 30m` extract | Linux `ext4` | 52.5 / 77.0 ms | **39.7 / 59.1 ms** | **+24.39% / +23.28%** | `huge-plus-many` (`n=15` `+0.62%`), `stored-med-verify` FLAT |
+| **`1D`** | `single-comp-10m / 20m / 30m -t` | Windows | 31.2 / 57.4 / 83.2 ms | **19.6 / 27.6 / 36.2 ms** | **+37.4% / +51.9% / +56.5%** | Up to **2.30×**; `path-change` verified |
+| **`1D`** | `single-comp-10m / 20m / 30m` extract | Windows | 32.1 / 56.5 / 78.9 ms | **24.7 / 38.8 / 47.8 ms** | **+23.1% / +31.3% / +39.4%** | `huge-plus-many`, `mixed-tree`, `stored-med-verify` FLAT |
+| **`1E`** (`e937f4e`) | `small-nested` / `many-dirs` / `dir-ordered-tree` / `small-flat` `-t` | Windows | 141.3 / 57.2 / 35.6 / 24.4 ms | **119.7 / 41.7 / 24.7 / 18.5 ms** | **+15.2% / +27.2% / +30.8% / +24.1%** | ASCII `collision_key`, zero-alloc reserved check, `Cow` names, parent cache |
+| **`1E`** | `dir-ordered-tree -t` | Linux `ext4` | 21.9 ms | **20.4 ms** | **+6.72%** | All other Linux small-tree controls FLAT/positive |
+| **`1F`** (`e93e2b1`) | `pigz_64k_sync -t` (single-block `Z_SYNC_FLUSH`) | Linux `ext4` | 106.5 ms (`workers=1`) | **50.7 ms** (`workers=16`) | **+52.44%** (**2.10×**) | `empty_stored_skipped=140`, `seq_mib: 256 → 0` |
+| **`1F`** | `sync-flush-binary-512m -t` | Linux / Windows | 192.9 / 138.6 ms | **170.8 / 127.5 ms** | **+11.45% / +7.99%** | `empty_stored_skipped=132`, `find_cpu_ms` **2.7×–5.0×** lower; `single-huge*` FLAT |
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |
@@ -422,6 +450,33 @@ Joint interleaved A/B gate on Windows (`ReFS`/NVMe, Ryzen 7 9800X3D 8C/16T) comp
 | [`wave0-joint-ext-j8-win.json`](./benchmarks/wave0-joint-ext-j8-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 8T default-`512M` extract gate (Windows) |
 | [`wave0-joint-ext-j16-win.json`](./benchmarks/wave0-joint-ext-j16-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 16T default-`512M` extract gate (Windows) |
 | [`wave0-joint-ext-j32-win.json`](./benchmarks/wave0-joint-ext-j32-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 32T default-`512M` extract gate vs `0.1+0.4` (Windows) |
+| [`wave1a1-verify-linux.json`](./benchmarks/wave1a1-verify-linux.json) | `2026-12-30` | Wave `1A-1` lazy DOS-time skip `-t` gate (Linux `ext4`) |
+| [`wave1a1-verify-win.json`](./benchmarks/wave1a1-verify-win.json) | `2026-12-30` | Wave `1A-1` lazy DOS-time skip `-t` gate (Windows) |
+| [`wave1a2-extract-linux.json`](./benchmarks/wave1a2-extract-linux.json) | `2026-12-30` | Wave `1A-2` bounded DOS-time cache extract gate (Linux `ext4`) |
+| [`wave1b-linux-ext4.json`](./benchmarks/wave1b-linux-ext4.json) | `2026-12-30` | Wave `1B` Linux per-dir active-worker cap (`active4`) extract gate (`ext4`) |
+| [`wave1c-verify-linux.json`](./benchmarks/wave1c-verify-linux.json) | `2026-12-30` | Wave `1C` worker-scaled `whole_buffer_cap` `-t` gate (Linux `ext4`) |
+| [`wave1c-extract-linux.json`](./benchmarks/wave1c-extract-linux.json) | `2026-12-30` | Wave `1C` worker-scaled `whole_buffer_cap` extract gate (Linux `ext4`) |
+| [`wave1c-j1-verify-linux.json`](./benchmarks/wave1c-j1-verify-linux.json) | `2026-12-30` | Wave `1C` `-j 1 -t` control on `real-bins-1m-16m` (Linux `ext4`) |
+| [`wave1c-j1-extract-linux.json`](./benchmarks/wave1c-j1-extract-linux.json) | `2026-12-30` | Wave `1C` `-j 1` extract control on `real-bins-1m-16m` (Linux `ext4`) |
+| [`wave1c-j2-verify-linux.json`](./benchmarks/wave1c-j2-verify-linux.json) | `2026-12-30` | Wave `1C` `-j 2 -t` control on `real-bins-1m-16m` (Linux `ext4`) |
+| [`wave1c-j2-extract-linux.json`](./benchmarks/wave1c-j2-extract-linux.json) | `2026-12-30` | Wave `1C` `-j 2` extract control on `real-bins-1m-16m` (Linux `ext4`) |
+| [`wave1c-verify-win.json`](./benchmarks/wave1c-verify-win.json) | `2026-12-30` | Wave `1C` worker-scaled `whole_buffer_cap` `-t` gate (Windows) |
+| [`wave1c-extract-win.json`](./benchmarks/wave1c-extract-win.json) | `2026-12-30` | Wave `1C` worker-scaled `whole_buffer_cap` extract gate (Windows) |
+| [`wave1c-j1-verify-win.json`](./benchmarks/wave1c-j1-verify-win.json) | `2026-12-30` | Wave `1C` `-j 1 -t` control on `real-bins-1m-16m` (Windows) |
+| [`wave1c-j2-verify-win.json`](./benchmarks/wave1c-j2-verify-win.json) | `2026-12-30` | Wave `1C` `-j 2 -t` control on `real-bins-1m-16m` (Windows) |
+| [`wave1c-j2-extract-win.json`](./benchmarks/wave1c-j2-extract-win.json) | `2026-12-30` | Wave `1C` `-j 2` extract control on `real-bins-1m-16m` (Windows) |
+| [`wave1d-verify-linux.json`](./benchmarks/wave1d-verify-linux.json) | `2026-12-30` | Wave `1D` Deflate `8 MiB` threshold `-t` gate (Linux `ext4`) |
+| [`wave1d-extract-linux.json`](./benchmarks/wave1d-extract-linux.json) | `2026-12-30` | Wave `1D` Deflate `8 MiB` threshold extract gate (Linux `ext4`) |
+| [`wave1d-hpm-verify-linux.json`](./benchmarks/wave1d-hpm-verify-linux.json) | `2026-12-30` | Wave `1D` `huge-plus-many -t` `n=15` confirmation (Linux `ext4`) |
+| [`wave1d-verify-win.json`](./benchmarks/wave1d-verify-win.json) | `2026-12-30` | Wave `1D` Deflate `8 MiB` threshold `-t` gate (Windows) |
+| [`wave1d-extract-win.json`](./benchmarks/wave1d-extract-win.json) | `2026-12-30` | Wave `1D` Deflate `8 MiB` threshold extract gate (Windows) |
+| [`wave1e-verify-linux.json`](./benchmarks/wave1e-verify-linux.json) | `2026-12-30` | Wave `1E` Stage 1/2 planner cleanup `-t` gate (Linux `ext4`) |
+| [`wave1e-verify-win.json`](./benchmarks/wave1e-verify-win.json) | `2026-12-30` | Wave `1E` Stage 1/2 planner cleanup `-t` gate (Windows) |
+| [`wave1f-verify-linux.json`](./benchmarks/wave1f-verify-linux.json) | `2026-12-30` | Wave `1F` `Z_SYNC_FLUSH` empty Stored skip `-t` gate (Linux `ext4`) |
+| [`wave1f-pigz64k-verify-linux.json`](./benchmarks/wave1f-pigz64k-verify-linux.json) | `2026-12-30` | Wave `1F` single-block `pigz -b 64` `Z_SYNC_FLUSH` `-t` gate (Linux `ext4`) |
+| [`wave1f-single-huge-linux.json`](./benchmarks/wave1f-single-huge-linux.json) | `2026-12-30` | Wave `1F` `single-huge -t` `n=25` non-regression confirmation (Linux `ext4`) |
+| [`wave1f-verify-win.json`](./benchmarks/wave1f-verify-win.json) | `2026-12-30` | Wave `1F` `Z_SYNC_FLUSH` empty Stored skip `-t` gate (Windows) |
+| [`wave1f-extract-win.json`](./benchmarks/wave1f-extract-win.json) | `2026-12-30` | Wave `1F` `sync-flush-binary-512m` extract gate (Windows) |
 
 ## Reproducing
 
