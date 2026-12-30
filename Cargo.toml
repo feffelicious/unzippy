@@ -1,6 +1,6 @@
 [package]
 name = "unzippy"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "Fast, safe, multi-threaded .zip extractor"
 
