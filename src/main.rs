@@ -283,7 +283,7 @@ fn main_inner() -> Result<()> {
         let mib = res.bytes as f64 / (1024.0 * 1024.0);
         let mib_s = if secs > 0.0 { mib / secs } else { 0.0 };
         eprintln!(
-            "files={} dirs_checked={} bytes={} elapsed={:.4}s throughput={:.1} MiB/s workers={} whole={} stream={} pool_peak={}",
+            "files={} dirs_checked={} bytes={} elapsed={:.4}s throughput={:.1} MiB/s workers={} whole={} stream={} pool_peak={} index_peak={} dos_time_os={} hints_ok={} hint_rejected={}",
             res.files,
             res.dirs_validated,
             res.bytes,
@@ -292,7 +292,11 @@ fn main_inner() -> Result<()> {
             res.workers_used,
             res.whole_buffer_entries,
             res.streaming_entries,
-            res.peak_pool_retained
+            res.peak_pool_retained,
+            res.peak_index_bytes,
+            res.dos_time_os_calls,
+            res.seek_hint_chunks_verified,
+            res.seek_hint_rejected,
         );
     }
     Ok(())

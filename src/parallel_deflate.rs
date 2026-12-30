@@ -3102,6 +3102,9 @@ where
     let mut parallel_bytes = 0u64;
     let mut committed_chunks = 0usize;
     let mut recoveries = 0usize;
+    let mut recoveries_overflow = 0usize;
+    let mut recoveries_false_split = 0usize;
+    let empty_stored_skipped = 0usize;
     let mut final_splits = 0usize;
     let mut verified_bit = 0usize;
     let mut saw_real_stream_end = false;
@@ -4062,6 +4065,7 @@ where
                         if let Some(mid_bit) = inserted_bit {
                             sched.splits.insert(rk + 1, mid_bit);
                             recoveries += 1;
+                            recoveries_overflow += 1;
                             sched.next_decode_k = rk;
                         } else {
                             sched.stop_after_tail = true;
@@ -4071,6 +4075,7 @@ where
                     } else {
                         sched.splits.remove(rk + 1);
                         recoveries += 1;
+                        recoveries_false_split += 1;
                         sched.next_decode_k = rk;
                         sched.recovery_at = None;
                         made_progress = true;
@@ -4350,12 +4355,15 @@ where
         let wall_ms = entry_t0.elapsed().as_secs_f64() * 1000.0;
         eprint!("\r\x1b[K");
         eprintln!(
-            "par_deflate: profile={} targets={} splits={} ring={} recoveries={} cascade={} stored_bypass={} hints_ok={} hint_rejected={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
+            "par_deflate: profile={} targets={} splits={} ring={} recoveries={} rec_overflow={} rec_false_split={} empty_stored_skipped={} cascade={} stored_bypass={} hints_ok={} hint_rejected={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
             stream_profile.as_str(),
             num_targets_total,
             final_splits,
             ring_size,
             recoveries,
+            recoveries_overflow,
+            recoveries_false_split,
+            empty_stored_skipped,
             cascade_chunks,
             stored_bypass_chunks,
             hint_chunks_verified,

@@ -1,4 +1,12 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static DOS_TIME_OS_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Total OS local-time conversion calls performed by `dos_datetime_to_local_system_time`.
+pub fn dos_time_os_calls() -> u64 {
+    DOS_TIME_OS_CALLS.load(Ordering::Relaxed)
+}
 
 use crate::error::{Result, UnzippyError};
 use crate::io::{ArchiveFile, ArchiveReader};
@@ -930,6 +938,7 @@ fn local_ymdhms_to_system_time(
     min: u32,
     sec: u32,
 ) -> Option<SystemTime> {
+    DOS_TIME_OS_CALLS.fetch_add(1, Ordering::Relaxed);
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
     let local = SYSTEMTIME {
@@ -965,6 +974,7 @@ fn local_ymdhms_to_system_time(
     min: u32,
     sec: u32,
 ) -> Option<SystemTime> {
+    DOS_TIME_OS_CALLS.fetch_add(1, Ordering::Relaxed);
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = year - 1900;
     tm.tm_mon = month as i32 - 1;

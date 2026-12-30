@@ -113,10 +113,21 @@ class _ZipWriter:
         self._dos_time = (12 << 11) | (0 << 5) | 0  # 12:00:00
         self._dos_date = ((2026 - 1980) << 9) | (12 << 5) | 29  # 2026-12-29
 
-    def add_file(self, name: str, method: int, comp: bytes, uncomp_size: int, crc: int) -> None:
+    def add_file(
+        self,
+        name: str,
+        method: int,
+        comp: bytes,
+        uncomp_size: int,
+        crc: int,
+        dos_time: int | None = None,
+        dos_date: int | None = None,
+    ) -> None:
         name_b = name.encode("utf-8")
         comp_size = len(comp)
         lh_off = self._offset
+        entry_dos_time = self._dos_time if dos_time is None else dos_time
+        entry_dos_date = self._dos_date if dos_date is None else dos_date
 
         need_lfh_z64 = uncomp_size >= 0xFFFFFFFF or comp_size >= 0xFFFFFFFF
         if need_lfh_z64:
@@ -137,8 +148,8 @@ class _ZipWriter:
             ver_need,
             flags,
             method,
-            self._dos_time,
-            self._dos_date,
+            entry_dos_time,
+            entry_dos_date,
             crc,
             lfh_comp,
             lfh_uncomp,
@@ -183,8 +194,8 @@ class _ZipWriter:
             cd_ver_need,
             flags,
             method,
-            self._dos_time,
-            self._dos_date,
+            entry_dos_time,
+            entry_dos_date,
             crc,
             cd_comp,
             cd_uncomp,
@@ -386,6 +397,11 @@ def _corpus_specs(name: str) -> tuple[int, list[tuple[str, int, int, int]]]:
             specs.append((f"stored_{i}.bin", 200 << 20, i, 0))
         return 0, specs
 
+    if name == "stored-med-verify":
+        for i in range(16):
+            specs.append((f"stored_med_{i:02d}.bin", 16 << 20, i, 0))
+        return 0, specs
+
     raise ValueError(f"unknown corpus: {name}")
 
 
@@ -443,6 +459,18 @@ def _generate_single_huge(zip_path: Path, manifest_path: Path) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
+V3_CORPORA = [
+    "dir-ordered-tree",
+    "real-bins-1m-16m",
+    "single-comp-5m",
+    "single-comp-10m",
+    "single-comp-20m",
+    "single-comp-30m",
+    "stored-med-verify",
+    "uneven-binary-512m",
+    "sync-flush-binary-512m",
+]
+
 OPTIONAL_CORPORA = [
     "single-huge-real",
     "zstd-multi",
@@ -458,7 +486,380 @@ OPTIONAL_CORPORA = [
     "stored-huge",
     "five-stored-large",
     "zstd-multiframe-huge",
+    *V3_CORPORA,
 ]
+
+_BIN_SLAB_CACHE: dict[str, bytes] = {}
+
+
+def _get_binary_slab(kind: str) -> bytes:
+    """Lazily build deterministic binary-like slabs with targeted deflate ratios."""
+    cached = _BIN_SLAB_CACHE.get(kind)
+    if cached is not None:
+        return cached
+
+    if kind == "medium":
+        # Realistic ELF/.so/.rlib-like ~3.0-3.3x deflate ratio (16 MiB slab).
+        size = 16 << 20
+        out = bytearray(size)
+        opcodes = (
+            b"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x83\xec\x28\x48\x8b\x45\xf8\x48\x89\xc7\xe8\x00\x00\x00\x00\x85\xc0\x0f",
+            b"\x48\x8b\x45\xf8\x48\x89\xc7\xe8\x00\x00\x00\x00\x85\xc0\x0f\x84\x18\x00\x00\x00\x48\x8b\x7d\xe8\x48\x83\xc7\x10\x48\x89\xde\x90",
+            b"\x48\x83\xc4\x28\x5b\x41\x5c\x41\x5d\x41\x5e\x41\x5f\x5d\xc3\x90\x66\x2e\x0f\x1f\x84\x00\x00\x00\x00\x00\x0f\x1f\x44\x00\x00\x90",
+            b"\x00\x00\x00\x00\x00\x00\x00\x00_ZN7unzippy4core6decode17h0123456789abcdefE\x00\x00\x00\x00",
+        )
+        pos = 0
+        blk = 0
+        s = SEED ^ 0x517CC1B727220A95
+        while pos < size:
+            s = (s * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+            mode = (blk * 7 + (s >> 56)) % 10
+            if mode == 0:
+                # High-entropy immediate/constant/debug bytes (40 B, ~12.5% raw volume).
+                d = hashlib.blake2b(struct.pack("<QQ", s, blk), digest_size=40).digest()
+                end = min(size, pos + 40)
+                out[pos:end] = d[: end - pos]
+                pos = end
+            elif mode < 6:
+                # Structured machine code with realistic varying displacements (32 B).
+                tpl = bytearray(opcodes[(s >> 32) & 3])
+                tpl[4] = (s >> 8) & 0xFF
+                tpl[11] = (s >> 16) & 0xFF
+                tpl[19] = (s >> 24) & 0xFF
+                tpl[27] = (s >> 40) & 0xFF
+                end = min(size, pos + len(tpl))
+                out[pos:end] = tpl[: end - pos]
+                pos = end
+            else:
+                # Relocation / symbol table records with small structured deltas (32 B).
+                rec = struct.pack(
+                    "<QQQQ",
+                    0x0000_0000_0040_0000 + ((blk * 64) & 0xFFFFF),
+                    (s & 0xFFF) << 4,
+                    0x0000_0007_0000_0000 | (blk & 0xFFFF),
+                    (s >> 48) & 0xFFFF,
+                )
+                end = min(size, pos + len(rec))
+                out[pos:end] = rec[: end - pos]
+                pos = end
+            blk += 1
+        data = bytes(out)
+    elif kind == "high_entropy":
+        # ~1.12x deflate ratio (8 MiB slab) mimicking embedded compressed/crypto blobs.
+        size = 8 << 20
+        out = bytearray(size)
+        pos = 0
+        blk = 0
+        while pos < size:
+            d = hashlib.blake2b(struct.pack("<QQ", SEED ^ 0xCAFEBABE, blk), digest_size=64).digest()
+            end = min(size, pos + 64)
+            out[pos:end] = d[: end - pos]
+            pos = end
+            blk += 1
+        data = bytes(out)
+    elif kind == "sparse":
+        # ~12-16x deflate ratio (8 MiB slab) mimicking .bss-like zero-padded tables & repeated symbols.
+        size = 8 << 20
+        out = bytearray(size)
+        sym = b"_ZN7unzippy8parallel12decode_chunkE\x00" + (b"\x00" * 96)
+        pos = 0
+        blk = 0
+        while pos < size:
+            if (blk & 31) == 0:
+                chunk = struct.pack("<QQ", blk, (blk * 2654435761) & 0xFFFFFFFF) + sym
+            else:
+                chunk = sym
+            end = min(size, pos + len(chunk))
+            out[pos:end] = chunk[: end - pos]
+            pos = end
+            blk += 1
+        data = bytes(out)
+    else:
+        raise ValueError(f"unknown binary slab kind: {kind}")
+
+    _BIN_SLAB_CACHE[kind] = data
+    return data
+
+
+def _make_binary_payload(size: int, file_id: int, kind: str = "medium") -> bytes:
+    slab = _get_binary_slab(kind)
+    slab_len = len(slab)
+    if size == 0:
+        return b""
+    offset = ((file_id * 104729 + 17) & 0xFFFFFFFF) % (slab_len - 4096)
+    header = struct.pack("<4sQQI", b"\x7fELF", SEED, size, file_id)
+    if size <= len(header):
+        return header[:size]
+    out = bytearray(size)
+    hlen = len(header)
+    out[:hlen] = header
+    pos = hlen
+    cur = offset
+    while pos < size:
+        take = min(size - pos, slab_len - cur)
+        out[pos : pos + take] = slab[cur : cur + take]
+        pos += take
+        cur = (cur + 65521) % (slab_len - 4096)
+    return bytes(out)
+
+
+def _generate_dir_ordered_tree(zip_path: Path, manifest_path: Path, workers: int) -> None:
+    """20,000 files in 256 directories, directory-ordered, ~3x ratio, mixed DOS timestamps."""
+    _get_binary_slab("medium")
+    specs: list[tuple[str, int, int, int, int]] = []
+    fid = 0
+    for d in range(256):
+        n_files = 79 if d < 32 else 78
+        dir_prefix = f"d{d // 16:02d}/s{d % 16:02d}"
+        for j in range(n_files):
+            sz = 1024 + (((fid * 7919) + d * 131) % (7 * 1024 + 1))
+            # Mixed distinct DOS timestamps spanning 2020-2026 across all 12 months (winter & summer).
+            year = 2020 + ((fid * 7 + d) % 7)
+            month = 1 + ((fid * 13 + j) % 12)
+            day = 1 + ((fid * 17 + d * 3) % 28)
+            hour = (fid * 5 + j) % 24
+            minute = (fid * 11 + d) % 60
+            sec2 = (fid * 3 + j) % 30
+            dos_date = ((year - 1980) << 9) | (month << 5) | day
+            dos_time = (hour << 11) | (minute << 5) | sec2
+            specs.append((f"{dir_prefix}/f_{fid:05d}.bin", sz, fid, dos_time, dos_date))
+            fid += 1
+
+    def _work(item: tuple[str, int, int, int, int]) -> tuple[str, int, int, bytes, str, int, int]:
+        rel_path, size, file_id, dt, dd = item
+        data = _make_binary_payload(size, file_id, "medium")
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        sha = hashlib.sha256(data).hexdigest()
+        co = zlib.compressobj(6, zlib.DEFLATED, -15)
+        comp = co.compress(data) + co.flush()
+        return rel_path, size, crc, comp, sha, dt, dd
+
+    zw = _ZipWriter(zip_path)
+    files_meta: dict[str, dict[str, object]] = {}
+    dirs_set: set[str] = set()
+    total_bytes = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(specs), 2048):
+            for rel_path, size, crc, comp, sha, dt, dd in pool.map(_work, specs[start : start + 2048]):
+                zw.add_file(rel_path, 8, comp, size, crc, dos_time=dt, dos_date=dd)
+                files_meta[rel_path] = {"size": size, "sha256": sha}
+                total_bytes += size
+                parent = rel_path.rsplit("/", 1)[0]
+                while parent and parent not in dirs_set:
+                    dirs_set.add(parent)
+                    parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+    zip_bytes = zw.close()
+    manifest = {
+        "corpus": "dir-ordered-tree",
+        "seed": SEED,
+        "method": "deflate",
+        "file_count": len(specs),
+        "dir_count": len(dirs_set),
+        "total_bytes": total_bytes,
+        "zip_bytes": zip_bytes,
+        "dirs": sorted(dirs_set),
+        "files": files_meta,
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _generate_real_bins_1m_16m(zip_path: Path, manifest_path: Path, workers: int) -> None:
+    """198 realistic binary-like files sized 1-16 MiB (~699 MiB total, ~3x ratio) for Wave 1C."""
+    _get_binary_slab("medium")
+    specs: list[tuple[str, int, int]] = []
+    # Deterministic distribution across 1..16 MiB summing to ~699 MiB across 198 files.
+    for i in range(198):
+        if i < 120:
+            sz = (1 << 20) + ((i * 262147) % (2 << 20))  # 1..3 MiB
+        elif i < 170:
+            sz = (3 << 20) + ((i * 524287) % (5 << 20))  # 3..8 MiB
+        else:
+            sz = (8 << 20) + ((i * 1048573) % (8 << 20))  # 8..16 MiB
+        specs.append((f"lib/mod_{i // 20:02d}/bin_{i:03d}.so", sz, i))
+
+    def _work(item: tuple[str, int, int]) -> tuple[str, int, int, bytes, str]:
+        rel_path, size, file_id = item
+        data = _make_binary_payload(size, file_id, "medium")
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        sha = hashlib.sha256(data).hexdigest()
+        co = zlib.compressobj(6, zlib.DEFLATED, -15)
+        comp = co.compress(data) + co.flush()
+        return rel_path, size, crc, comp, sha
+
+    zw = _ZipWriter(zip_path)
+    files_meta: dict[str, dict[str, object]] = {}
+    dirs_set: set[str] = set()
+    total_bytes = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(specs), 8):
+            for rel_path, size, crc, comp, sha in pool.map(_work, specs[start : start + 8]):
+                zw.add_file(rel_path, 8, comp, size, crc)
+                files_meta[rel_path] = {"size": size, "sha256": sha}
+                total_bytes += size
+                parent = rel_path.rsplit("/", 1)[0]
+                while parent and parent not in dirs_set:
+                    dirs_set.add(parent)
+                    parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+    zip_bytes = zw.close()
+    manifest = {
+        "corpus": "real-bins-1m-16m",
+        "seed": SEED,
+        "method": "deflate",
+        "file_count": len(specs),
+        "dir_count": len(dirs_set),
+        "total_bytes": total_bytes,
+        "zip_bytes": zip_bytes,
+        "dirs": sorted(dirs_set),
+        "files": files_meta,
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _generate_single_comp_target(name: str, target_comp_mib: int, zip_path: Path, manifest_path: Path) -> None:
+    """Single-entry realistic-ratio Deflate archive sized to ~target_comp_mib compressed (for Wave 1D)."""
+    # At ~2.45x medium binary ratio, uncompressed size ~= target_comp_mib * 2.42 MiB.
+    total_size = int(target_comp_mib * 2.42 * (1 << 20))
+    chunk_size = 8 << 20
+    sha = hashlib.sha256()
+    crc = 0
+    co = zlib.compressobj(6, zlib.DEFLATED, -15)
+    comp_parts: list[bytes] = []
+    written = 0
+    idx = 0
+    while written < total_size:
+        take = min(chunk_size, total_size - written)
+        chunk = _make_binary_payload(take, 1000 + target_comp_mib * 100 + idx, "medium")
+        sha.update(chunk)
+        crc = zlib.crc32(chunk, crc) & 0xFFFFFFFF
+        comp_parts.append(co.compress(chunk))
+        written += take
+        idx += 1
+    comp_parts.append(co.flush())
+    comp = b"".join(comp_parts)
+    del comp_parts
+
+    entry_name = f"payload_{target_comp_mib}m_comp.bin"
+    zw = _ZipWriter(zip_path)
+    zw.add_file(entry_name, 8, comp, total_size, crc)
+    zip_bytes = zw.close()
+    manifest = {
+        "corpus": name,
+        "seed": SEED,
+        "method": "deflate",
+        "file_count": 1,
+        "dir_count": 0,
+        "total_bytes": total_size,
+        "zip_bytes": zip_bytes,
+        "dirs": [],
+        "files": {entry_name: {"size": total_size, "sha256": sha.hexdigest()}},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _generate_uneven_binary_512m(zip_path: Path, manifest_path: Path) -> None:
+    """512 MiB single Deflate entry with strongly uneven local compressibility (~2.8x overall).
+
+    Concatenates high-entropy (~1.1x), typical binary (~3.1x), and sparse symbol/table (~14x)
+    sections so local 1-2 MiB compressed spans expand >12-16 MiB and stress Wave 0.2/0.2b/M5.1.
+    """
+    # 64 MiB repeating pattern x 8 = 512 MiB:
+    # 12 MiB high_entropy (~11 MiB comp) + 20 MiB medium (~6.5 MiB comp) + 24 MiB sparse (~1.5 MiB comp) + 8 MiB medium (~2.6 MiB comp)
+    # Total per 64 MiB cycle: ~21.6 MiB comp => ~2.96x overall, while sparse section spikes ~16x (~5.4x avg ratio).
+    pattern = [
+        ("high_entropy", 12 << 20),
+        ("medium", 20 << 20),
+        ("sparse", 24 << 20),
+        ("medium", 8 << 20),
+    ]
+    total_size = 512 << 20
+    sha = hashlib.sha256()
+    crc = 0
+    co = zlib.compressobj(6, zlib.DEFLATED, -15)
+    comp_parts: list[bytes] = []
+    written = 0
+    sec_id = 0
+    while written < total_size:
+        for kind, sec_len in pattern:
+            if written >= total_size:
+                break
+            rem = min(sec_len, total_size - written)
+            sub = 0
+            while sub < rem:
+                take = min(4 << 20, rem - sub)
+                chunk = _make_binary_payload(take, 5000 + sec_id * 16 + (sub >> 22), kind)
+                sha.update(chunk)
+                crc = zlib.crc32(chunk, crc) & 0xFFFFFFFF
+                comp_parts.append(co.compress(chunk))
+                sub += take
+                written += take
+            sec_id += 1
+    comp_parts.append(co.flush())
+    comp = b"".join(comp_parts)
+    del comp_parts
+
+    zw = _ZipWriter(zip_path)
+    zw.add_file("uneven_512m.rlib", 8, comp, total_size, crc)
+    zip_bytes = zw.close()
+    manifest = {
+        "corpus": "uneven-binary-512m",
+        "seed": SEED,
+        "method": "deflate",
+        "file_count": 1,
+        "dir_count": 0,
+        "total_bytes": total_size,
+        "zip_bytes": zip_bytes,
+        "dirs": [],
+        "files": {"uneven_512m.rlib": {"size": total_size, "sha256": sha.hexdigest()}},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _generate_sync_flush_binary_512m(zip_path: Path, manifest_path: Path) -> None:
+    """512 MiB realistic binary Deflate entry with Z_SYNC_FLUSH every 128 KiB (pigz-style, for Wave 1F)."""
+    total_size = 512 << 20
+    flush_step = 128 << 10
+    sha = hashlib.sha256()
+    crc = 0
+    co = zlib.compressobj(6, zlib.DEFLATED, -15)
+    comp_parts: list[bytes] = []
+    # Mix medium and sparse sections so compressible spans have frequent Z_SYNC_FLUSH empty stored blocks.
+    pattern = [("medium", 16 << 20), ("sparse", 16 << 20)]
+    written = 0
+    sec_id = 0
+    while written < total_size:
+        for kind, sec_len in pattern:
+            if written >= total_size:
+                break
+            rem = min(sec_len, total_size - written)
+            slab_chunk = _make_binary_payload(rem, 9000 + sec_id, kind)
+            sha.update(slab_chunk)
+            crc = zlib.crc32(slab_chunk, crc) & 0xFFFFFFFF
+            mv = memoryview(slab_chunk)
+            for off in range(0, rem, flush_step):
+                piece = mv[off : off + flush_step]
+                comp_parts.append(co.compress(piece))
+                comp_parts.append(co.flush(zlib.Z_SYNC_FLUSH))
+            written += rem
+            sec_id += 1
+    comp_parts.append(co.flush(zlib.Z_FINISH))
+    comp = b"".join(comp_parts)
+    del comp_parts
+
+    zw = _ZipWriter(zip_path)
+    zw.add_file("sync_flush_512m.bin", 8, comp, total_size, crc)
+    zip_bytes = zw.close()
+    manifest = {
+        "corpus": "sync-flush-binary-512m",
+        "seed": SEED,
+        "method": "deflate",
+        "file_count": 1,
+        "dir_count": 0,
+        "total_bytes": total_size,
+        "zip_bytes": zip_bytes,
+        "dirs": [],
+        "files": {"sync_flush_512m.bin": {"size": total_size, "sha256": sha.hexdigest()}},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def _generate_huge_incompressible(zip_path: Path, manifest_path: Path) -> None:
@@ -623,20 +1024,50 @@ def generate_corpus(name: str, out_dir: Path, force: bool, workers: int) -> None
         return
 
     t0 = time.perf_counter()
-    if name in ("single-huge", "single-huge-real", "huge-incompressible", "zstd-multiframe-huge"):
+    custom_single = {
+        "single-huge",
+        "single-huge-real",
+        "huge-incompressible",
+        "zstd-multiframe-huge",
+        "dir-ordered-tree",
+        "real-bins-1m-16m",
+        "single-comp-5m",
+        "single-comp-10m",
+        "single-comp-20m",
+        "single-comp-30m",
+        "uneven-binary-512m",
+        "sync-flush-binary-512m",
+    }
+    if name in custom_single:
         if name == "single-huge":
             _generate_single_huge(zip_path, manifest_path)
         elif name == "single-huge-real":
             _generate_single_huge_real(zip_path, manifest_path)
         elif name == "huge-incompressible":
             _generate_huge_incompressible(zip_path, manifest_path)
-        else:
+        elif name == "zstd-multiframe-huge":
             _generate_zstd_multiframe_huge(zip_path, manifest_path)
+        elif name == "dir-ordered-tree":
+            _generate_dir_ordered_tree(zip_path, manifest_path, workers)
+        elif name == "real-bins-1m-16m":
+            _generate_real_bins_1m_16m(zip_path, manifest_path, workers)
+        elif name == "single-comp-5m":
+            _generate_single_comp_target(name, 5, zip_path, manifest_path)
+        elif name == "single-comp-10m":
+            _generate_single_comp_target(name, 10, zip_path, manifest_path)
+        elif name == "single-comp-20m":
+            _generate_single_comp_target(name, 20, zip_path, manifest_path)
+        elif name == "single-comp-30m":
+            _generate_single_comp_target(name, 30, zip_path, manifest_path)
+        elif name == "uneven-binary-512m":
+            _generate_uneven_binary_512m(zip_path, manifest_path)
+        else:
+            _generate_sync_flush_binary_512m(zip_path, manifest_path)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         dt = time.perf_counter() - t0
         ratio = manifest["total_bytes"] / max(1, manifest["zip_bytes"])
         print(
-            f"[done] {name:14s} files={manifest['file_count']:5d} "
+            f"[done] {name:22s} files={manifest['file_count']:5d} "
             f"raw={manifest['total_bytes'] / (1<<20):8.1f} MiB "
             f"zip={manifest['zip_bytes'] / (1<<20):7.1f} MiB ({ratio:.2f}x) "
             f"time={dt:5.1f}s"
@@ -665,6 +1096,7 @@ def generate_corpus(name: str, out_dir: Path, force: bool, workers: int) -> None
             "single-medium-20m-100m",
             "stored-huge",
             "five-stored-large",
+            "stored-med-verify",
         }
         batch_size = 2048 if name not in large_names else 4
         for start in range(0, len(specs), batch_size):
@@ -711,7 +1143,15 @@ def main() -> int:
     args = ap.parse_args()
 
     valid_corpora = ALL_CORPORA + OPTIONAL_CORPORA
-    selected = [c.strip() for c in args.corpora.split(",") if c.strip()] if args.corpora else ALL_CORPORA
+    if args.corpora:
+        selected: list[str] = []
+        for tok in (c.strip() for c in args.corpora.split(",") if c.strip()):
+            if tok == "v3":
+                selected.extend(V3_CORPORA)
+            else:
+                selected.append(tok)
+    else:
+        selected = ALL_CORPORA
     for c in selected:
         if c not in valid_corpora:
             ap.error(f"unknown corpus '{c}'; choose from: {', '.join(valid_corpora)}")

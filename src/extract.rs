@@ -719,6 +719,8 @@ pub struct ExtractStats {
     pub whole_buffer_entries: usize,
     pub streaming_entries: usize,
     pub peak_pool_retained: usize,
+    pub peak_index_bytes: usize,
+    pub dos_time_os_calls: u64,
     pub workers_used: usize,
     pub seek_hint_chunks_verified: usize,
     pub seek_hint_rejected: bool,
@@ -816,6 +818,7 @@ pub fn run(
     cancel: Arc<AtomicBool>,
 ) -> Result<ExtractStats> {
     let t0 = Instant::now();
+    let dos_calls_before = crate::zip::dos_time_os_calls();
     let auto_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -842,6 +845,8 @@ pub fn run(
     if plan.entries.is_empty() && !opts.patterns.is_empty() {
         return Ok(ExtractStats {
             workers_used: 0,
+            peak_index_bytes: plan.planner_bytes,
+            dos_time_os_calls: crate::zip::dos_time_os_calls().saturating_sub(dos_calls_before),
             elapsed: t0.elapsed(),
             ..ExtractStats::default()
         });
@@ -1484,6 +1489,8 @@ pub fn run(
     }
 
     stats.peak_pool_retained = pool.peak_retained_bytes();
+    stats.peak_index_bytes = plan.planner_bytes;
+    stats.dos_time_os_calls = crate::zip::dos_time_os_calls().saturating_sub(dos_calls_before);
     stats.elapsed = t0.elapsed();
     Ok(stats)
 }
