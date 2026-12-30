@@ -1,6 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use zlib_rs::crc32::crc32_combine;
 use zlib_rs::{Inflate, InflateFlush, Status};
@@ -22,7 +22,6 @@ const SCAN_FAST_BYTES: usize = 192 * 1024;
 const SCAN_WINDOW_BYTES: u64 = 384 * 1024;
 const PROBE_MAX_SYMBOLS: usize = 128 * 1024;
 const MAX_CHUNK_OUT_CAP_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WAVE_BATCH: usize = 64;
 const MAX_WAVE_RECOVERIES: usize = 32;
 const MARKER_BIT: u16 = 0x8000;
 const MARKER_MASK: u16 = 0x7FFF;
@@ -1479,6 +1478,58 @@ fn decode_chunk_markers(
     }
 }
 
+/// M2.2: Detect chunks whose leading valid `BTYPE=00` Stored-block run emits `>= 32 KiB`
+/// (or comprises the entire chunk), making the chunk provably independent of prior history.
+fn is_stored_start_independent(
+    data: &[u8],
+    rel_start: usize,
+    rel_end: usize,
+    is_last_chunk: bool,
+) -> bool {
+    let mut br = FastBitReader::new(data, rel_start, rel_end);
+    let mut stored_bytes = 0usize;
+    loop {
+        let bp = br.bit_pos();
+        if !is_last_chunk && bp == rel_end {
+            return stored_bytes > 0;
+        }
+        if !is_last_chunk && bp > rel_end {
+            return false;
+        }
+        let Some(bfinal) = br.read_bits(1) else {
+            return false;
+        };
+        let Some(btype) = br.read_bits(2) else {
+            return false;
+        };
+        if btype != 0 {
+            return stored_bytes >= WINDOW_SIZE;
+        }
+        if bfinal != 0 && !is_last_chunk {
+            return false;
+        }
+        if br.align_to_byte().is_none() {
+            return false;
+        }
+        let (Some(len), Some(nlen)) = (br.read_u16_aligned(), br.read_u16_aligned()) else {
+            return false;
+        };
+        if (len ^ nlen) != 0xFFFF {
+            return false;
+        }
+        if br.read_bytes_aligned(len as usize).is_none() {
+            return false;
+        }
+        stored_bytes = stored_bytes.saturating_add(len as usize);
+        if stored_bytes >= WINDOW_SIZE {
+            return true;
+        }
+        if bfinal != 0 {
+            return true;
+        }
+    }
+}
+
 /// Fast two-pass candidate block-boundary scan:
 /// 1. Byte-aligned `BTYPE=00` Stored-block scan returning the exact byte-aligned start bit
 ///    of the *following* block (eliminates Stored-block bit-offset ambiguity).
@@ -1943,7 +1994,7 @@ fn update_tail_window(tail: &mut [u8; WINDOW_SIZE], tail_len: &mut usize, data: 
     }
 }
 
-/// Persistent reusable slot across dynamic work-stealing waves.
+/// Persistent reusable slot across the barrier-free sliding-window ring.
 struct WaveSlot {
     prefix: Vec<u16>,
     body: Vec<u8>,
@@ -1953,7 +2004,9 @@ struct WaveSlot {
     out_offset: usize,
     out_len: usize,
     tail_u16: Vec<u16>,
-    s0_tail: Vec<u8>,
+    direct_tail: Vec<u8>,
+    win_before: Box<[u8; WINDOW_SIZE]>,
+    win_before_len: usize,
     max_win_dist: u16,
     ok: bool,
     start_bit: usize,
@@ -1962,7 +2015,10 @@ struct WaveSlot {
     prefix_crc: u32,
     body_crc: u32,
     used_direct: bool,
-    slot0_overflow: bool,
+    used_stored_bypass: bool,
+    used_cascade_direct: bool,
+    tried_with_known_tail: bool,
+    overflow: bool,
 }
 
 impl WaveSlot {
@@ -1976,7 +2032,9 @@ impl WaveSlot {
             out_offset: 0,
             out_len: 0,
             tail_u16: Vec::with_capacity(WINDOW_SIZE),
-            s0_tail: Vec::new(),
+            direct_tail: Vec::new(),
+            win_before: Box::new([0u8; WINDOW_SIZE]),
+            win_before_len: 0,
             max_win_dist: 0,
             ok: false,
             start_bit: 0,
@@ -1985,7 +2043,10 @@ impl WaveSlot {
             prefix_crc: 0,
             body_crc: 0,
             used_direct: false,
-            slot0_overflow: false,
+            used_stored_bypass: false,
+            used_cascade_direct: false,
+            tried_with_known_tail: false,
+            overflow: false,
         }
     }
 
@@ -1998,14 +2059,18 @@ impl WaveSlot {
         self.out_offset = 0;
         self.out_len = 0;
         self.tail_u16.clear();
-        self.s0_tail.clear();
+        self.direct_tail.clear();
+        self.win_before_len = 0;
         self.max_win_dist = 0;
         self.ok = false;
         self.saw_bfinal = false;
         self.prefix_crc = 0;
         self.body_crc = 0;
         self.used_direct = false;
-        self.slot0_overflow = false;
+        self.used_stored_bypass = false;
+        self.used_cascade_direct = false;
+        self.tried_with_known_tail = false;
+        self.overflow = false;
     }
 
     fn extract_tail_u16_from(&mut self, body_slice: &[u8]) {
@@ -2205,25 +2270,175 @@ fn stream_sequential_to_eof(
     }
 }
 
-#[derive(Clone, Copy)]
-#[allow(clippy::large_enum_variant)]
-enum WaveCmd {
-    Decode {
-        start_bits: [usize; 64],
-        end_bits: [usize; 64],
-        is_last: [bool; 64],
-        w: usize,
-        slot0_tail_len: usize,
-    },
-    Resolve {
-        good_count: usize,
-    },
-    Done,
+fn find_target_split(
+    reader: &ArchiveReader,
+    data_offset: u64,
+    comp_size: u64,
+    start_byte: u64,
+    max_scan_bytes: usize,
+    win: &mut [u8],
+    fixed: &(HuffTable, HuffTable),
+) -> Option<usize> {
+    if start_byte + 16 >= comp_size {
+        return None;
+    }
+    let avail = (comp_size - start_byte).min(SCAN_WINDOW_BYTES) as usize;
+    let first_avail = avail.min(SCAN_FAST_BYTES);
+    reader
+        .read_exact_at(data_offset + start_byte, &mut win[..first_avail])
+        .ok()?;
+    let max_rel_bits = max_scan_bytes.saturating_mul(8);
+    let first_scan = (first_avail / 3)
+        .max(first_avail.min(64 * 1024))
+        .min(max_scan_bytes);
+    if let Some(rel_bit) = find_candidate_block_start(
+        &win[..first_avail],
+        first_scan * 8,
+        first_avail * 8,
+        fixed,
+    )
+        && rel_bit < max_rel_bits
+    {
+        return Some((start_byte as usize) * 8 + rel_bit);
+    }
+    if avail > first_avail {
+        reader
+            .read_exact_at(
+                data_offset + start_byte + first_avail as u64,
+                &mut win[first_avail..avail],
+            )
+            .ok()?;
+        let full_scan = (avail / 2).min(max_scan_bytes);
+        if let Some(rel_bit) =
+            find_candidate_block_start(&win[..avail], full_scan * 8, avail * 8, fixed)
+            && rel_bit < max_rel_bits
+        {
+            return Some((start_byte as usize) * 8 + rel_bit);
+        }
+    }
+    None
 }
 
-/// Barrier-synchronized parallel wave DEFLATE decoder with fast `u64` BitReader,
-/// persistent worker pool (zero per-wave OS thread spawns), parallel marker resolution,
-/// parallel CRC-32, recycled buffers, and overlapped writer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetState {
+    Pending,
+    InProgress,
+    Found(usize),
+    Missed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Empty,
+    Decoding {
+        k: usize,
+        epoch: u64,
+    },
+    DecodedDirect {
+        k: usize,
+        epoch: u64,
+    },
+    DecodedMarkers {
+        k: usize,
+        epoch: u64,
+    },
+    ReadyToResolve {
+        k: usize,
+        epoch: u64,
+    },
+    Resolving {
+        k: usize,
+        epoch: u64,
+    },
+    ReadyToCommit {
+        k: usize,
+        epoch: u64,
+    },
+    Failed {
+        k: usize,
+        epoch: u64,
+        overflow: bool,
+        tried_with_known_tail: bool,
+    },
+}
+
+struct Sched {
+    target_results: Vec<TargetState>,
+    next_find_idx: usize,
+    next_split_publish_idx: usize,
+    splits: Vec<usize>,
+    all_splits_discovered: bool,
+    slot_states: Vec<SlotState>,
+    k_commit: usize,
+    k_tail: usize,
+    next_decode_k: usize,
+    decode_gen: u64,
+    known_tail_k: usize,
+    known_tail_len: usize,
+    known_tail: Box<[u8; WINDOW_SIZE]>,
+    retry_direct_k: Option<usize>,
+    recovery_at: Option<usize>,
+    bfinal_at_k: Option<usize>,
+    stop_after_tail: bool,
+    done: bool,
+    aborted: bool,
+}
+
+fn publish_ready_splits(sched: &mut Sched, total_comp_bits: usize, min_gap_bits: usize) {
+    while sched.next_split_publish_idx < sched.target_results.len() {
+        match sched.target_results[sched.next_split_publish_idx] {
+            TargetState::Found(bit) => {
+                if bit < total_comp_bits
+                    && bit.saturating_sub(*sched.splits.last().unwrap()) >= min_gap_bits
+                {
+                    sched.splits.push(bit);
+                }
+                sched.next_split_publish_idx += 1;
+            }
+            TargetState::Missed => {
+                sched.next_split_publish_idx += 1;
+            }
+            TargetState::Pending | TargetState::InProgress => break,
+        }
+    }
+    if sched.next_split_publish_idx == sched.target_results.len() && !sched.all_splits_discovered {
+        if *sched.splits.last().unwrap() < total_comp_bits {
+            sched.splits.push(total_comp_bits);
+        }
+        sched.all_splits_discovered = true;
+    }
+}
+
+struct WriteChunk {
+    out: Vec<u8>,
+    out_off: usize,
+    body: Vec<u8>,
+    body_off: usize,
+}
+
+enum WorkerJob {
+    Resolve {
+        k: usize,
+        epoch: u64,
+    },
+    Find {
+        idx: usize,
+        start_byte: u64,
+    },
+    Decode {
+        k: usize,
+        epoch: u64,
+        start_bit: usize,
+        end_bit: usize,
+        is_last: bool,
+        has_known_tail: bool,
+        tail_len: usize,
+    },
+}
+
+/// Barrier-free sliding-window parallel DEFLATE decoder with pipelined Stage A discovery,
+/// speculative direct cascade, Stored-start bypass (M2.2), fast `u32` Huffman tables,
+/// 64 KiB branchless LUT resolve, parallel CRC-32, and per-chunk overlapped writer.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_deflate_parallel<F>(
     archive: &ArchiveFile,
@@ -2267,150 +2482,53 @@ where
     let targets: Vec<u64> = (1..num_targets)
         .map(|i| (i as u64) * chunk_comp_bytes)
         .collect();
-
-    let fixed = fixed_tables();
-    let fixed_fast = fixed_fast_tables();
-    let stage_a_t0 = Instant::now();
-
-    // Stage A: parallel two-step block-boundary discovery (192 KiB first, 384 KiB on miss).
-    let next_target = AtomicUsize::new(0);
-    let found_bits: Mutex<Vec<usize>> = Mutex::new(Vec::with_capacity(targets.len()));
-    let disc_workers = workers.min(targets.len());
-
-    std::thread::scope(|s| {
-        for _ in 0..disc_workers {
-            let next_ref = &next_target;
-            let targets_ref = &targets;
-            let found_ref = &found_bits;
-            let fixed_ref = &fixed;
-            s.spawn(move || {
-                let Ok(reader) = archive.open_worker_handle() else {
-                    return;
-                };
-                let mut win = vec![0u8; SCAN_WINDOW_BYTES as usize];
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(&start_byte) = targets_ref.get(idx) else {
-                        break;
-                    };
-                    if start_byte + 16 >= comp_size {
-                        continue;
-                    }
-                    let avail = (comp_size - start_byte).min(SCAN_WINDOW_BYTES) as usize;
-                    let first_avail = avail.min(SCAN_FAST_BYTES);
-                    if reader
-                        .read_exact_at(data_offset + start_byte, &mut win[..first_avail])
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    let first_scan = (first_avail / 3).max(first_avail.min(64 * 1024));
-                    if let Some(rel_bit) = find_candidate_block_start(
-                        &win[..first_avail],
-                        first_scan * 8,
-                        first_avail * 8,
-                        fixed_ref,
-                    ) {
-                        found_ref
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((start_byte as usize) * 8 + rel_bit);
-                        continue;
-                    }
-                    if avail > first_avail {
-                        if reader
-                            .read_exact_at(
-                                data_offset + start_byte + first_avail as u64,
-                                &mut win[first_avail..avail],
-                            )
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        let full_scan = avail / 2;
-                        if let Some(rel_bit) = find_candidate_block_start(
-                            &win[..avail],
-                            full_scan * 8,
-                            avail * 8,
-                            fixed_ref,
-                        ) {
-                            found_ref
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push((start_byte as usize) * 8 + rel_bit);
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
-    }
-
     let num_targets_total = targets.len();
-    let stage_a_ms = stage_a_t0.elapsed().as_secs_f64() * 1000.0;
-    let mut raw_splits = found_bits.into_inner().unwrap_or_else(|e| e.into_inner());
-    raw_splits.sort_unstable();
-    raw_splits.dedup();
-
+    let max_scan_bytes = chunk_comp_bytes as usize;
     let min_gap_bits = 32 * 1024 * 8;
-    let mut splits = Vec::with_capacity(raw_splits.len() + 2);
-    splits.push(0usize);
-    for bit in raw_splits {
-        if bit < total_comp_bits && bit.saturating_sub(*splits.last().unwrap()) >= min_gap_bits {
-            splits.push(bit);
-        }
-    }
-    splits.push(total_comp_bits);
 
-    let mut num_chunks = splits.len() - 1;
-    if num_chunks < 2 {
-        return Ok(ParallelDeflateOutcome::FallbackToSerial);
-    }
-
-    // Budget wave_workers, dynamic work-stealing batch_size, and max_chunk_out_bytes
+    // Budget `wave_workers`, `ring_size`, `writer_queue_cap`, and `max_chunk_out_bytes`
     // strictly inside `shared_pool_cap`.
-    let mut wave_workers = workers.min(num_chunks);
-    let (batch_size, max_chunk_out_bytes) = if skip_write {
-        let mut batch = (wave_workers * 3).min(32).min(num_chunks);
-        while batch > wave_workers
-            && shared_pool_cap / (batch * 2 + wave_workers) < 8 * 1024 * 1024
+    let mut wave_workers = workers.min(num_targets);
+    let (ring_size, writer_queue_cap, max_chunk_out_bytes) = if skip_write {
+        let mut ring = (wave_workers * 2)
+            .clamp((wave_workers + 4).min(num_targets), 32)
+            .min(num_targets);
+        while ring > wave_workers
+            && shared_pool_cap / (ring * 2 + wave_workers) < 7 * 1024 * 1024
         {
-            batch = (batch - wave_workers).max(wave_workers);
+            ring = (ring.saturating_sub(4)).max(wave_workers);
         }
         let mut cap =
-            (shared_pool_cap / (batch * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
         while cap < 2 * 1024 * 1024 && wave_workers > 2 {
             wave_workers = (wave_workers / 2).max(2);
-            batch = batch.min(wave_workers);
-            cap = (shared_pool_cap / (batch * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            ring = ring.min(wave_workers);
+            cap = (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
         }
-        (batch, cap)
+        (ring, 0usize, cap)
     } else {
-        let mut batch = (wave_workers * 3).min(32).min(num_chunks);
-        while batch > wave_workers
-            && shared_pool_cap / (batch * 2 + wave_workers * 2) < 7 * 1024 * 1024
-        {
-            batch = (batch - wave_workers).max(wave_workers);
+        let mut wq = wave_workers.clamp(2, 6);
+        let mut ring = (wave_workers * 2)
+            .clamp((wave_workers + 2).min(num_targets), 32)
+            .min(num_targets);
+        let mut denom = ring * 2 + wave_workers + wq * 2;
+        while ring > wave_workers && shared_pool_cap / denom < 6 * 1024 * 1024 {
+            ring = (ring.saturating_sub(4)).max(wave_workers);
+            denom = ring * 2 + wave_workers + wq * 2;
         }
-        let mut cap =
-            (shared_pool_cap / (batch * 2 + wave_workers * 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
+        let mut cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
         while cap < 2 * 1024 * 1024 && wave_workers > 2 {
             wave_workers = (wave_workers / 2).max(2);
-            batch = batch.min(wave_workers);
-            cap = (shared_pool_cap / (batch * 2 + wave_workers * 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            ring = ring.min(wave_workers);
+            wq = wave_workers.clamp(2, 4);
+            denom = ring * 2 + wave_workers + wq * 2;
+            cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
         }
-        (batch, cap)
+        (ring, wq, cap)
     };
     if max_chunk_out_bytes < 512 * 1024 {
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
-    // Scale `max_prefix_symbols` = `max_chunk_out_bytes` (so a full chunk fits in `prefix: Vec<u16>`).
     let max_prefix_symbols = max_chunk_out_bytes;
     // M1.3: Hard permit-backed cap on compressed read per worker slot (checked before resizing `comp_buf`).
     let per_worker_comp_budget = (shared_pool_cap / 4) / wave_workers.max(1);
@@ -2418,7 +2536,10 @@ where
         .saturating_sub(INPLACE_HEADROOM + INPLACE_TAILROOM)
         .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
 
-    let slots: Vec<Mutex<WaveSlot>> = (0..batch_size)
+    let fixed = fixed_tables();
+    let fixed_fast = fixed_fast_tables();
+
+    let slots: Vec<Mutex<WaveSlot>> = (0..ring_size)
         .map(|_| Mutex::new(WaveSlot::new()))
         .collect();
     let mut readers: Vec<ArchiveReader> = Vec::with_capacity(wave_workers);
@@ -2427,43 +2548,65 @@ where
     }
     let ordered_reader = archive.open_worker_handle()?;
 
-    let win_before: Vec<Mutex<(Box<[u8; WINDOW_SIZE]>, usize)>> = (0..batch_size)
-        .map(|_| Mutex::new((Box::new([0u8; WINDOW_SIZE]), 0usize)))
-        .collect();
-    let slot0_tail: Mutex<[u8; WINDOW_SIZE]> = Mutex::new([0u8; WINDOW_SIZE]);
-    let cmd_mu: Mutex<WaveCmd> = Mutex::new(WaveCmd::Done);
-    let decode_cursor = AtomicUsize::new(0);
-    let resolve_cursor = AtomicUsize::new(1);
-    let barrier = std::sync::Barrier::new(wave_workers + 1);
+    let sched_state = (
+        Mutex::new(Sched {
+            target_results: vec![TargetState::Pending; targets.len()],
+            next_find_idx: 0,
+            next_split_publish_idx: 0,
+            splits: vec![0usize],
+            all_splits_discovered: false,
+            slot_states: vec![SlotState::Empty; ring_size],
+            k_commit: 0,
+            k_tail: 0,
+            next_decode_k: 0,
+            decode_gen: 0,
+            known_tail_k: 0,
+            known_tail_len: 0,
+            known_tail: Box::new([0u8; WINDOW_SIZE]),
+            retry_direct_k: None,
+            recovery_at: None,
+            bfinal_at_k: None,
+            stop_after_tail: false,
+            done: false,
+            aborted: false,
+        }),
+        Condvar::new(),
+    );
+
+    let debug_enabled = std::env::var("UNZIPPY_PAR_DEFLATE_DEBUG")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
+    let entry_t0 = Instant::now();
+    let find_cpu_ns = AtomicU64::new(0);
+    let decode_cpu_ns = AtomicU64::new(0);
+    let resolve_cpu_ns = AtomicU64::new(0);
+    let mut writer_wait_ms = 0.0f64;
+    let mut marker_bytes = 0u64;
+    let mut direct_bytes = 0u64;
+    let mut cascade_chunks = 0usize;
+    let mut stored_bypass_chunks = 0usize;
 
     let mut tail_window = [0u8; WINDOW_SIZE];
     let mut tail_len = 0usize;
     let mut running_crc = 0u32;
     let mut total_written = 0u64;
     let mut parallel_bytes = 0u64;
-    let mut waves_run = 0usize;
+    let mut committed_chunks = 0usize;
     let mut recoveries = 0usize;
+    let mut final_splits = 0usize;
     let mut verified_bit = 0usize;
     let mut saw_real_stream_end = false;
+    let mut early_fallback = false;
     let mut outcome: Result<()> = Ok(());
-    let debug_enabled = std::env::var("UNZIPPY_PAR_DEFLATE_DEBUG")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
-    let mut decode_ms = 0.0f64;
-    let mut resolve_ms = 0.0f64;
-    let mut writer_wait_ms = 0.0f64;
-    let mut marker_bytes = 0u64;
-    let mut direct_bytes = 0u64;
 
-    // Dedicated writer thread (active only when `!skip_write`) overlaps Wave m disk I/O
-    // with Wave m+1 parallel decode & resolve using 1 recycled wave vector.
-    let (to_writer_tx, to_writer_rx) =
-        std::sync::mpsc::sync_channel::<Vec<(Vec<u8>, usize)>>(1);
+    // Per-chunk streaming writer channel (`!skip_write`).
+    let writer_chan_cap = writer_queue_cap.max(1);
+    let (to_writer_tx, to_writer_rx) = std::sync::mpsc::sync_channel::<WriteChunk>(writer_chan_cap);
     let (recycled_tx, recycled_rx) =
-        std::sync::mpsc::sync_channel::<Vec<(Vec<u8>, usize)>>(1);
-    let mut spare_wave: Vec<(Vec<u8>, usize)> =
-        (0..(batch_size * 2)).map(|_| (Vec::new(), 0usize)).collect();
+        std::sync::mpsc::sync_channel::<(Vec<u8>, Vec<u8>)>(writer_chan_cap);
     if !skip_write {
-        let _ = recycled_tx.send(std::mem::take(&mut spare_wave));
+        for _ in 0..writer_queue_cap {
+            let _ = recycled_tx.send((Vec::new(), Vec::new()));
+        }
     }
 
     let mut fallback_writer: Option<F> = None;
@@ -2472,17 +2615,20 @@ where
     std::thread::scope(|s| {
         let writer_handle = if !skip_write {
             Some(s.spawn(move || -> (F, Option<UnzippyError>) {
-                while let Ok(mut wave_bufs) = to_writer_rx.recv() {
-                    for (b, off) in &mut wave_bufs {
-                        if *off < b.len()
-                            && let Err(e) = on_chunk(&b[*off..])
-                        {
-                            return (on_chunk, Some(e));
-                        }
-                        b.clear();
-                        *off = 0;
+                while let Ok(mut wc) = to_writer_rx.recv() {
+                    if wc.out_off < wc.out.len()
+                        && let Err(e) = on_chunk(&wc.out[wc.out_off..])
+                    {
+                        return (on_chunk, Some(e));
                     }
-                    let _ = recycled_tx.send(wave_bufs);
+                    if wc.body_off < wc.body.len()
+                        && let Err(e) = on_chunk(&wc.body[wc.body_off..])
+                    {
+                        return (on_chunk, Some(e));
+                    }
+                    wc.out.clear();
+                    wc.body.clear();
+                    let _ = recycled_tx.send((wc.out, wc.body));
                 }
                 (on_chunk, None)
             }))
@@ -2490,61 +2636,282 @@ where
             None
         };
 
-        // Spawn `wave_workers` persistent threads ONCE for the entire entry.
-        // Worker-local `comp_buf`, `inflate_in`, `LibdeflateDecoder` (and `work_out`/`work_body`
-        // in `-t` mode) stay O(wave_workers) regardless of `batch_size`.
         let mut worker_handles = Vec::with_capacity(wave_workers);
         for reader in readers {
             let slots_ref = &slots;
-            let wb_ref = &win_before;
-            let s0_tail_ref = &slot0_tail;
-            let cmd_ref = &cmd_mu;
-            let dec_cur_ref = &decode_cursor;
-            let res_cur_ref = &resolve_cursor;
-            let bar_ref = &barrier;
+            let (sched_mu, sched_cv) = &sched_state;
+            let targets_ref = &targets;
+            let fixed_ref = &fixed;
             let fixed_fast_ref = &fixed_fast;
+            let find_ns_ref = &find_cpu_ns;
+            let dec_ns_ref = &decode_cpu_ns;
+            let res_ns_ref = &resolve_cpu_ns;
 
             worker_handles.push(s.spawn(move || {
                 let Ok(mut ld) = LibdeflateDecoder::new() else {
-                    loop {
-                        bar_ref.wait();
-                        let cur_cmd = *cmd_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        if matches!(cur_cmd, WaveCmd::Done) {
-                            break;
-                        }
-                        bar_ref.wait();
-                    }
                     return;
                 };
                 let mut comp_buf = Vec::new();
                 let mut tiny_scratch = Vec::new();
+                let mut scan_win = vec![0u8; SCAN_WINDOW_BYTES as usize];
                 let mut work_out = Vec::new();
                 let mut work_body = Vec::new();
+                let mut local_tail = Box::new([0u8; WINDOW_SIZE]);
                 let mut lut_box = vec![0u8; 65536].into_boxed_slice();
                 for (i, slot) in lut_box[..256].iter_mut().enumerate() {
                     *slot = i as u8;
                 }
 
                 loop {
-                    bar_ref.wait();
-                    let cur_cmd = *cmd_ref.lock().unwrap_or_else(|e| e.into_inner());
-                    match cur_cmd {
-                        WaveCmd::Done => break,
-                        WaveCmd::Decode {
-                            start_bits,
-                            end_bits,
-                            is_last: is_last_arr,
-                            w,
-                            slot0_tail_len,
-                        } => loop {
-                            let i = dec_cur_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= w {
-                                break;
+                    let job = {
+                        let mut sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if sched.done || sched.aborted || cancel.load(Ordering::Relaxed) {
+                                return;
                             }
-                            let start_bit = start_bits[i];
-                            let end_bit = end_bits[i];
-                            let is_last = is_last_arr[i];
 
+                            // Priority 1: Resolve(k) in [k_commit .. k_tail).
+                            let mut picked_resolve = None;
+                            for k in sched.k_commit..sched.k_tail {
+                                if let SlotState::ReadyToResolve { k: sk, epoch } =
+                                    sched.slot_states[k % ring_size]
+                                    && sk == k
+                                {
+                                    sched.slot_states[k % ring_size] =
+                                        SlotState::Resolving { k, epoch };
+                                    picked_resolve = Some(WorkerJob::Resolve { k, epoch });
+                                    break;
+                                }
+                            }
+                            if let Some(j) = picked_resolve {
+                                break j;
+                            }
+
+                            // Priority 2: RetryDirect(k) directly unblocks k_tail.
+                            if let Some(k) = sched.retry_direct_k.take() {
+                                if k + 1 < sched.splits.len()
+                                    && matches!(
+                                        sched.slot_states[k % ring_size],
+                                        SlotState::Empty
+                                    )
+                                {
+                                    let tail_len = sched.known_tail_len;
+                                    if tail_len > 0 {
+                                        local_tail[..tail_len]
+                                            .copy_from_slice(&sched.known_tail[..tail_len]);
+                                    }
+                                    let start_bit = sched.splits[k];
+                                    let end_bit = sched.splits[k + 1];
+                                    let is_last = end_bit == total_comp_bits;
+                                    let epoch = sched.decode_gen;
+                                    sched.slot_states[k % ring_size] =
+                                        SlotState::Decoding { k, epoch };
+                                    break WorkerJob::Decode {
+                                        k,
+                                        epoch,
+                                        start_bit,
+                                        end_bit,
+                                        is_last,
+                                        has_known_tail: true,
+                                        tail_len,
+                                    };
+                                } else {
+                                    sched.retry_direct_k = Some(k);
+                                }
+                            }
+
+                            // Priority 3: Keep-fed Find (pipelined Stage A).
+                            let ready_chunks =
+                                sched.splits.len().saturating_sub(1 + sched.next_decode_k);
+                            if !sched.stop_after_tail
+                                && sched.bfinal_at_k.is_none()
+                                && sched.next_find_idx < targets_ref.len()
+                                && sched.next_find_idx < sched.next_split_publish_idx + ring_size
+                                && (ready_chunks < 2
+                                    || sched.next_decode_k >= sched.k_commit + ring_size)
+                            {
+                                let idx = sched.next_find_idx;
+                                sched.next_find_idx += 1;
+                                sched.target_results[idx] = TargetState::InProgress;
+                                break WorkerJob::Find {
+                                    idx,
+                                    start_byte: targets_ref[idx],
+                                };
+                            }
+
+                            // Priority 4: Decode(k) with Speculative Direct Cascade.
+                            if !sched.stop_after_tail
+                                && sched.recovery_at.is_none()
+                                && sched.bfinal_at_k.is_none()
+                                && sched.next_decode_k < sched.k_commit + ring_size
+                                && sched.next_decode_k + 1 < sched.splits.len()
+                                && matches!(
+                                    sched.slot_states[sched.next_decode_k % ring_size],
+                                    SlotState::Empty
+                                )
+                            {
+                                let k = sched.next_decode_k;
+                                sched.next_decode_k += 1;
+                                let has_known_tail = k == sched.known_tail_k;
+                                let tail_len = if has_known_tail {
+                                    let tl = sched.known_tail_len;
+                                    if tl > 0 {
+                                        local_tail[..tl].copy_from_slice(&sched.known_tail[..tl]);
+                                    }
+                                    tl
+                                } else {
+                                    0
+                                };
+                                let start_bit = sched.splits[k];
+                                let end_bit = sched.splits[k + 1];
+                                let is_last = end_bit == total_comp_bits;
+                                let epoch = sched.decode_gen;
+                                sched.slot_states[k % ring_size] =
+                                    SlotState::Decoding { k, epoch };
+                                break WorkerJob::Decode {
+                                    k,
+                                    epoch,
+                                    start_bit,
+                                    end_bit,
+                                    is_last,
+                                    has_known_tail,
+                                    tail_len,
+                                };
+                            }
+
+                            // Priority 5: Background prefetch Find.
+                            if !sched.stop_after_tail
+                                && sched.bfinal_at_k.is_none()
+                                && sched.next_find_idx < targets_ref.len()
+                                && sched.next_find_idx
+                                    < sched.next_split_publish_idx + ring_size * 2
+                            {
+                                let idx = sched.next_find_idx;
+                                sched.next_find_idx += 1;
+                                sched.target_results[idx] = TargetState::InProgress;
+                                break WorkerJob::Find {
+                                    idx,
+                                    start_byte: targets_ref[idx],
+                                };
+                            }
+
+                            sched = sched_cv
+                                .wait_timeout(sched, Duration::from_millis(5))
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                    };
+
+                    match job {
+                        WorkerJob::Resolve { k, epoch } => {
+                            let t0 = if debug_enabled {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
+                            let ok = {
+                                let mut slot_guard =
+                                    slots_ref[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
+                                let slot = &mut *slot_guard;
+                                let plen = slot.prefix.len();
+                                if plen > 0 {
+                                    let wlen = slot.win_before_len;
+                                    let max_wd = slot.max_win_dist as usize;
+                                    if max_wd > wlen {
+                                        slot.ok = false;
+                                    } else {
+                                        let lut: &mut [u8; 65536] =
+                                            (&mut *lut_box).try_into().unwrap();
+                                        if max_wd > 0 {
+                                            let src_tail = &slot.win_before[wlen - max_wd..wlen];
+                                            let dst_lut = &mut lut[0x8000..0x8000 + max_wd];
+                                            for (d, &b) in
+                                                dst_lut.iter_mut().zip(src_tail.iter().rev())
+                                            {
+                                                *d = b;
+                                            }
+                                        }
+                                        if skip_write {
+                                            slot.prefix_crc =
+                                                resolve_u16_lut_crc_tiled(&slot.prefix, lut);
+                                            slot.out_offset = 0;
+                                            slot.out_len = plen;
+                                        } else {
+                                            resolve_u16_lut_into_vec(
+                                                &slot.prefix,
+                                                &mut slot.out,
+                                                lut,
+                                            );
+                                            slot.prefix_crc = crc32_whole(&slot.out);
+                                            slot.out_offset = 0;
+                                            slot.out_len = plen;
+                                        }
+                                    }
+                                }
+                                slot.ok
+                            };
+                            if let Some(t) = t0 {
+                                res_ns_ref.fetch_add(
+                                    t.elapsed().as_nanos() as u64,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            let mut sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            sched.slot_states[k % ring_size] = if ok {
+                                SlotState::ReadyToCommit { k, epoch }
+                            } else {
+                                SlotState::Failed {
+                                    k,
+                                    epoch,
+                                    overflow: false,
+                                    tried_with_known_tail: true,
+                                }
+                            };
+                            sched_cv.notify_all();
+                        }
+                        WorkerJob::Find { idx, start_byte } => {
+                            let t0 = if debug_enabled {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
+                            let found = find_target_split(
+                                &reader,
+                                data_offset,
+                                comp_size,
+                                start_byte,
+                                max_scan_bytes,
+                                &mut scan_win,
+                                fixed_ref,
+                            );
+                            if let Some(t) = t0 {
+                                find_ns_ref.fetch_add(
+                                    t.elapsed().as_nanos() as u64,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            let mut sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            sched.target_results[idx] = match found {
+                                Some(bit) => TargetState::Found(bit),
+                                None => TargetState::Missed,
+                            };
+                            publish_ready_splits(&mut sched, total_comp_bits, min_gap_bits);
+                            sched_cv.notify_all();
+                        }
+                        WorkerJob::Decode {
+                            k,
+                            epoch,
+                            start_bit,
+                            end_bit,
+                            is_last,
+                            has_known_tail,
+                            tail_len: local_tail_len,
+                        } => {
+                            let t0 = if debug_enabled {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
                             let start_byte = start_bit >> 3;
                             let end_byte_incl = if is_last {
                                 (comp_size as usize).saturating_sub(1)
@@ -2552,471 +2919,736 @@ where
                                 (end_bit >> 3).min((comp_size as usize).saturating_sub(1))
                             };
                             let read_len = end_byte_incl.saturating_sub(start_byte) + 1;
-                            // M1.3: Enforce hard compressed-range cap before resizing `comp_buf`.
-                            if read_len > max_comp_read {
-                                let mut slot_guard =
-                                    slots_ref[i].lock().unwrap_or_else(|e| e.into_inner());
-                                slot_guard.reset();
-                                slot_guard.start_bit = start_bit;
-                                slot_guard.end_bit = end_bit;
-                                slot_guard.slot0_overflow = true;
-                                continue;
-                            }
-                            let buf_need = INPLACE_HEADROOM + read_len + INPLACE_TAILROOM;
-                            if comp_buf.len() < buf_need {
-                                comp_buf.resize(buf_need, 0);
-                            }
-                            let read_ok = reader
-                                .read_exact_at(
-                                    data_offset + start_byte as u64,
-                                    &mut comp_buf[INPLACE_HEADROOM..INPLACE_HEADROOM + read_len],
-                                )
-                                .is_ok();
 
-                            let mut slot_guard =
-                                slots_ref[i].lock().unwrap_or_else(|e| e.into_inner());
-                            let slot = &mut *slot_guard;
-                            slot.reset();
-                            slot.start_bit = start_bit;
-                            slot.end_bit = end_bit;
-                            if !read_ok {
-                                continue;
-                            }
-
-                            if i == 0 {
-                                let tail_guard =
-                                    s0_tail_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                let dict = if slot0_tail_len == 0 {
-                                    None
+                            let (slot_ok, used_direct, overflow, tried_with_known_tail) =
+                                if read_len > max_comp_read {
+                                    let mut slot_guard = slots_ref[k % ring_size]
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    slot_guard.reset();
+                                    slot_guard.start_bit = start_bit;
+                                    slot_guard.end_bit = end_bit;
+                                    slot_guard.overflow = true;
+                                    slot_guard.tried_with_known_tail = true;
+                                    (false, false, true, true)
                                 } else {
-                                    Some(&tail_guard[..slot0_tail_len])
-                                };
-                                let out_vec = if skip_write { &mut work_out } else { &mut slot.out };
-                                match inflate_bit_range_inplace(
-                                    &mut ld,
-                                    &mut tiny_scratch,
-                                    &mut comp_buf,
-                                    read_len,
-                                    start_byte,
-                                    start_bit,
-                                    end_bit,
-                                    is_last,
-                                    dict,
-                                    max_chunk_out_bytes,
-                                    out_vec,
-                                ) {
-                                    InflateRangeResult::Ok {
-                                        saw_bfinal,
-                                        out_offset,
-                                    } => {
-                                        let slice = &out_vec[out_offset..];
-                                        slot.prefix_crc = crc32_whole(slice);
-                                        slot.out_offset = out_offset;
-                                        slot.out_len = slice.len();
-                                        let ttake = slice.len().min(WINDOW_SIZE);
-                                        slot.s0_tail.extend_from_slice(&slice[slice.len() - ttake..]);
-                                        if skip_write {
-                                            out_vec.clear();
+                                    let buf_need = INPLACE_HEADROOM + read_len + INPLACE_TAILROOM;
+                                    if comp_buf.len() < buf_need {
+                                        comp_buf.resize(buf_need, 0);
+                                    }
+                                    let read_ok = reader
+                                        .read_exact_at(
+                                            data_offset + start_byte as u64,
+                                            &mut comp_buf
+                                                [INPLACE_HEADROOM..INPLACE_HEADROOM + read_len],
+                                        )
+                                        .is_ok();
+
+                                    let mut slot_guard = slots_ref[k % ring_size]
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let slot = &mut *slot_guard;
+                                    slot.reset();
+                                    slot.start_bit = start_bit;
+                                    slot.end_bit = end_bit;
+
+                                    if !read_ok {
+                                        slot.tried_with_known_tail = has_known_tail;
+                                        (false, false, false, has_known_tail)
+                                    } else {
+                                        let rel_start = start_bit - start_byte * 8;
+                                        let rel_end = end_bit - start_byte * 8;
+                                        let stored_indep = !has_known_tail
+                                            && is_stored_start_independent(
+                                                &comp_buf
+                                                    [INPLACE_HEADROOM..INPLACE_HEADROOM + read_len],
+                                                rel_start,
+                                                rel_end,
+                                                is_last,
+                                            );
+                                        if has_known_tail || stored_indep {
+                                            let dict = if has_known_tail && local_tail_len > 0 {
+                                                Some(&local_tail[..local_tail_len])
+                                            } else {
+                                                None
+                                            };
+                                            let out_vec = if skip_write {
+                                                &mut work_out
+                                            } else {
+                                                &mut slot.out
+                                            };
+                                            match inflate_bit_range_inplace(
+                                                &mut ld,
+                                                &mut tiny_scratch,
+                                                &mut comp_buf,
+                                                read_len,
+                                                start_byte,
+                                                start_bit,
+                                                end_bit,
+                                                is_last,
+                                                dict,
+                                                max_chunk_out_bytes,
+                                                out_vec,
+                                            ) {
+                                                InflateRangeResult::Ok {
+                                                    saw_bfinal,
+                                                    out_offset,
+                                                } => {
+                                                    let slice = &out_vec[out_offset..];
+                                                    slot.prefix_crc = crc32_whole(slice);
+                                                    slot.out_offset = out_offset;
+                                                    slot.out_len = slice.len();
+                                                    let ttake = slice.len().min(WINDOW_SIZE);
+                                                    slot.direct_tail.extend_from_slice(
+                                                        &slice[slice.len() - ttake..],
+                                                    );
+                                                    if skip_write {
+                                                        out_vec.clear();
+                                                    }
+                                                    slot.saw_bfinal = saw_bfinal;
+                                                    slot.used_direct = true;
+                                                    slot.used_stored_bypass = stored_indep;
+                                                    slot.used_cascade_direct =
+                                                        has_known_tail && k > 0;
+                                                    slot.tried_with_known_tail = true;
+                                                    slot.ok = true;
+                                                    (true, true, false, true)
+                                                }
+                                                InflateRangeResult::ExceededMaxOut => {
+                                                    slot.overflow = true;
+                                                    slot.tried_with_known_tail = true;
+                                                    (false, false, true, true)
+                                                }
+                                                InflateRangeResult::Failed => {
+                                                    slot.tried_with_known_tail = has_known_tail;
+                                                    (false, false, false, has_known_tail)
+                                                }
+                                            }
+                                        } else {
+                                            let marker_step = decode_chunk_markers_fast(
+                                                &comp_buf
+                                                    [INPLACE_HEADROOM..INPLACE_HEADROOM + read_len],
+                                                rel_start,
+                                                rel_end,
+                                                is_last,
+                                                max_prefix_symbols,
+                                                true,
+                                                &mut slot.prefix,
+                                                &mut slot.max_win_dist,
+                                                fixed_fast_ref,
+                                            );
+                                            match marker_step {
+                                                MarkerStep::Cleared { handoff_bit, dict } => {
+                                                    let abs_handoff = start_byte * 8 + handoff_bit;
+                                                    let body_vec = if skip_write {
+                                                        &mut work_body
+                                                    } else {
+                                                        &mut slot.body
+                                                    };
+                                                    match inflate_bit_range_inplace(
+                                                        &mut ld,
+                                                        &mut tiny_scratch,
+                                                        &mut comp_buf,
+                                                        read_len,
+                                                        start_byte,
+                                                        abs_handoff,
+                                                        end_bit,
+                                                        is_last,
+                                                        Some(&dict[..]),
+                                                        max_chunk_out_bytes,
+                                                        body_vec,
+                                                    ) {
+                                                        InflateRangeResult::Ok {
+                                                            saw_bfinal,
+                                                            out_offset,
+                                                        } => {
+                                                            let bslice = &body_vec[out_offset..];
+                                                            slot.body_crc = crc32_whole(bslice);
+                                                            slot.body_offset = out_offset;
+                                                            slot.body_len = bslice.len();
+                                                            fill_tail_u16(
+                                                                &mut slot.tail_u16,
+                                                                &slot.prefix,
+                                                                bslice,
+                                                            );
+                                                            if skip_write {
+                                                                body_vec.clear();
+                                                            }
+                                                            slot.saw_bfinal = saw_bfinal;
+                                                            slot.ok = true;
+                                                            (true, false, false, false)
+                                                        }
+                                                        InflateRangeResult::ExceededMaxOut => {
+                                                            slot.overflow = true;
+                                                            (false, false, true, false)
+                                                        }
+                                                        InflateRangeResult::Failed => {
+                                                            (false, false, false, false)
+                                                        }
+                                                    }
+                                                }
+                                                MarkerStep::ReachedEnd {
+                                                    saw_bfinal,
+                                                    end_bit: rel_end_done,
+                                                } => {
+                                                    slot.end_bit = start_byte * 8 + rel_end_done;
+                                                    slot.saw_bfinal = saw_bfinal;
+                                                    slot.extract_tail_u16_from(&[]);
+                                                    slot.ok = true;
+                                                    (true, false, false, false)
+                                                }
+                                                MarkerStep::Failed => (false, false, false, false),
+                                            }
                                         }
-                                        slot.saw_bfinal = saw_bfinal;
-                                        slot.used_direct = true;
-                                        slot.ok = true;
                                     }
-                                    InflateRangeResult::ExceededMaxOut => {
-                                        slot.slot0_overflow = true;
-                                    }
-                                    InflateRangeResult::Failed => {}
+                                };
+
+                            if let Some(t) = t0 {
+                                dec_ns_ref.fetch_add(
+                                    t.elapsed().as_nanos() as u64,
+                                    Ordering::Relaxed,
+                                );
+                            }
+
+                            let mut sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            if epoch != sched.decode_gen
+                                || sched.recovery_at.is_some_and(|rk| k >= rk)
+                            {
+                                if matches!(
+                                    sched.slot_states[k % ring_size],
+                                    SlotState::Decoding { k: sk, epoch: sg }
+                                        if sk == k && sg == epoch
+                                ) {
+                                    sched.slot_states[k % ring_size] = SlotState::Empty;
                                 }
                             } else {
-                                let rel_start = start_bit - start_byte * 8;
-                                let rel_end = end_bit - start_byte * 8;
-                                let marker_step = decode_chunk_markers_fast(
-                                    &comp_buf[INPLACE_HEADROOM..INPLACE_HEADROOM + read_len],
-                                    rel_start,
-                                    rel_end,
-                                    is_last,
-                                    max_prefix_symbols,
-                                    true,
-                                    &mut slot.prefix,
-                                    &mut slot.max_win_dist,
-                                    fixed_fast_ref,
-                                );
-                                match marker_step {
-                                    MarkerStep::Cleared { handoff_bit, dict } => {
-                                        let abs_handoff = start_byte * 8 + handoff_bit;
-                                        let body_vec = if skip_write {
-                                            &mut work_body
-                                        } else {
-                                            &mut slot.body
-                                        };
-                                        if let InflateRangeResult::Ok {
-                                            saw_bfinal,
-                                            out_offset,
-                                        } = inflate_bit_range_inplace(
-                                            &mut ld,
-                                            &mut tiny_scratch,
-                                            &mut comp_buf,
-                                            read_len,
-                                            start_byte,
-                                            abs_handoff,
-                                            end_bit,
-                                            is_last,
-                                            Some(&dict[..]),
-                                            max_chunk_out_bytes,
-                                            body_vec,
-                                        ) {
-                                            let bslice = &body_vec[out_offset..];
-                                            slot.body_crc = crc32_whole(bslice);
-                                            slot.body_offset = out_offset;
-                                            slot.body_len = bslice.len();
-                                            fill_tail_u16(&mut slot.tail_u16, &slot.prefix, bslice);
-                                            if skip_write {
-                                                body_vec.clear();
-                                            }
-                                            slot.saw_bfinal = saw_bfinal;
-                                            slot.ok = true;
-                                        }
+                                sched.slot_states[k % ring_size] = if slot_ok {
+                                    if used_direct {
+                                        SlotState::DecodedDirect { k, epoch }
+                                    } else {
+                                        SlotState::DecodedMarkers { k, epoch }
                                     }
-                                    MarkerStep::ReachedEnd {
-                                        saw_bfinal,
-                                        end_bit: rel_end_done,
-                                    } => {
-                                        slot.end_bit = start_byte * 8 + rel_end_done;
-                                        slot.saw_bfinal = saw_bfinal;
-                                        slot.extract_tail_u16_from(&[]);
-                                        slot.ok = true;
-                                    }
-                                    MarkerStep::Failed => {}
-                                }
-                            }
-                        },
-                        WaveCmd::Resolve { good_count } => loop {
-                            let i = res_cur_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= good_count {
-                                break;
-                            }
-                            let mut slot_guard =
-                                slots_ref[i].lock().unwrap_or_else(|e| e.into_inner());
-                            let slot = &mut *slot_guard;
-                            let plen = slot.prefix.len();
-                            if plen > 0 {
-                                let wb_guard =
-                                    wb_ref[i].lock().unwrap_or_else(|e| e.into_inner());
-                                let wlen = wb_guard.1;
-                                let win = &wb_guard.0[..wlen];
-                                // M1.2 defense-in-depth: validate `max_win_dist <= wlen` ONCE outside
-                                // the branchless 64 KiB LUT resolve loop.
-                                let max_wd = slot.max_win_dist as usize;
-                                if max_wd > wlen {
-                                    slot.ok = false;
-                                    continue;
-                                }
-                                let lut: &mut [u8; 65536] = (&mut *lut_box).try_into().unwrap();
-                                if max_wd > 0 {
-                                    let src_tail = &win[wlen - max_wd..wlen];
-                                    let dst_lut = &mut lut[0x8000..0x8000 + max_wd];
-                                    for (d, &b) in dst_lut.iter_mut().zip(src_tail.iter().rev()) {
-                                        *d = b;
-                                    }
-                                }
-                                if skip_write {
-                                    slot.prefix_crc = resolve_u16_lut_crc_tiled(&slot.prefix, lut);
-                                    slot.out_offset = 0;
-                                    slot.out_len = plen;
                                 } else {
-                                    resolve_u16_lut_into_vec(&slot.prefix, &mut slot.out, lut);
-                                    slot.prefix_crc = crc32_whole(&slot.out);
-                                    slot.out_offset = 0;
-                                    slot.out_len = plen;
-                                }
+                                    SlotState::Failed {
+                                        k,
+                                        epoch,
+                                        overflow,
+                                        tried_with_known_tail,
+                                    }
+                                };
                             }
-                        },
+                            sched_cv.notify_all();
+                        }
                     }
-                    bar_ref.wait();
                 }
             }));
         }
 
-        let mut wave_start = 0usize;
-        let max_cmd_w = batch_size.min(MAX_WAVE_BATCH);
-        while wave_start < num_chunks {
+        // Main Coordinator loop: two cursors `k_tail` (verifies sliding tail & triggers
+        // Resolve / RetryDirect / Recovery) and `k_commit` (CRC-32 combine & streaming write).
+        let (sched_mu, sched_cv) = &sched_state;
+        let mut resolve_tmp = [0u8; WINDOW_SIZE];
+        let mut pending_recovery_overflow = false;
+        let mut sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 outcome = Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                sched.aborted = true;
+                sched_cv.notify_all();
                 break;
             }
-            let w = (num_chunks - wave_start).min(max_cmd_w);
-            waves_run += 1;
 
-            let mut start_bits = [0usize; 64];
-            let mut end_bits = [0usize; 64];
-            let mut is_last_arr = [false; 64];
-            for j in 0..w {
-                let k = wave_start + j;
-                start_bits[j] = splits[k];
-                end_bits[j] = splits[k + 1];
-                is_last_arr[j] = k == num_chunks - 1;
+            if sched.all_splits_discovered
+                && sched.splits.len() <= 2
+                && sched.k_tail == 0
+                && sched.k_commit == 0
+            {
+                early_fallback = true;
+                sched.done = true;
+                sched_cv.notify_all();
+                break;
             }
 
-            // Phase 1: Dynamic work-stealing Decode across `w` chunks on `wave_workers` threads.
-            if tail_len > 0 {
-                let mut s0 = slot0_tail.lock().unwrap_or_else(|e| e.into_inner());
-                s0[..tail_len].copy_from_slice(&tail_window[..tail_len]);
-            }
-            decode_cursor.store(0, Ordering::Relaxed);
-            *cmd_mu.lock().unwrap_or_else(|e| e.into_inner()) = WaveCmd::Decode {
-                start_bits,
-                end_bits,
-                is_last: is_last_arr,
-                w,
-                slot0_tail_len: tail_len,
-            };
-            let dec_t0 = if debug_enabled { Some(Instant::now()) } else { None };
-            barrier.wait(); // start Decode
-            barrier.wait(); // wait for Decode completion
-            if let Some(t) = dec_t0 {
-                decode_ms += t.elapsed().as_secs_f64() * 1000.0;
-            }
+            let mut made_progress = false;
 
-            // Phase 2: Main thread propagates only the <= 32 KiB tail windows across `0..w`.
-            let mut good_count = 0usize;
-            let mut resolve_tmp = [0u8; WINDOW_SIZE];
-            let mut wave_hit_bfinal = false;
-            let mut wave_end_bit = verified_bit;
-
-            for i in 0..w {
-                let slot = slots[i].lock().unwrap_or_else(|e| e.into_inner());
-                if !slot.ok || slot.start_bit != verified_bit {
-                    break;
-                }
-                if i == 0 {
-                    if slot.used_direct {
-                        update_tail_window(&mut tail_window, &mut tail_len, &slot.s0_tail);
-                    }
-                    verified_bit = slot.end_bit;
-                    wave_end_bit = slot.end_bit;
-                    good_count += 1;
-                    if slot.saw_bfinal {
-                        wave_hit_bfinal = true;
-                        break;
-                    }
-                    continue;
-                }
-
-                {
-                    let mut wb = win_before[i].lock().unwrap_or_else(|e| e.into_inner());
-                    wb.0.copy_from_slice(&tail_window);
-                    wb.1 = tail_len;
-                }
-
-                if (slot.max_win_dist as usize) > tail_len {
-                    break;
-                }
-
-                let tlen_u16 = slot.tail_u16.len();
-                let mut marker_ok = true;
-                for (dst, &sym) in resolve_tmp[..tlen_u16].iter_mut().zip(&slot.tail_u16) {
-                    if sym < MARKER_BIT {
-                        *dst = sym as u8;
-                    } else {
-                        let win_dist = (sym & MARKER_MASK) as usize + 1;
-                        if win_dist > tail_len {
-                            marker_ok = false;
+            // Advance `k_tail` as far as possible.
+            while !sched.stop_after_tail
+                && sched.bfinal_at_k.is_none()
+                && sched.recovery_at.is_none()
+                && sched.retry_direct_k.is_none()
+                && sched.k_tail < sched.k_commit + ring_size
+            {
+                let kt = sched.k_tail;
+                let cur_gen = sched.decode_gen;
+                match sched.slot_states[kt % ring_size] {
+                    SlotState::DecodedDirect { k, epoch } if k == kt && epoch == cur_gen => {
+                        let (ok, start_bit, end_bit, saw_bfinal, tried_known, tail_copy) = {
+                            let slot =
+                                slots[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
+                            let ok = slot.ok && slot.start_bit == verified_bit;
+                            let tc = if ok {
+                                let n = slot.direct_tail.len().min(WINDOW_SIZE);
+                                if n > 0 {
+                                    resolve_tmp[..n].copy_from_slice(&slot.direct_tail[..n]);
+                                }
+                                n
+                            } else {
+                                0
+                            };
+                            (
+                                ok,
+                                slot.start_bit,
+                                slot.end_bit,
+                                slot.saw_bfinal,
+                                slot.tried_with_known_tail,
+                                tc,
+                            )
+                        };
+                        let _ = start_bit;
+                        if ok {
+                            if tail_copy > 0 {
+                                update_tail_window(
+                                    &mut tail_window,
+                                    &mut tail_len,
+                                    &resolve_tmp[..tail_copy],
+                                );
+                            }
+                            verified_bit = end_bit;
+                            sched.slot_states[k % ring_size] =
+                                SlotState::ReadyToCommit { k, epoch };
+                            if saw_bfinal {
+                                sched.bfinal_at_k = Some(k);
+                            }
+                            sched.k_tail += 1;
+                            sched.known_tail_k = sched.k_tail;
+                            sched.known_tail_len = tail_len;
+                            if tail_len > 0 {
+                                sched.known_tail[..tail_len]
+                                    .copy_from_slice(&tail_window[..tail_len]);
+                            }
+                            made_progress = true;
+                        } else if !tried_known {
+                            sched.slot_states[k % ring_size] = SlotState::Empty;
+                            sched.retry_direct_k = Some(k);
+                            made_progress = true;
+                            break;
+                        } else {
+                            pending_recovery_overflow = false;
+                            sched.recovery_at = Some(kt);
+                            sched.decode_gen += 1;
+                            for st in &mut sched.slot_states {
+                                match *st {
+                                    SlotState::DecodedDirect { k: sk, .. }
+                                    | SlotState::DecodedMarkers { k: sk, .. }
+                                    | SlotState::Failed { k: sk, .. }
+                                        if sk >= kt =>
+                                    {
+                                        *st = SlotState::Empty;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            made_progress = true;
                             break;
                         }
-                        *dst = tail_window[tail_len - win_dist];
                     }
-                }
-                if !marker_ok {
-                    break;
-                }
-                update_tail_window(&mut tail_window, &mut tail_len, &resolve_tmp[..tlen_u16]);
-                verified_bit = slot.end_bit;
-                wave_end_bit = slot.end_bit;
-                good_count += 1;
-                if slot.saw_bfinal {
-                    wave_hit_bfinal = true;
-                    break;
-                }
-            }
-
-            // Phase 3: Dynamic work-stealing Resolve `prefix -> out` & CRC-32 across `1..good_count`.
-            if good_count > 1 {
-                resolve_cursor.store(1, Ordering::Relaxed);
-                *cmd_mu.lock().unwrap_or_else(|e| e.into_inner()) = WaveCmd::Resolve { good_count };
-                let res_t0 = if debug_enabled { Some(Instant::now()) } else { None };
-                barrier.wait(); // start Resolve
-                barrier.wait(); // wait for Resolve completion
-                if let Some(t) = res_t0 {
-                    resolve_ms += t.elapsed().as_secs_f64() * 1000.0;
-                }
-            }
-
-            // Phase 4: O(1) crc32_combine, size checks, and overlapped wave send.
-            let mut size_err = false;
-            let mut wave_bytes = 0u64;
-            for slot_mu in &slots[..good_count] {
-                let slot = slot_mu.lock().unwrap_or_else(|e| e.into_inner());
-                if !slot.ok {
-                    outcome = Err(UnzippyError::runtime_entry(
-                        entry_name,
-                        "DEFLATE prefix marker out of bounds during resolve",
-                    ));
-                    size_err = true;
-                    break;
-                }
-                let chunk_bytes = slot.out_len as u64 + slot.body_len as u64;
-                let Some(next_total) = total_written.checked_add(chunk_bytes) else {
-                    outcome = Err(UnzippyError::runtime_entry(entry_name, "output size overflow"));
-                    size_err = true;
-                    break;
-                };
-                if next_total > uncomp_size {
-                    outcome = Err(UnzippyError::runtime_entry(
-                        entry_name,
-                        format!("DEFLATE stream exceeds declared uncompressed size {uncomp_size}"),
-                    ));
-                    size_err = true;
-                    break;
-                }
-                total_written = next_total;
-                wave_bytes += chunk_bytes;
-                if slot.out_len > 0 {
-                    if debug_enabled {
-                        if slot.used_direct {
-                            direct_bytes += slot.out_len as u64;
+                    SlotState::DecodedMarkers { k, epoch } if k == kt && epoch == cur_gen => {
+                        let (ok, end_bit, saw_bfinal, prefix_empty) = {
+                            let mut slot =
+                                slots[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
+                            if !slot.ok
+                                || slot.start_bit != verified_bit
+                                || (slot.max_win_dist as usize) > tail_len
+                            {
+                                (false, 0, false, false)
+                            } else {
+                                let tlen_u16 = slot.tail_u16.len();
+                                let mut marker_ok = true;
+                                for (dst, &sym) in
+                                    resolve_tmp[..tlen_u16].iter_mut().zip(&slot.tail_u16)
+                                {
+                                    if sym < MARKER_BIT {
+                                        *dst = sym as u8;
+                                    } else {
+                                        let win_dist = (sym & MARKER_MASK) as usize + 1;
+                                        if win_dist > tail_len {
+                                            marker_ok = false;
+                                            break;
+                                        }
+                                        *dst = tail_window[tail_len - win_dist];
+                                    }
+                                }
+                                if !marker_ok {
+                                    (false, 0, false, false)
+                                } else {
+                                    if tail_len > 0 {
+                                        slot.win_before[..tail_len]
+                                            .copy_from_slice(&tail_window[..tail_len]);
+                                    }
+                                    slot.win_before_len = tail_len;
+                                    update_tail_window(
+                                        &mut tail_window,
+                                        &mut tail_len,
+                                        &resolve_tmp[..tlen_u16],
+                                    );
+                                    (true, slot.end_bit, slot.saw_bfinal, slot.prefix.is_empty())
+                                }
+                            }
+                        };
+                        if ok {
+                            verified_bit = end_bit;
+                            sched.slot_states[k % ring_size] = if prefix_empty {
+                                SlotState::ReadyToCommit { k, epoch }
+                            } else {
+                                SlotState::ReadyToResolve { k, epoch }
+                            };
+                            if saw_bfinal {
+                                sched.bfinal_at_k = Some(k);
+                            }
+                            sched.k_tail += 1;
+                            sched.known_tail_k = sched.k_tail;
+                            sched.known_tail_len = tail_len;
+                            if tail_len > 0 {
+                                sched.known_tail[..tail_len]
+                                    .copy_from_slice(&tail_window[..tail_len]);
+                            }
+                            made_progress = true;
                         } else {
-                            marker_bytes += slot.out_len as u64;
+                            sched.slot_states[k % ring_size] = SlotState::Empty;
+                            sched.retry_direct_k = Some(k);
+                            made_progress = true;
+                            break;
                         }
                     }
-                    running_crc =
-                        crc32_combine(running_crc, slot.prefix_crc, slot.out_len as u64);
-                }
-                if slot.body_len > 0 {
-                    if debug_enabled {
-                        direct_bytes += slot.body_len as u64;
+                    SlotState::Failed {
+                        k,
+                        epoch,
+                        overflow,
+                        tried_with_known_tail,
+                    } if k == kt && epoch == cur_gen => {
+                        if !tried_with_known_tail {
+                            sched.slot_states[k % ring_size] = SlotState::Empty;
+                            sched.retry_direct_k = Some(k);
+                            made_progress = true;
+                            break;
+                        } else {
+                            pending_recovery_overflow = overflow;
+                            sched.recovery_at = Some(kt);
+                            sched.decode_gen += 1;
+                            for st in &mut sched.slot_states {
+                                match *st {
+                                    SlotState::DecodedDirect { k: sk, .. }
+                                    | SlotState::DecodedMarkers { k: sk, .. }
+                                    | SlotState::Failed { k: sk, .. }
+                                        if sk >= kt =>
+                                    {
+                                        *st = SlotState::Empty;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            made_progress = true;
+                            break;
+                        }
                     }
-                    running_crc = crc32_combine(running_crc, slot.body_crc, slot.body_len as u64);
-                }
-            }
-            if size_err {
-                break;
-            }
-            if good_count >= 2 {
-                parallel_bytes += wave_bytes;
-            }
-            if let Some(p) = progress
-                && wave_bytes > 0
-            {
-                p.fetch_add(wave_bytes, Ordering::Relaxed);
-            }
-
-            if !skip_write && good_count > 0 {
-                let ww_t0 = if debug_enabled { Some(Instant::now()) } else { None };
-                let Ok(mut wave_bufs) = recycled_rx.recv() else {
-                    break;
-                };
-                if let Some(t) = ww_t0 {
-                    writer_wait_ms += t.elapsed().as_secs_f64() * 1000.0;
-                }
-                for (i, slot_mu) in slots[..good_count].iter().enumerate() {
-                    let mut slot = slot_mu.lock().unwrap_or_else(|e| e.into_inner());
-                    std::mem::swap(&mut wave_bufs[i * 2].0, &mut slot.out);
-                    wave_bufs[i * 2].1 = slot.out_offset;
-                    slot.out_offset = 0;
-                    std::mem::swap(&mut wave_bufs[i * 2 + 1].0, &mut slot.body);
-                    wave_bufs[i * 2 + 1].1 = slot.body_offset;
-                    slot.body_offset = 0;
-                }
-                if to_writer_tx.send(wave_bufs).is_err() {
-                    break;
+                    _ => break,
                 }
             }
 
-            if wave_hit_bfinal {
-                saw_real_stream_end = true;
-                if wave_end_bit.div_ceil(8) != comp_size as usize {
-                    outcome = Err(UnzippyError::runtime_entry(
-                        entry_name,
-                        format!(
-                            "trailing compressed data: consumed {} of {comp_size} bytes",
-                            wave_end_bit.div_ceil(8)
-                        ),
-                    ));
-                }
-                break;
-            }
-
-            if good_count == w {
-                wave_start += w;
-            } else if good_count > 0 {
-                // Advance past the verified prefix so the failing chunk becomes Slot 0 next wave.
-                wave_start += good_count;
-            } else {
-                // `good_count == 0`: Slot 0 failed on `[verified_bit .. splits[wave_start + 1]]`.
-                if wave_start + 1 >= num_chunks || recoveries >= MAX_WAVE_RECOVERIES {
-                    break;
-                }
-                let s0_overflow = slots[0]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .slot0_overflow;
-                if s0_overflow {
-                    let lo_bit = verified_bit;
-                    let hi_bit = splits[wave_start + 1];
-                    let mid_byte = ((lo_bit + hi_bit) / 2) >> 3;
-                    let avail = (comp_size.saturating_sub(mid_byte as u64)).min(SCAN_WINDOW_BYTES) as usize;
-                    let mut inserted = false;
-                    if avail >= 32 {
-                        let mut win = vec![0u8; avail];
-                        if ordered_reader
-                            .read_exact_at(data_offset + mid_byte as u64, &mut win)
-                            .is_ok()
-                        {
-                            let scan_bytes = (avail / 2).max(avail.min(32 * 1024));
-                            if let Some(rel_bit) =
-                                find_candidate_block_start(&win, scan_bytes * 8, avail * 8, &fixed)
+            // Execute recovery once all in-flight `Decoding` workers `>= rk` have drained.
+            if let Some(rk) = sched.recovery_at {
+                let any_decoding_ge_rk = sched
+                    .slot_states
+                    .iter()
+                    .any(|st| matches!(st, SlotState::Decoding { k, .. } if *k >= rk));
+                if !any_decoding_ge_rk {
+                    for st in &mut sched.slot_states {
+                        match *st {
+                            SlotState::DecodedDirect { k, .. }
+                            | SlotState::DecodedMarkers { k, .. }
+                            | SlotState::Failed { k, .. }
+                                if k >= rk =>
                             {
-                                let mid_bit = mid_byte * 8 + rel_bit;
-                                if mid_bit > lo_bit + min_gap_bits
-                                    && mid_bit + min_gap_bits < hi_bit
-                                {
-                                    splits.insert(wave_start + 1, mid_bit);
-                                    num_chunks += 1;
-                                    recoveries += 1;
-                                    inserted = true;
+                                *st = SlotState::Empty;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let is_last_chunk =
+                        rk + 1 < sched.splits.len() && sched.splits[rk + 1] == total_comp_bits;
+                    if recoveries >= MAX_WAVE_RECOVERIES
+                        || is_last_chunk
+                        || rk + 1 >= sched.splits.len()
+                    {
+                        sched.stop_after_tail = true;
+                        sched.recovery_at = None;
+                        made_progress = true;
+                    } else if pending_recovery_overflow {
+                        let lo_bit = verified_bit;
+                        let hi_bit = sched.splits[rk + 1];
+                        let mid_byte = ((lo_bit + hi_bit) / 2) >> 3;
+                        let avail = (comp_size.saturating_sub(mid_byte as u64))
+                            .min(SCAN_WINDOW_BYTES) as usize;
+                        drop(sched);
+                        let mut inserted_bit = None;
+                        if avail >= 32 {
+                            let mut win = vec![0u8; avail];
+                            if ordered_reader
+                                .read_exact_at(data_offset + mid_byte as u64, &mut win)
+                                .is_ok()
+                            {
+                                let scan_bytes = (avail / 2).max(avail.min(32 * 1024));
+                                if let Some(rel_bit) = find_candidate_block_start(
+                                    &win,
+                                    scan_bytes * 8,
+                                    avail * 8,
+                                    &fixed,
+                                ) {
+                                    let mid_bit = mid_byte * 8 + rel_bit;
+                                    if mid_bit > lo_bit + min_gap_bits
+                                        && mid_bit + min_gap_bits < hi_bit
+                                    {
+                                        inserted_bit = Some(mid_bit);
+                                    }
                                 }
                             }
                         }
+                        sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(mid_bit) = inserted_bit {
+                            sched.splits.insert(rk + 1, mid_bit);
+                            recoveries += 1;
+                            sched.next_decode_k = rk;
+                        } else {
+                            sched.stop_after_tail = true;
+                        }
+                        sched.recovery_at = None;
+                        made_progress = true;
+                    } else {
+                        sched.splits.remove(rk + 1);
+                        recoveries += 1;
+                        sched.next_decode_k = rk;
+                        sched.recovery_at = None;
+                        made_progress = true;
                     }
-                    if !inserted {
+                }
+            }
+
+            // Advance `k_commit` as far as possible.
+            while sched.k_commit < sched.k_tail {
+                let kc = sched.k_commit;
+                match sched.slot_states[kc % ring_size] {
+                    SlotState::ReadyToCommit { k, .. } if k == kc => {
+                        let (
+                            ok,
+                            out_len,
+                            body_len,
+                            prefix_crc,
+                            body_crc,
+                            used_direct,
+                            used_stored_bypass,
+                            used_cascade_direct,
+                            is_bfinal,
+                            end_bit,
+                        ) = {
+                            let slot =
+                                slots[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
+                            (
+                                slot.ok,
+                                slot.out_len,
+                                slot.body_len,
+                                slot.prefix_crc,
+                                slot.body_crc,
+                                slot.used_direct,
+                                slot.used_stored_bypass,
+                                slot.used_cascade_direct,
+                                slot.saw_bfinal,
+                                slot.end_bit,
+                            )
+                        };
+                        if !ok {
+                            outcome = Err(UnzippyError::runtime_entry(
+                                entry_name,
+                                "DEFLATE prefix marker out of bounds during resolve",
+                            ));
+                            sched.aborted = true;
+                            sched_cv.notify_all();
+                            break;
+                        }
+                        let chunk_bytes = out_len as u64 + body_len as u64;
+                        let Some(next_total) = total_written.checked_add(chunk_bytes) else {
+                            outcome =
+                                Err(UnzippyError::runtime_entry(entry_name, "output size overflow"));
+                            sched.aborted = true;
+                            sched_cv.notify_all();
+                            break;
+                        };
+                        if next_total > uncomp_size {
+                            outcome = Err(UnzippyError::runtime_entry(
+                                entry_name,
+                                format!(
+                                    "DEFLATE stream exceeds declared uncompressed size {uncomp_size}"
+                                ),
+                            ));
+                            sched.aborted = true;
+                            sched_cv.notify_all();
+                            break;
+                        }
+                        total_written = next_total;
+                        committed_chunks += 1;
+                        parallel_bytes += chunk_bytes;
+                        if out_len > 0 {
+                            if debug_enabled {
+                                if used_direct {
+                                    direct_bytes += out_len as u64;
+                                } else {
+                                    marker_bytes += out_len as u64;
+                                }
+                            }
+                            running_crc = crc32_combine(running_crc, prefix_crc, out_len as u64);
+                        }
+                        if body_len > 0 {
+                            if debug_enabled {
+                                direct_bytes += body_len as u64;
+                            }
+                            running_crc = crc32_combine(running_crc, body_crc, body_len as u64);
+                        }
+                        if debug_enabled {
+                            if used_stored_bypass {
+                                stored_bypass_chunks += 1;
+                            }
+                            if used_cascade_direct {
+                                cascade_chunks += 1;
+                            }
+                        }
+                        if let Some(p) = progress
+                            && chunk_bytes > 0
+                        {
+                            p.fetch_add(chunk_bytes, Ordering::Relaxed);
+                        }
+
+                        let has_write = !skip_write && (out_len > 0 || body_len > 0);
+                        if has_write {
+                            drop(sched);
+                            let ww_t0 = if debug_enabled {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
+                            let Ok((mut empty_out, mut empty_body)) = recycled_rx.recv() else {
+                                sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                sched.aborted = true;
+                                sched_cv.notify_all();
+                                break;
+                            };
+                            if let Some(t) = ww_t0 {
+                                writer_wait_ms += t.elapsed().as_secs_f64() * 1000.0;
+                            }
+                            let wc = {
+                                let mut slot = slots[k % ring_size]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                std::mem::swap(&mut empty_out, &mut slot.out);
+                                let out_off = slot.out_offset;
+                                slot.out_offset = 0;
+                                std::mem::swap(&mut empty_body, &mut slot.body);
+                                let body_off = slot.body_offset;
+                                slot.body_offset = 0;
+                                WriteChunk {
+                                    out: empty_out,
+                                    out_off,
+                                    body: empty_body,
+                                    body_off,
+                                }
+                            };
+                            let send_err = to_writer_tx.send(wc).is_err();
+                            sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            if send_err {
+                                sched.aborted = true;
+                                sched_cv.notify_all();
+                                break;
+                            }
+                        }
+
+                        sched.slot_states[k % ring_size] = SlotState::Empty;
+                        sched.k_commit += 1;
+                        made_progress = true;
+
+                        if is_bfinal {
+                            saw_real_stream_end = true;
+                            if end_bit.div_ceil(8) != comp_size as usize {
+                                outcome = Err(UnzippyError::runtime_entry(
+                                    entry_name,
+                                    format!(
+                                        "trailing compressed data: consumed {} of {comp_size} bytes",
+                                        end_bit.div_ceil(8)
+                                    ),
+                                ));
+                            }
+                            sched.done = true;
+                            sched_cv.notify_all();
+                            break;
+                        }
+                    }
+                    SlotState::Failed { .. } => {
+                        outcome = Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            "DEFLATE prefix marker out of bounds during resolve",
+                        ));
+                        sched.aborted = true;
+                        sched_cv.notify_all();
                         break;
                     }
-                } else {
-                    // False-positive split at `splits[wave_start + 1]`; drop it and keep going.
-                    splits.remove(wave_start + 1);
-                    num_chunks -= 1;
-                    recoveries += 1;
+                    _ => break,
                 }
+            }
+
+            if sched.done || sched.aborted {
+                break;
+            }
+
+            if sched.stop_after_tail && sched.k_commit == sched.k_tail {
+                sched.done = true;
+                sched_cv.notify_all();
+                break;
+            }
+            if sched.all_splits_discovered
+                && sched.k_tail >= sched.splits.len().saturating_sub(1)
+                && sched.k_commit == sched.k_tail
+                && sched.recovery_at.is_none()
+                && sched.retry_direct_k.is_none()
+            {
+                sched.done = true;
+                sched_cv.notify_all();
+                break;
+            }
+
+            if made_progress {
+                sched_cv.notify_all();
+            } else {
+                sched = sched_cv
+                    .wait_timeout(sched, Duration::from_millis(5))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
         }
 
-        // Shut down all persistent workers cleanly before joining.
-        *cmd_mu.lock().unwrap_or_else(|e| e.into_inner()) = WaveCmd::Done;
-        barrier.wait();
+        final_splits = sched.splits.len().saturating_sub(1);
+        drop(sched);
+
         for wh in worker_handles {
             let _ = wh.join();
         }
 
-        // Close writer channel and reclaim `on_chunk` (plus any writer error).
         drop(to_writer_tx);
-        drop(recycled_rx);
         if let Some(wh) = writer_handle {
-            let (cb, werr) = wh.join().unwrap_or_else(|_| {
-                panic!("parallel DEFLATE writer thread panicked")
-            });
+            let (cb, werr) = wh
+                .join()
+                .unwrap_or_else(|_| panic!("parallel DEFLATE writer thread panicked"));
             fallback_writer = Some(cb);
             writer_err = werr;
         }
+        drop(recycled_rx);
     });
 
     if let Some(e) = writer_err {
@@ -3024,7 +3656,11 @@ where
     }
     outcome?;
 
-    // If a wave stopped early (false split or oversized chunk), stream ONCE from `verified_bit` to EOF.
+    if early_fallback || (!saw_real_stream_end && total_written == 0 && parallel_bytes == 0) {
+        return Ok(ParallelDeflateOutcome::FallbackToSerial);
+    }
+
+    // If recovery stopped early, stream ONCE from `verified_bit` to real EOF.
     let seq_before = total_written;
     if !saw_real_stream_end {
         if skip_write {
@@ -3067,20 +3703,23 @@ where
 
     if debug_enabled {
         let mib = 1024.0 * 1024.0;
+        let wall_ms = entry_t0.elapsed().as_secs_f64() * 1000.0;
         eprint!("\r\x1b[K");
         eprintln!(
-            "par_deflate: targets={} splits={} waves={} batch={} recoveries={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} stage_a_ms={:.1} decode_ms={:.1} resolve_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
+            "par_deflate: targets={} splits={} ring={} recoveries={} cascade={} stored_bypass={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
             num_targets_total,
-            num_chunks,
-            waves_run,
-            batch_size,
+            final_splits,
+            ring_size,
             recoveries,
+            cascade_chunks,
+            stored_bypass_chunks,
             parallel_bytes as f64 / mib,
             seq_bytes as f64 / mib,
             max_chunk_out_bytes as f64 / mib,
-            stage_a_ms,
-            decode_ms,
-            resolve_ms,
+            wall_ms,
+            find_cpu_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            decode_cpu_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            resolve_cpu_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
             writer_wait_ms,
             marker_bytes as f64 / mib,
             direct_bytes as f64 / mib,
@@ -3100,7 +3739,11 @@ where
         ));
     }
     Ok(ParallelDeflateOutcome::Completed {
-        workers_used: if parallel_bytes > 0 { wave_workers } else { 1 },
+        workers_used: if committed_chunks >= 2 {
+            wave_workers
+        } else {
+            1
+        },
     })
 }
 
@@ -3587,5 +4230,181 @@ mod tests {
         assert_eq!(resolved, expected);
         assert_eq!(crc32_whole(&resolved), expected_crc);
         assert_eq!(resolve_u16_lut_crc_tiled(&prefix, lut), expected_crc);
+    }
+
+    #[test]
+    fn stored_start_independent_detection() {
+        let append_stored = |dst: &mut Vec<u8>, bfinal: bool, payload: &[u8]| {
+            assert!(payload.len() <= u16::MAX as usize);
+            dst.push(if bfinal { 0x01 } else { 0x00 });
+            let len = payload.len() as u16;
+            dst.extend_from_slice(&len.to_le_bytes());
+            dst.extend_from_slice(&(!len).to_le_bytes());
+            dst.extend_from_slice(payload);
+        };
+
+        // >= 32 KiB Stored prefix followed by a non-Stored block header (BTYPE=01) -> true.
+        let mut s = Vec::new();
+        append_stored(&mut s, false, &vec![0x42u8; WINDOW_SIZE]);
+        s.push(0b011); // BFINAL=1, BTYPE=01
+        assert!(is_stored_start_independent(&s, 0, s.len() * 8, true));
+        assert!(is_stored_start_independent(&s, 0, (s.len() - 1) * 8, false));
+
+        // Short Stored-only final chunks (1, 16_000, 32_767 bytes) -> true.
+        for n in [1usize, 16_000, 32_767] {
+            let mut b = Vec::new();
+            append_stored(&mut b, true, &vec![0x17u8; n]);
+            assert!(is_stored_start_independent(&b, 0, b.len() * 8, true));
+            // Premature BFINAL=1 on non-last chunk -> false.
+            assert!(!is_stored_start_independent(&b, 0, b.len() * 8, false));
+        }
+
+        // < 32 KiB Stored followed by Huffman block -> false.
+        let mut short_then_huff = Vec::new();
+        append_stored(&mut short_then_huff, false, &vec![0x11u8; WINDOW_SIZE - 1]);
+        short_then_huff.push(0b010); // BFINAL=0, BTYPE=01
+        assert!(!is_stored_start_independent(
+            &short_then_huff,
+            0,
+            short_then_huff.len() * 8,
+            false
+        ));
+
+        // Corrupt LEN ^ NLEN -> false.
+        let mut bad = Vec::new();
+        bad.push(0x00);
+        bad.extend_from_slice(&10u16.to_le_bytes());
+        bad.extend_from_slice(&0x1234u16.to_le_bytes());
+        bad.extend_from_slice(&[0u8; 10]);
+        assert!(!is_stored_start_independent(&bad, 0, bad.len() * 8, false));
+    }
+
+    #[test]
+    fn parallel_deflate_mixed_direct_and_short_trailing_chunks() {
+        let append_stored = |comp: &mut Vec<u8>, plain: &mut Vec<u8>, bfinal: bool, data: &[u8]| {
+            let mut off = 0usize;
+            while off < data.len() {
+                let take = (data.len() - off).min(32 * 1024);
+                let is_end = bfinal && off + take == data.len();
+                comp.push(if is_end { 0x01 } else { 0x00 });
+                let len = take as u16;
+                comp.extend_from_slice(&len.to_le_bytes());
+                comp.extend_from_slice(&(!len).to_le_bytes());
+                comp.extend_from_slice(&data[off..off + take]);
+                plain.extend_from_slice(&data[off..off + take]);
+                off += take;
+            }
+        };
+
+        for trailing_len in [1usize, 16_000, 32_767] {
+            let mut comp = Vec::new();
+            let mut plain = Vec::new();
+
+            // 3 x 4 MiB Stored segments (>= 12 MiB -> num_targets = 3) with a short
+            // trailing final Stored block of `trailing_len` bytes.
+            for seg in 0..3u8 {
+                let block: Vec<u8> = (0..4 * 1024 * 1024)
+                    .map(|i| ((i * 73 + seg as usize * 31 + (i >> 5)) & 0xFF) as u8)
+                    .collect();
+                append_stored(&mut comp, &mut plain, false, &block);
+            }
+            let tail: Vec<u8> = (0..trailing_len)
+                .map(|i| ((i * 19 + 7) & 0xFF) as u8)
+                .collect();
+            append_stored(&mut comp, &mut plain, true, &tail);
+
+            let expected_crc = crc32_whole(&plain);
+            let tmp_path = std::env::temp_dir().join(format!(
+                "unzippy_m25_mixed_{}_{}.bin",
+                std::process::id(),
+                trailing_len
+            ));
+            std::fs::write(&tmp_path, &comp).unwrap();
+            let archive = ArchiveFile::open(&tmp_path).unwrap();
+
+            for skip_write in [true, false] {
+                let cancel = AtomicBool::new(false);
+                let mut got = Vec::new();
+                let res = decode_deflate_parallel(
+                    &archive,
+                    0,
+                    comp.len() as u64,
+                    plain.len() as u64,
+                    expected_crc,
+                    4,
+                    96 * 1024 * 1024,
+                    skip_write,
+                    "mixed.bin",
+                    &cancel,
+                    None,
+                    |chunk| {
+                        got.extend_from_slice(chunk);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(
+                    matches!(res, ParallelDeflateOutcome::Completed { .. }),
+                    "trailing_len={trailing_len} skip_write={skip_write} res={res:?}"
+                );
+                if !skip_write {
+                    assert_eq!(got.len(), plain.len());
+                    assert_eq!(crc32_whole(&got), expected_crc);
+                    assert_eq!(got, plain);
+                }
+            }
+            drop(archive);
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
+    #[test]
+    fn parallel_deflate_cancellation_wakes_immediately() {
+        let mut comp = Vec::new();
+        for seg in 0..3u8 {
+            let block: Vec<u8> = (0..4 * 1024 * 1024)
+                .map(|i| ((i * 53 + seg as usize * 17) & 0xFF) as u8)
+                .collect();
+            let mut off = 0usize;
+            while off < block.len() {
+                let take = (block.len() - off).min(32 * 1024);
+                let is_end = seg == 2 && off + take == block.len();
+                comp.push(if is_end { 0x01 } else { 0x00 });
+                let len = take as u16;
+                comp.extend_from_slice(&len.to_le_bytes());
+                comp.extend_from_slice(&(!len).to_le_bytes());
+                comp.extend_from_slice(&block[off..off + take]);
+                off += take;
+            }
+        }
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unzippy_m25_cancel_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &comp).unwrap();
+        let archive = ArchiveFile::open(&tmp_path).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let t0 = Instant::now();
+        let err = decode_deflate_parallel(
+            &archive,
+            0,
+            comp.len() as u64,
+            12 * 1024 * 1024,
+            0,
+            4,
+            96 * 1024 * 1024,
+            true,
+            "cancel.bin",
+            &cancel,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(err.to_string().contains("cancelled"), "got err: {err}");
+
+        drop(archive);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
