@@ -1,0 +1,100 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-30T23:13:33.357941+00:00",
+    "os": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "cpu_count_logical": 16,
+    "tool_versions": {
+      "unzippy-base-t": "unzippy 0.3.0",
+      "unzippy-t": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal"
+  },
+  "results": {
+    "pigz_64k_sync": {
+      "unzippy-base-t": {
+        "n": 25,
+        "median_s": 0.10650181899999822,
+        "p95_s": 0.11435279800000231,
+        "min_s": 0.10219349499999986,
+        "max_s": 0.13403716999999915,
+        "mad_s": 0.0018080439999987874,
+        "rel_sigma": 0.025169579820962934,
+        "noise": 0.0063090068779225695,
+        "peak_rss_max": 26771456,
+        "page_faults_med": 2721,
+        "cpu_s_med": 0.675368,
+        "diag": {
+          "files": 1,
+          "dirs_checked": 0,
+          "bytes": 268435456,
+          "elapsed": 0.1044,
+          "throughput": 2451.0,
+          "workers": 1,
+          "whole": 0,
+          "stream": 1,
+          "pool_peak": 524288000,
+          "index_peak": 375,
+          "dos_time_os": 0,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "unzippy-t": {
+        "n": 25,
+        "median_s": 0.05065722500000014,
+        "p95_s": 0.0575238210000002,
+        "min_s": 0.04511140299999994,
+        "max_s": 0.08661031600000157,
+        "mad_s": 0.0021903679999990544,
+        "rel_sigma": 0.06410614866484671,
+        "noise": 0.016068847224330475,
+        "peak_rss_max": 213893120,
+        "page_faults_med": 50635,
+        "cpu_s_med": 0.38484299999999994,
+        "diag": {
+          "files": 1,
+          "dirs_checked": 0,
+          "bytes": 268435456,
+          "elapsed": 0.0517,
+          "throughput": 4952.3,
+          "workers": 16,
+          "whole": 0,
+          "stream": 1,
+          "pool_peak": 524288000,
+          "index_peak": 375,
+          "dos_time_os": 0,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false,
+          "par_deflate_entries": 1,
+          "par_recoveries": 0,
+          "par_rec_overflow": 0,
+          "par_rec_false_split": 0,
+          "par_empty_stored_skipped": 140,
+          "par_hints_ok": 0,
+          "par_seq_mib": 0.0,
+          "par_par_mib": 256.0,
+          "par_find_cpu_ms": 38.6,
+          "par_decode_cpu_ms": 276.1,
+          "par_resolve_cpu_ms": 101.9,
+          "par_writer_wait_ms": 0.0,
+          "par_marker_mib": 245.1,
+          "par_direct_mib": 10.9,
+          "par_hint_rejected": false,
+          "par_ring": 24,
+          "par_max_chunk_mib": 7.2
+        }
+      },
+      "delta": 0.5243534291184173,
+      "combined_noise": 0.017263007238153716,
+      "gain_threshold": 0.05178902171446115,
+      "regress_threshold": 0.03452601447630743,
+      "verdict": "GAIN",
+      "errors": {}
+    }
+  }
+}

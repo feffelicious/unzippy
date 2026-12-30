@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1698,18 +1698,24 @@ impl StreamProfile {
     }
 }
 
-/// Pass 1: Byte-aligned Stored blocks (`LEN >= 1024`, `LEN ^ NLEN == 0xFFFF`).
+/// Maximum consecutive `Z_SYNC_FLUSH` empty Stored blocks (`LEN=0, NLEN=0xFFFF`) skipped
+/// inside `verify_block_chain_fast` before rejecting degenerate streams (Wave 1F).
+const MAX_CONSECUTIVE_EMPTY_STORED: usize = 64;
+
+/// Pass 1: Byte-aligned Stored blocks (`LEN == 0` sync-flush marker or `LEN >= 1024`,
+/// `LEN ^ NLEN == 0xFFFF`).
 /// Returns `next_bit = (b + 4 + len) * 8`, which is exact and byte-aligned.
 fn scan_stored_block_start(
     window: &[u8],
     scan_end_bit: usize,
     total_window_bits: usize,
     fixed_fast: &(FastLLTable, FastDistTable),
+    empty_stored_skipped: &mut usize,
 ) -> Option<usize> {
     let scan_end_byte = (scan_end_bit / 8).min(window.len().saturating_sub(4));
     for b in 1..scan_end_byte {
         let len = u16::from_le_bytes([window[b], window[b + 1]]);
-        if len < 1024 {
+        if len != 0 && len < 1024 {
             continue;
         }
         let nlen = u16::from_le_bytes([window[b + 2], window[b + 3]]);
@@ -1731,7 +1737,18 @@ fn scan_stored_block_start(
         if next_bit + 16 >= total_window_bits {
             continue;
         }
-        if verify_block_chain_fast(window, next_bit, total_window_bits, None, fixed_fast) {
+        let mut local_skipped = 0usize;
+        if verify_block_chain_fast(
+            window,
+            next_bit,
+            total_window_bits,
+            None,
+            fixed_fast,
+            &mut local_skipped,
+        ) {
+            *empty_stored_skipped = empty_stored_skipped
+                .saturating_add(local_skipped)
+                .saturating_add(usize::from(len == 0));
             return Some(next_bit);
         }
     }
@@ -1907,17 +1924,23 @@ fn decode_huff_block_verify(
 /// Confirm a candidate interior block start using packed `u32` tables and O(1) memory.
 /// Accepts when either `clean_bytes >= WINDOW_SIZE` (after >= 1 valid block) OR
 /// `(blocks_ok >= 2 && total_out >= 4096)`.
+///
+/// Wave 1F: Empty `Z_SYNC_FLUSH` Stored blocks (`BTYPE=00, LEN=0, NLEN=0xFFFF`) are stepped
+/// over without incrementing `blocks_ok` (capped at `MAX_CONSECUTIVE_EMPTY_STORED`).
 fn verify_block_chain_fast(
     window: &[u8],
     start_bit: usize,
     total_window_bits: usize,
     first_dyn: Option<(&FastLLTable, &FastDistTable, FastBitReader<'_>)>,
     fixed_fast: &(FastLLTable, FastDistTable),
+    empty_stored_skipped: &mut usize,
 ) -> bool {
     let safe_end_byte = total_window_bits.min(window.len().saturating_mul(8)) >> 3;
     let mut blocks_ok = 0usize;
     let mut total_out = 0usize;
     let mut clean_bytes = 0usize;
+    let mut consecutive_empty = 0usize;
+    let mut local_empty_skipped = 0usize;
 
     let mut br = if let Some((ll, dist, mut dyn_br)) = first_dyn {
         let Some((_toks, out_bytes)) =
@@ -1953,9 +1976,18 @@ fn verify_block_chain_fast(
                 let (Some(len), Some(nlen)) = (br.read_u16_aligned(), br.read_u16_aligned()) else {
                     return false;
                 };
-                if len == 0 || (len ^ nlen) != 0xFFFF {
+                if (len ^ nlen) != 0xFFFF {
                     return false;
                 }
+                if len == 0 {
+                    consecutive_empty += 1;
+                    if consecutive_empty > MAX_CONSECUTIVE_EMPTY_STORED {
+                        return false;
+                    }
+                    local_empty_skipped += 1;
+                    continue;
+                }
+                consecutive_empty = 0;
                 if br.read_bytes_aligned(len as usize).is_none() {
                     return false;
                 }
@@ -1978,16 +2010,23 @@ fn verify_block_chain_fast(
                 else {
                     return false;
                 };
+                consecutive_empty = 0;
                 total_out += out_bytes;
             }
             _ => return false,
         }
         blocks_ok += 1;
         if clean_bytes >= WINDOW_SIZE {
+            *empty_stored_skipped = empty_stored_skipped.saturating_add(local_empty_skipped);
             return true;
         }
     }
-    total_out >= 4096
+    if total_out >= 4096 {
+        *empty_stored_skipped = empty_stored_skipped.saturating_add(local_empty_skipped);
+        true
+    } else {
+        false
+    }
 }
 
 /// Fast two-pass candidate block-boundary scan with zero heap allocation:
@@ -2002,9 +2041,16 @@ fn find_candidate_block_start(
     total_window_bits: usize,
     fixed_fast: &(FastLLTable, FastDistTable),
     skip_stored_pass: bool,
+    empty_stored_skipped: &mut usize,
 ) -> Option<usize> {
     if !skip_stored_pass
-        && let Some(bit) = scan_stored_block_start(window, scan_end_bit, total_window_bits, fixed_fast)
+        && let Some(bit) = scan_stored_block_start(
+            window,
+            scan_end_bit,
+            total_window_bits,
+            fixed_fast,
+            empty_stored_skipped,
+        )
     {
         return Some(bit);
     }
@@ -2047,13 +2093,20 @@ fn find_candidate_block_start(
             total_window_bits,
             Some((&ll, &dist, br)),
             fixed_fast,
+            empty_stored_skipped,
         ) {
             return Some(bit);
         }
     }
 
     if skip_stored_pass {
-        return scan_stored_block_start(window, scan_end_bit, total_window_bits, fixed_fast);
+        return scan_stored_block_start(
+            window,
+            scan_end_bit,
+            total_window_bits,
+            fixed_fast,
+            empty_stored_skipped,
+        );
     }
     None
 }
@@ -2071,6 +2124,7 @@ fn probe_stream_profile(
         return StreamProfile::StoredDominated;
     }
     let mut win = vec![0u8; SCAN_FAST_BYTES];
+    let mut probe_skipped = 0usize;
     for off in [comp_size / 4, comp_size.saturating_mul(5) / 8] {
         let avail = (comp_size.saturating_sub(off)).min(SCAN_FAST_BYTES as u64) as usize;
         if avail < 64 {
@@ -2079,8 +2133,14 @@ fn probe_stream_profile(
         if reader
             .read_exact_at(data_offset + off, &mut win[..avail])
             .is_ok()
-            && scan_stored_block_start(&win[..avail], (avail / 2) * 8, avail * 8, fixed_fast)
-                .is_some()
+            && scan_stored_block_start(
+                &win[..avail],
+                (avail / 2) * 8,
+                avail * 8,
+                fixed_fast,
+                &mut probe_skipped,
+            )
+            .is_some()
         {
             return StreamProfile::StoredDominated;
         }
@@ -2959,6 +3019,7 @@ fn find_target_split(
     win: &mut [u8],
     fixed_fast: &(FastLLTable, FastDistTable),
     skip_stored_pass: bool,
+    empty_stored_skipped: &mut usize,
 ) -> Option<usize> {
     if start_byte + 16 >= comp_size {
         return None;
@@ -2978,6 +3039,7 @@ fn find_target_split(
         first_avail * 8,
         fixed_fast,
         skip_stored_pass,
+        empty_stored_skipped,
     )
         && rel_bit < max_rel_bits
     {
@@ -2997,6 +3059,7 @@ fn find_target_split(
             avail * 8,
             fixed_fast,
             skip_stored_pass,
+            empty_stored_skipped,
         )
             && rel_bit < max_rel_bits
         {
@@ -3822,7 +3885,7 @@ where
     let mut recoveries = 0usize;
     let mut recoveries_overflow = 0usize;
     let mut recoveries_false_split = 0usize;
-    let empty_stored_skipped = 0usize;
+    let empty_stored_skipped = AtomicUsize::new(0);
     let mut final_splits = 0usize;
     let mut verified_bit = 0usize;
     let mut saw_real_stream_end = false;
@@ -3882,6 +3945,7 @@ where
             let find_ns_ref = &find_cpu_ns;
             let dec_ns_ref = &decode_cpu_ns;
             let res_ns_ref = &resolve_cpu_ns;
+            let empty_stored_ref = &empty_stored_skipped;
 
             worker_handles.push(s.spawn(move || {
                 let Ok(mut ld) = LibdeflateDecoder::new() else {
@@ -4157,6 +4221,7 @@ where
                             if scan_win.is_empty() {
                                 scan_win.resize(SCAN_WINDOW_BYTES as usize, 0);
                             }
+                            let mut local_empty_skipped = 0usize;
                             let found = find_target_split(
                                 &reader,
                                 data_offset,
@@ -4166,7 +4231,12 @@ where
                                 &mut scan_win,
                                 fixed_fast_ref,
                                 skip_stored_pass,
+                                &mut local_empty_skipped,
                             );
+                            if local_empty_skipped > 0 {
+                                empty_stored_ref
+                                    .fetch_add(local_empty_skipped, Ordering::Relaxed);
+                            }
                             if let Some(t) = t0 {
                                 find_ns_ref.fetch_add(
                                     t.elapsed().as_nanos() as u64,
@@ -4879,13 +4949,19 @@ where
                                 .is_ok()
                             {
                                 let scan_bytes = (avail / 2).max(avail.min(32 * 1024));
+                                let mut local_empty_skipped = 0usize;
                                 if let Some(rel_bit) = find_candidate_block_start(
                                     &win,
                                     scan_bytes * 8,
                                     avail * 8,
                                     &fixed_fast,
                                     skip_stored_pass,
+                                    &mut local_empty_skipped,
                                 ) {
+                                    if local_empty_skipped > 0 {
+                                        empty_stored_skipped
+                                            .fetch_add(local_empty_skipped, Ordering::Relaxed);
+                                    }
                                     let mid_bit = mid_byte * 8 + rel_bit;
                                     if mid_bit > lo_bit + min_gap_bits
                                         && mid_bit + min_gap_bits < hi_bit
@@ -5528,6 +5604,7 @@ where
                 if cancel.load(Ordering::Relaxed) {
                     return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
                 }
+                let mut local_empty_skipped = 0usize;
                 let Some(cand_bit) = find_target_split(
                     &ordered_reader,
                     data_offset,
@@ -5537,11 +5614,15 @@ where
                     &mut scan_win,
                     &fixed_fast,
                     false,
+                    &mut local_empty_skipped,
                 ) else {
                     search_byte = search_byte.saturating_add(step_comp);
                     misses += 1;
                     continue;
                 };
+                if local_empty_skipped > 0 {
+                    empty_stored_skipped.fetch_add(local_empty_skipped, Ordering::Relaxed);
+                }
                 if cand_bit <= verified_bit + min_gap_bits
                     || cand_bit + min_gap_bits >= total_comp_bits
                 {
@@ -5662,7 +5743,7 @@ where
             recoveries_overflow,
             recoveries_false_split,
             overflow_retries,
-            empty_stored_skipped,
+            empty_stored_skipped.load(Ordering::Relaxed),
             cascade_chunks,
             stored_bypass_chunks,
             hint_chunks_verified,
@@ -5989,12 +6070,14 @@ mod tests {
             }
             raw_stream.extend_from_slice(&tail_comp);
 
+            let mut skipped = 0usize;
             let got = find_candidate_block_start(
                 &raw_stream,
                 (expected_next_bit / 8).min(raw_stream.len()) * 8,
                 raw_stream.len() * 8,
                 &fixed,
                 false,
+                &mut skipped,
             );
             assert_eq!(
                 got,
@@ -6462,12 +6545,14 @@ mod tests {
             stored_stream.extend_from_slice(&(!len).to_le_bytes());
             stored_stream.resize(stored_stream.len() + len as usize, 0x42);
         }
+        let mut skipped = 0usize;
         assert!(verify_block_chain_fast(
             &stored_stream,
             0,
             stored_stream.len() * 8,
             None,
-            &fixed
+            &fixed,
+            &mut skipped
         ));
 
         // 2) Single non-final Dynamic Huffman block emitting >= 32 KiB -> accepted immediately.
@@ -6488,7 +6573,8 @@ mod tests {
             0,
             dyn_comp.len() * 8,
             Some((&ll, &dist, br)),
-            &fixed
+            &fixed,
+            &mut skipped
         ));
 
         // 3) Pseudo-random noise -> rejected.
@@ -6500,7 +6586,8 @@ mod tests {
             0,
             noise.len() * 8,
             None,
-            &fixed
+            &fixed,
+            &mut skipped
         ));
     }
 
@@ -6926,6 +7013,196 @@ mod tests {
                 assert_eq!(got, plain);
             }
         }
+        drop(archive);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn wave1f_rejects_malformed_empty_stored_and_caps_consecutive_empty() {
+        let fixed = fixed_fast_tables();
+
+        let append_non_empty_stored = |buf: &mut Vec<u8>, len: u16| {
+            buf.push(0x00); // BFINAL=0, BTYPE=00
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(&(!len).to_le_bytes());
+            buf.resize(buf.len() + len as usize, 0x5A);
+        };
+
+        // 1) Malformed empty Stored (LEN=0, NLEN != 0xFFFF) MUST be rejected.
+        for bad_nlen in [0x0000u16, 0xFFFE, 0x1234] {
+            let mut s = Vec::new();
+            s.push(0x00);
+            s.extend_from_slice(&0u16.to_le_bytes());
+            s.extend_from_slice(&bad_nlen.to_le_bytes());
+            append_non_empty_stored(&mut s, 3000);
+            append_non_empty_stored(&mut s, 3000);
+            let mut skipped = 0usize;
+            assert!(
+                !verify_block_chain_fast(&s, 0, s.len() * 8, None, &fixed, &mut skipped),
+                "malformed NLEN={bad_nlen:#06x} must be rejected"
+            );
+            assert_eq!(skipped, 0);
+        }
+
+        // 2) Pure empty Stored blocks with no real data MUST NOT count toward `blocks_ok`.
+        let mut only_empty = Vec::new();
+        for _ in 0..8 {
+            only_empty.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF]);
+        }
+        let mut skipped = 0usize;
+        assert!(!verify_block_chain_fast(
+            &only_empty,
+            0,
+            only_empty.len() * 8,
+            None,
+            &fixed,
+            &mut skipped
+        ));
+        assert_eq!(skipped, 0);
+
+        // 3) Exactly `MAX_CONSECUTIVE_EMPTY_STORED` (64) empty Stored blocks before 2 real blocks -> accepted.
+        let mut at_cap = Vec::new();
+        for _ in 0..MAX_CONSECUTIVE_EMPTY_STORED {
+            at_cap.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF]);
+        }
+        append_non_empty_stored(&mut at_cap, 3000);
+        append_non_empty_stored(&mut at_cap, 3000);
+        let mut skipped = 0usize;
+        assert!(verify_block_chain_fast(
+            &at_cap,
+            0,
+            at_cap.len() * 8,
+            None,
+            &fixed,
+            &mut skipped
+        ));
+        assert_eq!(skipped, MAX_CONSECUTIVE_EMPTY_STORED);
+
+        // 4) `MAX_CONSECUTIVE_EMPTY_STORED + 1` (65) consecutive empty Stored blocks -> rejected.
+        let mut over_cap = Vec::new();
+        for _ in 0..=MAX_CONSECUTIVE_EMPTY_STORED {
+            over_cap.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF]);
+        }
+        append_non_empty_stored(&mut over_cap, 3000);
+        append_non_empty_stored(&mut over_cap, 3000);
+        let mut skipped = 0usize;
+        assert!(!verify_block_chain_fast(
+            &over_cap,
+            0,
+            over_cap.len() * 8,
+            None,
+            &fixed,
+            &mut skipped
+        ));
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn wave1f_sync_flush_stream_skips_empty_stored_and_decodes_bit_exact() {
+        let fixed = fixed_fast_tables();
+
+        // Build a 12 MiB realistic binary stream compressed with `Z_SYNC_FLUSH` every 128 KiB.
+        let plain_len = 12 * 1024 * 1024;
+        let mut plain = Vec::with_capacity(plain_len);
+        let mut rng = 0x1357_9BDF_2468_ACE0u64;
+        let mut seed_chunk = vec![0u8; 4096];
+        for b in &mut seed_chunk {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (rng >> 56) as u8;
+        }
+        while plain.len() < plain_len {
+            let off = plain.len();
+            let block_idx = off / 4096;
+            for i in 0..4096 {
+                if i % 16 == 0 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    plain.push((rng >> 56) as u8);
+                } else {
+                    plain.push(seed_chunk[(i + block_idx * 13) & 4095]);
+                }
+            }
+        }
+        plain.truncate(plain_len);
+
+        let mut c = flate2::Compress::new(flate2::Compression::new(6), false);
+        let mut comp = Vec::with_capacity(plain_len / 2);
+        let mut out_tmp = vec![0u8; 256 * 1024];
+        let step = 128 * 1024;
+        let mut pos = 0usize;
+        while pos < plain.len() {
+            let end = (pos + step).min(plain.len());
+            let flush = if end == plain.len() {
+                flate2::FlushCompress::Finish
+            } else {
+                flate2::FlushCompress::Sync
+            };
+            let mut in_pos = pos;
+            loop {
+                let bi = c.total_in();
+                let bo = c.total_out();
+                let st = c.compress(&plain[in_pos..end], &mut out_tmp, flush).unwrap();
+                in_pos += (c.total_in() - bi) as usize;
+                let prod = (c.total_out() - bo) as usize;
+                comp.extend_from_slice(&out_tmp[..prod]);
+                if flush == flate2::FlushCompress::Finish {
+                    if st == flate2::Status::StreamEnd {
+                        break;
+                    }
+                } else if in_pos == end && prod < out_tmp.len() {
+                    break;
+                }
+            }
+            pos = end;
+        }
+
+        // Verify Stage A finds a valid boundary inside the middle of the sync-flushed stream
+        // and records skipped empty Stored blocks.
+        let mid = comp.len() / 2;
+        let win = &comp[mid..(mid + 256 * 1024).min(comp.len())];
+        let mut skipped = 0usize;
+        let found = find_candidate_block_start(
+            win,
+            (win.len() / 2) * 8,
+            win.len() * 8,
+            &fixed,
+            false,
+            &mut skipped,
+        );
+        assert!(found.is_some(), "Stage A must find a valid Z_SYNC_FLUSH boundary");
+        assert!(skipped >= 1, "expected empty_stored_skipped >= 1, got {skipped}");
+
+        // Differential end-to-end parallel decode vs original plaintext.
+        let expected_crc = crc32_whole(&plain);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unzippy_wave1f_sync_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &comp).unwrap();
+        let archive = ArchiveFile::open(&tmp_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut got = Vec::with_capacity(plain.len());
+        let res = decode_deflate_parallel(
+            &archive,
+            0,
+            comp.len() as u64,
+            plain.len() as u64,
+            expected_crc,
+            4,
+            64 * 1024 * 1024,
+            false,
+            None,
+            0,
+            "sync_flush.bin",
+            &cancel,
+            None,
+            |chunk| {
+                got.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(res, ParallelDeflateOutcome::Completed { .. }));
+        assert_eq!(got, plain);
         drop(archive);
         let _ = std::fs::remove_file(&tmp_path);
     }
