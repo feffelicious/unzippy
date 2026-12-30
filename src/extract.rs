@@ -12,7 +12,7 @@ use crate::codec::{
 };
 use crate::error::{Result, UnzippyError};
 use crate::fs::{
-    DestFs, DirOpenGate, FileMeta, POSITIONED_MIN_BYTES, POSITIONED_WRITER_HANDLES,
+    DestFs, DirOpenGate, FileMeta, POSITIONED_MIN_BYTES, POSITIONED_WRITER_HANDLES, RawDirHandle,
     dir_cache_cap_for_host, max_fd_workers_for_host, open_and_prepare_dirs,
 };
 use crate::io::{ArchiveFile, ArchiveReader};
@@ -22,7 +22,10 @@ use crate::parallel_codecs::{
 };
 use crate::parallel_deflate::{ParallelDeflateOutcome, decode_deflate_parallel};
 use crate::plan::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan};
-use crate::zip::{METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, parse_index, read_and_verify_lfh};
+use crate::zip::{
+    METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, parse_index, read_and_verify_lfh,
+    verify_lfh_in_slice,
+};
 
 pub const TINY_MAX_FILES: usize = 8;
 pub const TINY_MAX_BYTES: u64 = 512 * 1024;
@@ -560,6 +563,8 @@ pub(crate) struct WorkerState {
     zstd_dec: Option<ZstdDecoder>,
     small_comp: Vec<u8>,
     small_out: Vec<u8>,
+    lfh_cache_start: u64,
+    lfh_cache_len: usize,
     stream_in: Vec<u8>,
     stream_out: Vec<u8>,
     whole_count: usize,
@@ -585,6 +590,8 @@ impl WorkerState {
             zstd_dec: None,
             small_comp: vec![0u8; small_scratch_each],
             small_out: vec![0u8; small_scratch_each],
+            lfh_cache_start: 0,
+            lfh_cache_len: 0,
             stream_in: vec![0u8; stream_in_each],
             stream_out: vec![0u8; stream_out_each],
             whole_count: 0,
@@ -813,11 +820,9 @@ pub fn run(
         } else {
             None
         };
-        for &idx in plan
-            .large_queue
-            .iter()
-            .chain(plan.dir_queues.iter().flat_map(|q| q.iter()))
-        {
+        // Serial path (`-j 1` or single-entry): drain large_queue, then per-directory queues
+        // with M3.3 multi-LFH read coalescing and batch-held anchored parent handles.
+        for &idx in &plan.large_queue {
             if cancel.load(Ordering::Relaxed) {
                 if let Some(ip) = inline_prog.take() {
                     ip.finish();
@@ -831,12 +836,14 @@ pub fn run(
             } else {
                 0
             };
-            let entry_allow_overlap = base_allow_overlap || (dest_fs.is_some() && grant.overlap_writer);
+            let entry_allow_overlap =
+                base_allow_overlap || (dest_fs.is_some() && grant.overlap_writer);
             let res = process_entry(
                 &archive,
                 &plan,
                 &plan.entries[idx],
                 dest_fs.as_ref(),
+                None,
                 None,
                 entry_allow_overlap,
                 entry_par_workers,
@@ -859,6 +866,64 @@ pub fn run(
                 && plan.entries[idx].uncomp_size <= opts.whole_buffer_cap as u64
             {
                 p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
+            }
+        }
+        for (d, q) in plan.dir_queues.iter().enumerate() {
+            if q.is_empty() {
+                continue;
+            }
+            let anchored = match dest_fs.as_ref() {
+                Some(fs) => match fs.open_dir_ref(&plan.dirs, d as u32) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        if let Some(ip) = inline_prog.take() {
+                            ip.finish();
+                        }
+                        return Err(e);
+                    }
+                },
+                None => None,
+            };
+            let dir_h = anchored.as_ref().map(|a| a.raw());
+            for pos in 0..q.len() {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Some(ip) = inline_prog.take() {
+                        ip.finish();
+                    }
+                    return Err(UnzippyError::runtime("cancelled"));
+                }
+                prefetch_lfh_run(&plan, q, pos, q.len(), &mut ws);
+                let idx = q[pos];
+                let prev_bytes = ws.bytes_done;
+                let res = process_entry(
+                    &archive,
+                    &plan,
+                    &plan.entries[idx],
+                    dest_fs.as_ref(),
+                    dir_h,
+                    None,
+                    base_allow_overlap,
+                    0,
+                    0,
+                    opts,
+                    &pool,
+                    &cancel,
+                    live_progress.as_deref(),
+                    inline_prog.as_mut(),
+                    &mut ws,
+                );
+                if let Err(e) = res {
+                    if let Some(ip) = inline_prog.take() {
+                        ip.finish();
+                    }
+                    return Err(e);
+                }
+                if let Some(p) = live_progress.as_deref()
+                    && ws.bytes_done > prev_bytes
+                    && plan.entries[idx].uncomp_size <= opts.whole_buffer_cap as u64
+                {
+                    p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
+                }
             }
         }
         if let Some(ip) = inline_prog.take() {
@@ -955,6 +1020,7 @@ pub fn run(
                             plan_ref,
                             entry,
                             dest_ref,
+                            None,
                             gate,
                             entry_allow_overlap,
                             entry_par_workers,
@@ -972,6 +1038,9 @@ pub fn run(
                     }
 
                     // Phase B: Claim unclaimed directories first (high locality, low contention).
+                    // Hold one anchored parent directory handle across the directory batch and
+                    // claim contiguous 32-entry runs for M3.3 multi-LFH read coalescing.
+                    const CLAIM_BATCH: usize = 32;
                     loop {
                         if cancel_ref.load(Ordering::Relaxed) {
                             break;
@@ -981,63 +1050,44 @@ pub fn run(
                             break;
                         }
                         let q = &plan_ref.dir_queues[d];
+                        if q.is_empty() {
+                            continue;
+                        }
                         let cur = &dir_curs_ref[d];
+                        let anchored = match dest_ref {
+                            Some(fs) => match fs.open_dir_ref(&plan_ref.dirs, d as u32) {
+                                Ok(a) => Some(a),
+                                Err(e) => {
+                                    err_cb(e);
+                                    break;
+                                }
+                            },
+                            None => None,
+                        };
+                        let dir_h = anchored.as_ref().map(|a| a.raw());
+                        let gate = dir_gates_ref.get(d);
+                        let mut failed_dir = false;
                         loop {
                             if cancel_ref.load(Ordering::Relaxed) {
                                 break;
                             }
-                            let pos = cur.fetch_add(1, Ordering::Relaxed);
-                            let Some(&idx) = q.get(pos) else {
-                                break;
-                            };
-                            let entry = &plan_ref.entries[idx];
-                            let gate = dir_gates_ref.get(entry.parent_dir as usize);
-                            if let Err(e) = process_entry(
-                                archive_ref,
-                                plan_ref,
-                                entry,
-                                dest_ref,
-                                gate,
-                                base_allow_overlap,
-                                0,
-                                0,
-                                opts,
-                                pool_ref,
-                                cancel_ref,
-                                progress_ref,
-                                None,
-                                &mut ws,
-                            ) {
-                                err_cb(e);
+                            let start_pos = cur.fetch_add(CLAIM_BATCH, Ordering::Relaxed);
+                            if start_pos >= q.len() {
                                 break;
                             }
-                        }
-                    }
-
-                    // Phase C: Work-stealing across active directories (disabled in DirBatch).
-                    if eff_sched_mode != SchedMode::DirBatch && num_dirs > 0 {
-                        for offset in 0..num_dirs {
-                            if cancel_ref.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let d = (worker_id + offset) % num_dirs;
-                            let q = &plan_ref.dir_queues[d];
-                            let cur = &dir_curs_ref[d];
-                            loop {
+                            let end_pos = (start_pos + CLAIM_BATCH).min(q.len());
+                            for pos in start_pos..end_pos {
                                 if cancel_ref.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                let pos = cur.fetch_add(1, Ordering::Relaxed);
-                                let Some(&idx) = q.get(pos) else {
-                                    break;
-                                };
-                                let entry = &plan_ref.entries[idx];
-                                let gate = dir_gates_ref.get(entry.parent_dir as usize);
+                                prefetch_lfh_run(plan_ref, q, pos, end_pos, &mut ws);
+                                let entry = &plan_ref.entries[q[pos]];
                                 if let Err(e) = process_entry(
                                     archive_ref,
                                     plan_ref,
                                     entry,
                                     dest_ref,
+                                    dir_h,
                                     gate,
                                     base_allow_overlap,
                                     0,
@@ -1050,8 +1100,87 @@ pub fn run(
                                     &mut ws,
                                 ) {
                                     err_cb(e);
+                                    failed_dir = true;
                                     break;
                                 }
+                            }
+                            if failed_dir {
+                                break;
+                            }
+                        }
+                        if failed_dir {
+                            break;
+                        }
+                    }
+
+                    // Phase C: Work-stealing across active directories (disabled in DirBatch).
+                    if eff_sched_mode != SchedMode::DirBatch && num_dirs > 0 {
+                        for offset in 0..num_dirs {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let d = (worker_id + offset) % num_dirs;
+                            let q = &plan_ref.dir_queues[d];
+                            let cur = &dir_curs_ref[d];
+                            if cur.load(Ordering::Relaxed) >= q.len() {
+                                continue;
+                            }
+                            let anchored = match dest_ref {
+                                Some(fs) => match fs.open_dir_ref(&plan_ref.dirs, d as u32) {
+                                    Ok(a) => Some(a),
+                                    Err(e) => {
+                                        err_cb(e);
+                                        break;
+                                    }
+                                },
+                                None => None,
+                            };
+                            let dir_h = anchored.as_ref().map(|a| a.raw());
+                            let gate = dir_gates_ref.get(d);
+                            let mut failed_dir = false;
+                            loop {
+                                if cancel_ref.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let start_pos = cur.fetch_add(CLAIM_BATCH, Ordering::Relaxed);
+                                if start_pos >= q.len() {
+                                    break;
+                                }
+                                let end_pos = (start_pos + CLAIM_BATCH).min(q.len());
+                                for pos in start_pos..end_pos {
+                                    if cancel_ref.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    prefetch_lfh_run(plan_ref, q, pos, end_pos, &mut ws);
+                                    let entry = &plan_ref.entries[q[pos]];
+                                    if let Err(e) = process_entry(
+                                        archive_ref,
+                                        plan_ref,
+                                        entry,
+                                        dest_ref,
+                                        dir_h,
+                                        gate,
+                                        base_allow_overlap,
+                                        0,
+                                        0,
+                                        opts,
+                                        pool_ref,
+                                        cancel_ref,
+                                        progress_ref,
+                                        None,
+                                        &mut ws,
+                                    ) {
+                                        err_cb(e);
+                                        failed_dir = true;
+                                        break;
+                                    }
+                                }
+                                if failed_dir {
+                                    break;
+                                }
+                            }
+                            if failed_dir {
+                                break;
                             }
                         }
                     }
@@ -1092,12 +1221,67 @@ pub fn run(
     Ok(stats)
 }
 
+/// M3.3: Coalesce a bounded contiguous run of neighboring small entries in LFH-offset order
+/// into `ws.small_comp` in a single `read_exact_at` syscall (zero extra RAM).
+fn prefetch_lfh_run(
+    plan: &ExtractionPlan,
+    q: &[usize],
+    pos: usize,
+    end_pos: usize,
+    ws: &mut WorkerState,
+) {
+    const MAX_COALESCE_GAP: u64 = 4096;
+    let cap = ws.small_comp.len();
+    if cap < 64 {
+        return;
+    }
+    let entry = &plan.entries[q[pos]];
+    if entry.comp_size > cap as u64 {
+        return;
+    }
+    let cache_end = ws.lfh_cache_start.saturating_add(ws.lfh_cache_len as u64);
+    if ws.lfh_cache_len > 0
+        && entry.lfh_offset >= ws.lfh_cache_start
+        && entry.next_lfh_offset <= cache_end
+    {
+        return;
+    }
+
+    let run_start = entry.lfh_offset;
+    let mut run_end = entry.next_lfh_offset;
+    if run_end <= run_start || run_end - run_start > cap as u64 {
+        return;
+    }
+    for &next_idx in &q[pos + 1..end_pos] {
+        let ne = &plan.entries[next_idx];
+        if ne.lfh_offset < run_end || ne.lfh_offset - run_end > MAX_COALESCE_GAP {
+            break;
+        }
+        if ne.next_lfh_offset < ne.lfh_offset || ne.next_lfh_offset - run_start > cap as u64 {
+            break;
+        }
+        run_end = ne.next_lfh_offset;
+    }
+    let run_len = (run_end - run_start) as usize;
+    if ws
+        .reader
+        .read_exact_at(run_start, &mut ws.small_comp[..run_len])
+        .is_ok()
+    {
+        ws.lfh_cache_start = run_start;
+        ws.lfh_cache_len = run_len;
+    } else {
+        ws.lfh_cache_len = 0;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_entry(
     archive: &ArchiveFile,
     plan: &ExtractionPlan,
     entry: &PlannedEntry,
     dest_fs: Option<&DestFs>,
+    anchored_dir: Option<RawDirHandle>,
     open_gate: Option<&DirOpenGate>,
     allow_overlap: bool,
     par_workers: usize,
@@ -1111,15 +1295,33 @@ pub(crate) fn process_entry(
 ) -> Result<()> {
     // Explicit directory entry: read-time LFH + empty payload + CRC check (O7/O31).
     if entry.is_dir {
-        let (_lfh, coalesced) = read_and_verify_lfh(
-            &ws.reader,
-            entry.lfh_offset,
-            entry.next_lfh_offset,
-            entry.method,
-            entry.comp_size,
-            &entry.display_name,
-            Some(&mut ws.small_comp),
-        )?;
+        let cached = if ws.lfh_cache_len > 0 {
+            verify_lfh_in_slice(
+                &ws.small_comp[..ws.lfh_cache_len],
+                ws.lfh_cache_start,
+                entry.lfh_offset,
+                entry.next_lfh_offset,
+                entry.method,
+                entry.comp_size,
+                &entry.display_name,
+            )?
+        } else {
+            None
+        };
+        let (_lfh, coalesced) = if let Some((lfh, s, e)) = cached {
+            (lfh, Some((s, e)))
+        } else {
+            ws.lfh_cache_len = 0;
+            read_and_verify_lfh(
+                &ws.reader,
+                entry.lfh_offset,
+                entry.next_lfh_offset,
+                entry.method,
+                entry.comp_size,
+                &entry.display_name,
+                Some(&mut ws.small_comp),
+            )?
+        };
         if entry.method == METHOD_DEFLATE || entry.method == METHOD_ZSTD {
             let mut empty_out = [0u8; 0];
             let mut tmp = Vec::new();
@@ -1162,21 +1364,40 @@ pub(crate) fn process_entry(
         && entry.uncomp_size <= opts.whole_buffer_cap as u64;
 
     if fits_small {
-        let (lfh, coalesced) = read_and_verify_lfh(
-            &ws.reader,
-            entry.lfh_offset,
-            entry.next_lfh_offset,
-            entry.method,
-            entry.comp_size,
-            &entry.display_name,
-            Some(&mut ws.small_comp),
-        )?;
+        let cached = if ws.lfh_cache_len > 0 {
+            verify_lfh_in_slice(
+                &ws.small_comp[..ws.lfh_cache_len],
+                ws.lfh_cache_start,
+                entry.lfh_offset,
+                entry.next_lfh_offset,
+                entry.method,
+                entry.comp_size,
+                &entry.display_name,
+            )?
+        } else {
+            None
+        };
+        let (lfh, coalesced) = if let Some((lfh, s, e)) = cached {
+            (lfh, Some((s, e)))
+        } else {
+            ws.lfh_cache_len = 0;
+            read_and_verify_lfh(
+                &ws.reader,
+                entry.lfh_offset,
+                entry.next_lfh_offset,
+                entry.method,
+                entry.comp_size,
+                &entry.display_name,
+                Some(&mut ws.small_comp),
+            )?
+        };
         let comp_len = entry.comp_size as usize;
         let uncomp_len = entry.uncomp_size as usize;
 
         let comp_slice: &[u8] = if let Some((start, end)) = coalesced {
             &ws.small_comp[start..end]
         } else {
+            ws.lfh_cache_len = 0;
             ws.reader
                 .read_exact_at(lfh.data_offset, &mut ws.small_comp[..comp_len])
                 .map_err(|e| {
@@ -1244,23 +1465,38 @@ pub(crate) fn process_entry(
                 creator_os: entry.creator_os,
                 external_attrs: entry.external_attrs,
             };
-            fs.write_entry_file(
-                &plan.dirs,
-                entry.parent_dir,
-                &entry.file_name,
-                entry.uncomp_size,
-                meta,
-                opts.overwrite,
-                opts.restore_times,
-                open_gate,
-                &entry.display_name,
-                |guard| {
-                    if !out_slice.is_empty() {
-                        guard.write_all(out_slice, &entry.display_name)?;
-                    }
-                    Ok(())
-                },
-            )?;
+            let write_body = |guard: &mut crate::fs::FileGuard| {
+                if !out_slice.is_empty() {
+                    guard.write_all(out_slice, &entry.display_name)?;
+                }
+                Ok(())
+            };
+            if let Some(dir_h) = anchored_dir {
+                fs.write_entry_file_in_dir(
+                    dir_h,
+                    &entry.file_name,
+                    entry.uncomp_size,
+                    meta,
+                    opts.overwrite,
+                    opts.restore_times,
+                    open_gate,
+                    &entry.display_name,
+                    write_body,
+                )?;
+            } else {
+                fs.write_entry_file(
+                    &plan.dirs,
+                    entry.parent_dir,
+                    &entry.file_name,
+                    entry.uncomp_size,
+                    meta,
+                    opts.overwrite,
+                    opts.restore_times,
+                    open_gate,
+                    &entry.display_name,
+                    write_body,
+                )?;
+            }
         }
         ws.whole_count += 1;
         ws.files_done += 1;
@@ -1339,23 +1575,38 @@ pub(crate) fn process_entry(
                 creator_os: entry.creator_os,
                 external_attrs: entry.external_attrs,
             };
-            fs.write_entry_file(
-                &plan.dirs,
-                entry.parent_dir,
-                &entry.file_name,
-                entry.uncomp_size,
-                meta,
-                opts.overwrite,
-                opts.restore_times,
-                open_gate,
-                &entry.display_name,
-                |guard| {
-                    if !out_slice.is_empty() {
-                        guard.write_all(out_slice, &entry.display_name)?;
-                    }
-                    Ok(())
-                },
-            )?;
+            let write_body = |guard: &mut crate::fs::FileGuard| {
+                if !out_slice.is_empty() {
+                    guard.write_all(out_slice, &entry.display_name)?;
+                }
+                Ok(())
+            };
+            if let Some(dir_h) = anchored_dir {
+                fs.write_entry_file_in_dir(
+                    dir_h,
+                    &entry.file_name,
+                    entry.uncomp_size,
+                    meta,
+                    opts.overwrite,
+                    opts.restore_times,
+                    open_gate,
+                    &entry.display_name,
+                    write_body,
+                )?;
+            } else {
+                fs.write_entry_file(
+                    &plan.dirs,
+                    entry.parent_dir,
+                    &entry.file_name,
+                    entry.uncomp_size,
+                    meta,
+                    opts.overwrite,
+                    opts.restore_times,
+                    open_gate,
+                    &entry.display_name,
+                    write_body,
+                )?;
+            }
         }
         ws.whole_count += 1;
         ws.files_done += 1;

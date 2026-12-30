@@ -720,6 +720,64 @@ pub struct VerifiedLfh {
     pub method: u16,
 }
 
+/// Verify an LFH + compressed payload already resident inside a pre-read coalesced slice
+/// covering `[buf_start_offset .. buf_start_offset + buf.len())`.
+/// Returns `Ok(Some((lfh, rel_data_start, rel_data_end)))` on hit, or `Ok(None)` if the entry
+/// extends past `buf` (caller falls back to `read_and_verify_lfh`).
+pub fn verify_lfh_in_slice(
+    buf: &[u8],
+    buf_start_offset: u64,
+    lfh_offset: u64,
+    next_lfh_offset: u64,
+    cd_method: u16,
+    comp_size: u64,
+    entry_name: &str,
+) -> Result<Option<(VerifiedLfh, usize, usize)>> {
+    if lfh_offset
+        .checked_add(LFH_LEN as u64)
+        .is_none_or(|e| e > next_lfh_offset)
+    {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            "local file header extends past next entry or central directory",
+        ));
+    }
+    if lfh_offset < buf_start_offset {
+        return Ok(None);
+    }
+    let Ok(rel_lfh) = usize::try_from(lfh_offset - buf_start_offset) else {
+        return Ok(None);
+    };
+    let Some(hdr_end) = rel_lfh.checked_add(LFH_LEN) else {
+        return Ok(None);
+    };
+    if hdr_end > buf.len() {
+        return Ok(None);
+    }
+    let lfh = parse_verify_lfh_bytes(
+        &buf[rel_lfh..hdr_end],
+        lfh_offset,
+        next_lfh_offset,
+        cd_method,
+        comp_size,
+        entry_name,
+    )?;
+    let Ok(rel_data) = usize::try_from(lfh.data_offset - buf_start_offset) else {
+        return Ok(None);
+    };
+    let Ok(comp_len) = usize::try_from(comp_size) else {
+        return Ok(None);
+    };
+    let Some(rel_end) = rel_data.checked_add(comp_len) else {
+        return Ok(None);
+    };
+    if rel_end <= buf.len() {
+        Ok(Some((lfh, rel_data, rel_end)))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Read and verify an LFH, optionally coalescing small LFH + compressed payload into `buf`.
 /// Returns `Ok((lfh, Some(payload_end_in_buf)))` if the entire payload is already in `buf`,
 /// or `Ok((lfh, None))` if caller should read `comp_size` bytes from `lfh.data_offset`.
@@ -962,3 +1020,70 @@ const CP437: [char; 128] = [
     '\u{2261}', '\u{00B1}', '\u{2265}', '\u{2264}', '\u{2320}', '\u{2321}', '\u{00F7}', '\u{2248}',
     '\u{00B0}', '\u{2219}', '\u{00B7}', '\u{221A}', '\u{207F}', '\u{00B2}', '\u{25A0}', '\u{00A0}',
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_lfh_entry(method: u16, name: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(LFH_LEN + name.len() + payload.len());
+        v.extend_from_slice(&SIG_LFH.to_le_bytes());
+        v.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        v.extend_from_slice(&0u16.to_le_bytes()); // flags
+        v.extend_from_slice(&method.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes()); // time
+        v.extend_from_slice(&0u16.to_le_bytes()); // date
+        v.extend_from_slice(&0u32.to_le_bytes()); // crc
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes()); // extra_len
+        v.extend_from_slice(name);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn verify_lfh_in_slice_coalesced_runs_and_validation() {
+        let e1 = make_lfh_entry(METHOD_STORED, b"a.txt", b"hello");
+        let e2 = make_lfh_entry(METHOD_DEFLATE, b"b.txt", b"compressed_bytes");
+        let mut buf = Vec::new();
+        let off1 = 100u64;
+        buf.extend_from_slice(&e1);
+        let off2 = off1 + e1.len() as u64;
+        buf.extend_from_slice(&e2);
+        let end2 = off2 + e2.len() as u64;
+
+        let (lfh1, s1, e1_end) =
+            verify_lfh_in_slice(&buf, off1, off1, off2, METHOD_STORED, 5, "a.txt")
+                .unwrap()
+                .expect("entry 1 hit");
+        assert_eq!(lfh1.data_offset, off1 + LFH_LEN as u64 + 5);
+        assert_eq!(&buf[s1..e1_end], b"hello");
+
+        let (lfh2, s2, e2_end) =
+            verify_lfh_in_slice(&buf, off1, off2, end2, METHOD_DEFLATE, 16, "b.txt")
+                .unwrap()
+                .expect("entry 2 hit");
+        assert_eq!(lfh2.method, METHOD_DEFLATE);
+        assert_eq!(&buf[s2..e2_end], b"compressed_bytes");
+
+        // Method mismatch on entry 2 must fail loudly.
+        assert!(verify_lfh_in_slice(&buf, off1, off2, end2, METHOD_STORED, 16, "b.txt").is_err());
+
+        // Truncated buffer returns Ok(None) so caller falls back to direct read.
+        assert!(
+            verify_lfh_in_slice(&buf[..buf.len() - 1], off1, off2, end2, METHOD_DEFLATE, 16, "b.txt")
+                .unwrap()
+                .is_none()
+        );
+
+        // Corrupt signature on entry 2 must fail loudly.
+        let mut bad = buf.clone();
+        bad[e1.len()] ^= 0xFF;
+        assert!(verify_lfh_in_slice(&bad, off1, off2, end2, METHOD_DEFLATE, 16, "b.txt").is_err());
+
+        // Invalid next_lfh_offset < lfh_offset + LFH_LEN must fail loudly.
+        assert!(verify_lfh_in_slice(&buf, off1, off1, off1 + 10, METHOD_STORED, 5, "a.txt").is_err());
+    }
+}

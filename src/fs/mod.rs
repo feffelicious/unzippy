@@ -12,9 +12,15 @@ pub mod win;
 pub mod unix;
 
 #[cfg(windows)]
-pub use win::{AsyncPositionedHandle, DestFs, DirHandle, FileGuard, PositionedWriteSession};
+pub use win::{
+    AnchoredDir, AsyncPositionedHandle, DestFs, DirHandle, FileGuard, PositionedWriteSession,
+    RawDirHandle,
+};
 #[cfg(unix)]
-pub use unix::{AsyncPositionedHandle, DestFs, DirHandle, FileGuard, PositionedWriteSession};
+pub use unix::{
+    AnchoredDir, AsyncPositionedHandle, DestFs, DirHandle, FileGuard, PositionedWriteSession,
+    RawDirHandle,
+};
 
 pub const PREALLOC_MIN_BYTES: u64 = 256 * 1024;
 pub const POSITIONED_MIN_BYTES: u64 = 64 * 1024 * 1024;

@@ -15,6 +15,20 @@ use crate::zip::{CREATOR_MACOS, CREATOR_UNIX};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub type RawDirHandle = libc::c_int;
+
+pub struct AnchoredDir {
+    _owned: Option<Arc<DirHandle>>,
+    raw: libc::c_int,
+}
+
+impl AnchoredDir {
+    #[inline]
+    pub fn raw(&self) -> RawDirHandle {
+        self.raw
+    }
+}
+
 pub struct DirHandle(libc::c_int);
 
 impl DirHandle {
@@ -343,6 +357,22 @@ impl DestFs {
         Ok(h)
     }
 
+    pub fn open_dir_ref(&self, dirs: &[DirNode], dir_id: u32) -> Result<AnchoredDir> {
+        if dir_id == 0 {
+            Ok(AnchoredDir {
+                _owned: None,
+                raw: self.root.0,
+            })
+        } else {
+            let h = self.get_dir_handle(dirs, dir_id)?;
+            let raw = h.0;
+            Ok(AnchoredDir {
+                _owned: Some(h),
+                raw,
+            })
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn write_entry_file(
         &self,
@@ -357,12 +387,33 @@ impl DestFs {
         entry_display: &str,
         write_fn: impl FnOnce(&mut FileGuard) -> Result<()>,
     ) -> Result<()> {
-        let dir_arc = if dir_id == 0 {
-            None
-        } else {
-            Some(self.get_dir_handle(dirs, dir_id)?)
-        };
-        let dir_fd = dir_arc.as_ref().map_or(self.root.0, |h| h.0);
+        let dir_ref = self.open_dir_ref(dirs, dir_id)?;
+        self.write_entry_file_in_dir(
+            dir_ref.raw(),
+            file_name,
+            expected_size,
+            meta,
+            overwrite,
+            restore_times,
+            open_gate,
+            entry_display,
+            write_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_entry_file_in_dir(
+        &self,
+        dir_fd: RawDirHandle,
+        file_name: &str,
+        expected_size: u64,
+        meta: FileMeta,
+        overwrite: bool,
+        restore_times: bool,
+        open_gate: Option<&DirOpenGate>,
+        entry_display: &str,
+        write_fn: impl FnOnce(&mut FileGuard) -> Result<()>,
+    ) -> Result<()> {
         let cname = CString::new(file_name.as_bytes())
             .map_err(|_| UnzippyError::runtime_entry(entry_display, "filename has NUL"))?;
 

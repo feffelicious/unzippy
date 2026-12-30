@@ -3,9 +3,9 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -49,6 +49,30 @@ use crate::io::FileId;
 use crate::plan::DirNode;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static FS_DEBUG: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn fs_debug_enabled() -> bool {
+    *FS_DEBUG.get_or_init(|| {
+        std::env::var("UNZIPPY_FS_DEBUG")
+            .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
+    })
+}
+
+pub type RawDirHandle = HANDLE;
+
+/// Anchored directory handle held across a directory batch to avoid per-file `dir_cache` mutex lookups.
+pub struct AnchoredDir {
+    _owned: Option<std::sync::Arc<DirHandle>>,
+    raw: HANDLE,
+}
+
+impl AnchoredDir {
+    #[inline]
+    pub fn raw(&self) -> RawDirHandle {
+        self.raw
+    }
+}
 
 const STATUS_OBJ_COLLISION: NTSTATUS = STATUS_OBJECT_NAME_COLLISION;
 const STATUS_OBJ_EXISTS: NTSTATUS = STATUS_OBJECT_NAME_EXISTS;
@@ -77,6 +101,29 @@ pub struct DestFs {
     archive_id: FileId,
     cache_cap: usize,
     dir_cache: Mutex<HashMap<u32, std::sync::Arc<DirHandle>>>,
+    dbg_files: AtomicU64,
+    dbg_create_ns: AtomicU64,
+    dbg_write_ns: AtomicU64,
+    dbg_mtime_ns: AtomicU64,
+    dbg_close_ns: AtomicU64,
+}
+
+impl Drop for DestFs {
+    fn drop(&mut self) {
+        if fs_debug_enabled() {
+            let files = self.dbg_files.load(Ordering::Relaxed);
+            if files > 0 {
+                eprintln!(
+                    "win_fs: files={} create_cpu_ms={:.1} write_cpu_ms={:.1} mtime_cpu_ms={:.1} close_cpu_ms={:.1}",
+                    files,
+                    self.dbg_create_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                    self.dbg_write_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                    self.dbg_mtime_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                    self.dbg_close_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                );
+            }
+        }
+    }
 }
 
 unsafe impl Send for DestFs {}
@@ -127,6 +174,11 @@ impl DestFs {
             archive_id,
             cache_cap: max_cache_cap.clamp(1, DEFAULT_DIR_CACHE_CAP),
             dir_cache: Mutex::new(HashMap::new()),
+            dbg_files: AtomicU64::new(0),
+            dbg_create_ns: AtomicU64::new(0),
+            dbg_write_ns: AtomicU64::new(0),
+            dbg_mtime_ns: AtomicU64::new(0),
+            dbg_close_ns: AtomicU64::new(0),
         })
     }
 
@@ -316,6 +368,22 @@ impl DestFs {
         self.archive_id
     }
 
+    pub fn open_dir_ref(&self, dirs: &[DirNode], dir_id: u32) -> Result<AnchoredDir> {
+        if dir_id == 0 {
+            Ok(AnchoredDir {
+                _owned: None,
+                raw: self.root.0,
+            })
+        } else {
+            let h = self.get_dir_handle(dirs, dir_id)?;
+            let raw = h.0;
+            Ok(AnchoredDir {
+                _owned: Some(h),
+                raw,
+            })
+        }
+    }
+
     /// Create or safely overwrite a file relative to the anchored parent directory handle.
     /// Calls `write_fn` with an open handle; commits atomically according to `docs/plan.md` §3.5.
     #[allow(clippy::too_many_arguments)]
@@ -332,13 +400,37 @@ impl DestFs {
         entry_display: &str,
         write_fn: impl FnOnce(&mut FileGuard) -> Result<()>,
     ) -> Result<()> {
-        let dir_arc = if dir_id == 0 {
-            None
-        } else {
-            Some(self.get_dir_handle(dirs, dir_id)?)
-        };
-        let dir_h = dir_arc.as_ref().map_or(self.root.0, |h| h.0);
+        let dir_ref = self.open_dir_ref(dirs, dir_id)?;
+        self.write_entry_file_in_dir(
+            dir_ref.raw(),
+            file_name,
+            expected_size,
+            meta,
+            overwrite,
+            restore_times,
+            open_gate,
+            entry_display,
+            write_fn,
+        )
+    }
 
+    /// Same as `write_entry_file`, using an already-anchored parent directory handle held
+    /// across a directory batch (eliminates per-file `dir_cache` mutex lookups).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_entry_file_in_dir(
+        &self,
+        dir_h: RawDirHandle,
+        file_name: &str,
+        expected_size: u64,
+        meta: FileMeta,
+        overwrite: bool,
+        restore_times: bool,
+        open_gate: Option<&DirOpenGate>,
+        entry_display: &str,
+        write_fn: impl FnOnce(&mut FileGuard) -> Result<()>,
+    ) -> Result<()> {
+        let dbg = fs_debug_enabled();
+        let t_create = dbg.then(Instant::now);
         let create_res = {
             let _permit = open_gate.map(|g| g.acquire());
             if expected_size >= POSITIONED_MIN_BYTES {
@@ -347,17 +439,37 @@ impl DestFs {
                 nt_create_exclusive(dir_h, file_name)
             }
         };
+        if let Some(t) = t_create {
+            self.dbg_create_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         match create_res {
             Ok(h) => {
                 let mut guard = FileGuard::new(dir_h, file_name.to_owned(), h);
                 if expected_size >= PREALLOC_MIN_BYTES {
                     let _ = set_allocation_only(guard.handle(), expected_size);
                 }
+                let t_write = dbg.then(Instant::now);
                 write_fn(&mut guard)?;
-                if restore_times && let Some(mtime) = meta.mtime {
-                    set_handle_mtime(guard.handle(), mtime, entry_display)?;
+                if let Some(t) = t_write {
+                    self.dbg_write_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
+                if restore_times && let Some(mtime) = meta.mtime {
+                    let t_mtime = dbg.then(Instant::now);
+                    set_handle_mtime(guard.handle(), mtime, entry_display)?;
+                    if let Some(t) = t_mtime {
+                        self.dbg_mtime_ns
+                            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                }
+                let t_close = dbg.then(Instant::now);
                 guard.close_checked(entry_display)?;
+                if let Some(t) = t_close {
+                    self.dbg_close_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    self.dbg_files.fetch_add(1, Ordering::Relaxed);
+                }
                 guard.commit();
                 Ok(())
             }

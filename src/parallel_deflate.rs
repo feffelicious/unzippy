@@ -1254,35 +1254,44 @@ fn resolve_u16_lut(src: &[u16], dst: &mut [u8], lut: &[u8; 65536]) {
     }
 }
 
-/// Resolve `src` directly into `out`'s uninitialized spare capacity using packed 8-byte writes
-/// (zero-fill eliminated, 1 store per 8 resolved bytes).
-fn resolve_u16_lut_into_vec(src: &[u16], out: &mut Vec<u8>, lut: &[u8; 65536]) {
+/// Resolve `src` directly into `out`'s uninitialized spare capacity in L1-hot 32 KiB tiles
+/// using packed 8-byte stores, fusing CRC-32 on each tile while it is still resident in L1d
+/// (eliminates zero-fill AND the second 4 MiB L3/DRAM read pass in extract mode).
+fn resolve_u16_lut_into_vec_crc(src: &[u16], out: &mut Vec<u8>, lut: &[u8; 65536]) -> u32 {
     let plen = src.len();
     out.clear();
     out.reserve(plen);
     let spare = &mut out.spare_capacity_mut()[..plen];
-    let (s_chunks, s_rem) = src.as_chunks::<8>();
-    let (d_chunks, d_rem) = spare.as_chunks_mut::<8>();
-    for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
-        let word = u64::from_ne_bytes([
-            lut[sc[0] as usize],
-            lut[sc[1] as usize],
-            lut[sc[2] as usize],
-            lut[sc[3] as usize],
-            lut[sc[4] as usize],
-            lut[sc[5] as usize],
-            lut[sc[6] as usize],
-            lut[sc[7] as usize],
-        ]);
-        // SAFETY: `dc` is 8 contiguous `MaybeUninit<u8>` bytes; unaligned 8-byte write initializes all 8.
-        unsafe {
-            std::ptr::write_unaligned(dc.as_mut_ptr() as *mut u64, word);
+    let mut crc = 0u32;
+    for (s_tile, d_tile) in src.chunks(32 * 1024).zip(spare.chunks_mut(32 * 1024)) {
+        let (s_chunks, s_rem) = s_tile.as_chunks::<8>();
+        let (d_chunks, d_rem) = d_tile.as_chunks_mut::<8>();
+        for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+            let word = u64::from_ne_bytes([
+                lut[sc[0] as usize],
+                lut[sc[1] as usize],
+                lut[sc[2] as usize],
+                lut[sc[3] as usize],
+                lut[sc[4] as usize],
+                lut[sc[5] as usize],
+                lut[sc[6] as usize],
+                lut[sc[7] as usize],
+            ]);
+            // SAFETY: `dc` is 8 contiguous `MaybeUninit<u8>` bytes; unaligned 8-byte write initializes all 8.
+            unsafe {
+                std::ptr::write_unaligned(dc.as_mut_ptr() as *mut u64, word);
+            }
         }
-    }
-    for (&s, d) in s_rem.iter().zip(d_rem.iter_mut()) {
-        d.write(lut[s as usize]);
+        for (&s, d) in s_rem.iter().zip(d_rem.iter_mut()) {
+            d.write(lut[s as usize]);
+        }
+        // SAFETY: Every byte in `d_tile` has just been initialized above.
+        let init_tile =
+            unsafe { std::slice::from_raw_parts(d_tile.as_ptr() as *const u8, d_tile.len()) };
+        crc = crc32_update(crc, init_tile);
     }
     unsafe { out.set_len(plen) };
+    crc
 }
 
 /// L1-resident 32 KiB tiled resolve + CRC-32 for `-t` mode (zero heap write traffic).
@@ -2869,12 +2878,11 @@ where
                                             slot.out_offset = 0;
                                             slot.out_len = plen;
                                         } else {
-                                            resolve_u16_lut_into_vec(
+                                            slot.prefix_crc = resolve_u16_lut_into_vec_crc(
                                                 &slot.prefix,
                                                 &mut slot.out,
                                                 lut,
                                             );
-                                            slot.prefix_crc = crc32_whole(&slot.out);
                                             slot.out_offset = 0;
                                             slot.out_len = plen;
                                         }
@@ -4258,8 +4266,9 @@ mod tests {
         }
 
         let mut resolved = Vec::new();
-        resolve_u16_lut_into_vec(&prefix, &mut resolved, lut);
+        let resolved_crc = resolve_u16_lut_into_vec_crc(&prefix, &mut resolved, lut);
         assert_eq!(resolved, expected);
+        assert_eq!(resolved_crc, expected_crc);
         assert_eq!(crc32_whole(&resolved), expected_crc);
         assert_eq!(resolve_u16_lut_crc_tiled(&prefix, lut), expected_crc);
     }
