@@ -1558,7 +1558,7 @@ fn m42_seek_index_round_trip_and_tamper_resistance() {
     tampered_dict.save_atomic(&tamper_dict_path).unwrap();
 
     let o_tdict = ExtractOptions {
-        seek_index: Some(tamper_dict_path),
+        seek_index: Some(tamper_dict_path.clone()),
         ..base_opts.clone()
     };
     let d_tdict = td.join("out_tdict");
@@ -1568,15 +1568,23 @@ fn m42_seek_index_round_trip_and_tamper_resistance() {
         "1-bit dictionary tamper must trigger hint rejection"
     );
     assert_eq!(fs::read(d_tdict.join("real_huge.txt")).unwrap(), data);
+    // Wave 0.2b: rejected sidecar was replaced with freshly verified splits -> next run succeeds cleanly!
+    let d_tdict2 = td.join("out_tdict2");
+    let st_td2 = run(&z, &d_tdict2, &o_tdict, Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(
+        !st_td2.seek_hint_rejected && st_td2.seek_hint_chunks_verified >= 1,
+        "replaced sidecar should verify cleanly on subsequent run: {st_td2:?}"
+    );
+    assert_eq!(fs::read(d_tdict2.join("real_huge.txt")).unwrap(), data);
 
-    // 4. Adversarial Tamper B: shift split 0 bit offset -> MUST detect, reject, and recover!
+    // 4. Adversarial Tamper B: shift split 0 bit offset -> MUST detect, reject, recover, and replace!
     let mut tampered_off = loaded.clone();
     tampered_off.entries[0].splits[0].start_bit += 7;
     let tamper_off_path = td.join("tamper_off.uzpx");
     tampered_off.save_atomic(&tamper_off_path).unwrap();
 
     let o_toff = ExtractOptions {
-        seek_index: Some(tamper_off_path),
+        seek_index: Some(tamper_off_path.clone()),
         ..base_opts.clone()
     };
     let d_toff = td.join("out_toff");
@@ -1586,8 +1594,15 @@ fn m42_seek_index_round_trip_and_tamper_resistance() {
         "shifted split bit offset must trigger hint rejection"
     );
     assert_eq!(fs::read(d_toff.join("real_huge.txt")).unwrap(), data);
+    let d_toff2 = td.join("out_toff2");
+    let st_to2 = run(&z, &d_toff2, &o_toff, Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(
+        !st_to2.seek_hint_rejected && st_to2.seek_hint_chunks_verified >= 1,
+        "replaced sidecar after offset tamper should verify cleanly: {st_to2:?}"
+    );
+    assert_eq!(fs::read(d_toff2.join("real_huge.txt")).unwrap(), data);
 
-    // 5. Corrupt garbage sidecar is ignored safely and replaced with valid verified index.
+    // 5. Wave 0.3 (O40): Non-sidecar file is preserved byte-for-byte (never overwritten), exit 0.
     let corrupt_path = td.join("corrupt.uzpx");
     fs::write(&corrupt_path, b"NOT_A_VALID_SEEK_INDEX").unwrap();
     let o_corrupt = ExtractOptions {
@@ -1597,7 +1612,11 @@ fn m42_seek_index_round_trip_and_tamper_resistance() {
     let d_corrupt = td.join("out_corrupt");
     run(&z, &d_corrupt, &o_corrupt, Arc::new(AtomicBool::new(false))).unwrap();
     assert_eq!(fs::read(d_corrupt.join("real_huge.txt")).unwrap(), data);
-    assert_eq!(SeekIndexStore::load_untrusted(&corrupt_path).entries.len(), 1);
+    assert_eq!(
+        fs::read(&corrupt_path).unwrap(),
+        b"NOT_A_VALID_SEEK_INDEX",
+        "unrecognized non-sidecar file must be preserved byte-for-byte"
+    );
 
     // 6. Bad archive CRC must STILL fail (exit 1) even when a sidecar file is passed.
     let mut bad_spec = spec;
@@ -1608,6 +1627,258 @@ fn m42_seek_index_round_trip_and_tamper_resistance() {
     let err = run(&z_bad, &d_bad, &base_opts, Arc::new(AtomicBool::new(false))).unwrap_err();
     assert_eq!(err.code, ExitCode::Runtime);
     assert!(!d_bad.join("real_huge.txt").exists());
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn wave03_seek_index_safety_exclusion_and_preservation() {
+    let td = temp_dir("wave03_seek_safety");
+
+    // Archive with a large Deflate entry plus a valid 16-byte empty UZPX0001 file at `cache.uzpx`
+    // and `sub/cache2.uzpx` (testing O40, O46, O47, O48).
+    let mut huge_data = Vec::with_capacity(8 * 1024 * 1024);
+    let mut rng = 0x55AA_1234_9988_7766u64;
+    for i in 0..(8 * 1024 * 1024) {
+        if i % 5 == 0 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            huge_data.push((rng >> 56) as u8);
+        } else {
+            huge_data.push(((i * 19 + (i >> 8)) % 241) as u8);
+        }
+    }
+    let valid_empty_uzpx = b"UZPX0001\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+    let huge_comp = deflate_raw(&huge_data);
+    let make_entry = |name: &'static [u8], method: u16, comp: Vec<u8>, raw: &[u8]| ZipEntrySpec {
+        name,
+        flags: 0x0800,
+        method,
+        crc: crc32(raw),
+        comp,
+        uncomp_size: raw.len() as u64,
+        lfh_extra: Vec::new(),
+        cd_extra: Vec::new(),
+        creator_os: 3,
+        ext_attrs: 0o100644 << 16,
+        disk_start: 0,
+        lfh_sig: 0x0403_4B50,
+        cd_sig: 0x0201_4B50,
+        lfh_method_override: None,
+        lfh_flags_override: None,
+    };
+    let z = td.join("archive.zip");
+    let archive_bytes = build_zip(
+        &[
+            make_entry(b"big.bin", 8, huge_comp, &huge_data),
+            make_entry(b"cache.uzpx", 0, valid_empty_uzpx.clone(), &valid_empty_uzpx),
+            make_entry(b"sub/cache2.uzpx", 0, valid_empty_uzpx.clone(), &valid_empty_uzpx),
+        ],
+        b"",
+    );
+    fs::write(&z, &archive_bytes).unwrap();
+
+    let base_opts = ExtractOptions {
+        threads: Some(4),
+        max_mem: 128 * 1024 * 1024,
+        whole_buffer_cap: 0,
+        parallel_deflate: true,
+        parallel_deflate_min_comp: 512 * 1024,
+        progress: unzippy::extract::ProgressMode::Never,
+        ..ExtractOptions::default()
+    };
+
+    // 1. O40: Passing the input archive itself as `--seek-index` MUST fail with ExitCode::Usage
+    //    and leave the archive completely intact byte-for-byte.
+    let err_self = run(
+        &z,
+        &td.join("out_self"),
+        &ExtractOptions {
+            verify_only: true,
+            seek_index: Some(z.clone()),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert_eq!(err_self.code, ExitCode::Usage);
+    assert_eq!(fs::read(&z).unwrap(), archive_bytes);
+
+    // 2. O47: Extracting when `--seek-index` collides with a planned output file (even containing
+    //    valid `UZPX0001` bytes) MUST be refused before any write (both fresh and `-f` overwrite).
+    let out_fresh = td.join("out_fresh");
+    let err_fresh = run(
+        &z,
+        &out_fresh,
+        &ExtractOptions {
+            seek_index: Some(out_fresh.join("cache.uzpx")),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert_eq!(err_fresh.code, ExitCode::Usage);
+    assert!(!out_fresh.join("cache.uzpx").exists());
+
+    // Subdirectory + `./..` path normalization collision check.
+    let err_sub = run(
+        &z,
+        &out_fresh,
+        &ExtractOptions {
+            seek_index: Some(out_fresh.join("sub").join("..").join("sub").join("cache2.uzpx")),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert_eq!(err_sub.code, ExitCode::Usage);
+
+    // `-f` overwrite collision check: existing file MUST remain completely untouched!
+    let out_ov = td.join("out_ov");
+    fs::create_dir_all(&out_ov).unwrap();
+    let existing_payload = b"UZPX0001\x00\x00\x00\x00\x00\x00\x00\x00";
+    fs::write(out_ov.join("cache.uzpx"), existing_payload).unwrap();
+    let err_ov = run(
+        &z,
+        &out_ov,
+        &ExtractOptions {
+            overwrite: true,
+            seek_index: Some(out_ov.join("cache.uzpx")),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert_eq!(err_ov.code, ExitCode::Usage);
+    assert_eq!(fs::read(out_ov.join("cache.uzpx")).unwrap(), existing_payload);
+
+    // O48 (Unix): symlinked output folder must not slip past destination exclusion.
+    #[cfg(unix)]
+    {
+        let real_dir = td.join("real_out_sym");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = td.join("sym_out_link");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        let err_sym = run(
+            &z,
+            &sym_dir,
+            &ExtractOptions {
+                seek_index: Some(real_dir.join("cache.uzpx")),
+                ..base_opts.clone()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert_eq!(err_sym.code, ExitCode::Usage);
+        assert!(!real_dir.join("cache.uzpx").exists());
+    }
+
+    // 3. Non-conflicting cases MUST still succeed:
+    //    (a) `-t` with same path, (b) sidecar next to output folder, (c) unused name inside output
+    //    folder, (d) path whose archive entry was filtered out.
+    let sidecar_next = td.join("valid_sidecar.uzpx");
+    run(
+        &z,
+        &td.join("unused"),
+        &ExtractOptions {
+            verify_only: true,
+            seek_index: Some(sidecar_next.clone()),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let orig_sidecar_bytes = fs::read(&sidecar_next).unwrap();
+    assert!(orig_sidecar_bytes.starts_with(b"UZPX0001"));
+
+    // Filtered run matching only `big.bin` -> `out_filt/cache.uzpx` is NOT a planned output -> allowed!
+    let out_filt = td.join("out_filt");
+    run(
+        &z,
+        &out_filt,
+        &ExtractOptions {
+            patterns: vec!["big.bin".to_owned()],
+            seek_index: Some(out_filt.join("cache.uzpx")),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert!(out_filt.join("cache.uzpx").exists());
+    assert_eq!(fs::read(out_filt.join("big.bin")).unwrap(), huge_data);
+
+    // 4. O32: Repeated valid run + filtered-empty run + BudgetSkipped run all preserve sidecar byte-for-byte!
+    //    (a) Repeated valid run:
+    run(
+        &z,
+        &td.join("unused2"),
+        &ExtractOptions {
+            verify_only: true,
+            seek_index: Some(sidecar_next.clone()),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&sidecar_next).unwrap(), orig_sidecar_bytes);
+
+    //    (b) Filtered run matching no large entries:
+    run(
+        &z,
+        &td.join("out_small_only"),
+        &ExtractOptions {
+            patterns: vec!["cache.uzpx".to_owned()],
+            seek_index: Some(sidecar_next.clone()),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&sidecar_next).unwrap(), orig_sidecar_bytes);
+
+    //    (c) BudgetSkipped (existing sidecar larger than remaining `--max-index-mem`):
+    run(
+        &z,
+        &td.join("out_budget_skip"),
+        &ExtractOptions {
+            max_index_mem: 32 * 1024, // fits CD/plan, too small for valid_sidecar.uzpx
+            seek_index: Some(sidecar_next.clone()),
+            ..base_opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(&sidecar_next).unwrap(),
+        orig_sidecar_bytes,
+        "BudgetSkipped sidecar must be preserved byte-for-byte"
+    );
+
+    // 5. O40: Unrecognized files (text, empty, newer version, truncated UZPX0001) preserved byte-for-byte!
+    for (fname, content) in [
+        ("notes.txt", b"do not delete me".as_slice()),
+        ("empty.bin", b"".as_slice()),
+        ("newer.uzpx", b"UZPX0002\x00\x00\x00\x00\x00\x00\x00\x00".as_slice()),
+        ("trunc.uzpx", b"UZPX0001\x01\x00".as_slice()),
+    ] {
+        let p = td.join(fname);
+        fs::write(&p, content).unwrap();
+        run(
+            &z,
+            &td.join(format!("out_unrec_{fname}")),
+            &ExtractOptions {
+                verify_only: true,
+                seek_index: Some(p.clone()),
+                ..base_opts.clone()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            content,
+            "unrecognized file {fname} must be preserved byte-for-byte"
+        );
+    }
 
     let _ = fs::remove_dir_all(&td);
 }

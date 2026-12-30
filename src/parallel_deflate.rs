@@ -8,7 +8,7 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 use crate::codec::{LibdeflateDecoder, RawDecompressStatus, crc32_update, crc32_whole};
 use crate::error::{Result, UnzippyError};
 use crate::io::{ArchiveFile, ArchiveReader};
-use crate::seek_index::{MAX_SPLITS_PER_ENTRY, SeekSplit};
+use crate::seek_index::{MAX_SIDECAR_BYTES, MAX_SPLITS_PER_ENTRY, SeekIndexStore, SeekSplit};
 
 const WINDOW_SIZE: usize = 32 * 1024;
 const INPLACE_HEADROOM: usize = WINDOW_SIZE + 64; // 5-byte Stored dict header + 32 KiB dict + align prefix
@@ -910,6 +910,22 @@ fn ensure_fast_prefix_cap(prefix: &mut Vec<u16>, max_symbols: usize) {
     }
 }
 
+/// Exact bounded capacity growth for `prefix` in Stored / tail paths so `prefix.capacity()`
+/// never exceeds `max_symbols + 16`.
+#[inline]
+fn ensure_prefix_cap_bounded(prefix: &mut Vec<u16>, need_extra: usize, max_symbols: usize) {
+    let cur = prefix.len();
+    let need_total = cur.saturating_add(need_extra);
+    if prefix.capacity() >= need_total {
+        return;
+    }
+    let cap_limit = max_symbols.saturating_add(16);
+    let target = need_total.min(cap_limit);
+    if target > prefix.capacity() {
+        prefix.reserve_exact(target - cur);
+    }
+}
+
 /// Fast word-at-a-time (`u64` / `[u64; 2]`) LZ77 match copy into raw `prefix` buffer.
 ///
 /// # Safety
@@ -1075,9 +1091,9 @@ fn decode_chunk_markers_fast(
                     return MarkerStep::Failed;
                 };
                 if prefix.len() + bytes.len() > max_symbols {
-                    return MarkerStep::Failed;
+                    return MarkerStep::ExceededMaxOut;
                 }
-                prefix.reserve(bytes.len());
+                ensure_prefix_cap_bounded(prefix, bytes.len(), max_symbols);
                 prefix.extend(bytes.iter().map(|&b| b as u16));
             }
             1 | 2 => {
@@ -1307,8 +1323,9 @@ fn decode_chunk_markers_fast(
                     };
                     if sym < 256 {
                         if prefix.len() >= max_symbols {
-                            return MarkerStep::Failed;
+                            return MarkerStep::ExceededMaxOut;
                         }
+                        ensure_prefix_cap_bounded(prefix, 1, max_symbols);
                         prefix.push(sym);
                     } else if sym == 256 {
                         break 'block;
@@ -1333,8 +1350,9 @@ fn decode_chunk_markers_fast(
                             return MarkerStep::Failed;
                         }
                         if prefix.len() + length > max_symbols {
-                            return MarkerStep::Failed;
+                            return MarkerStep::ExceededMaxOut;
                         }
+                        ensure_prefix_cap_bounded(prefix, length, max_symbols);
                         push_match_u16(prefix, max_win_dist, distance, length);
                     } else {
                         return MarkerStep::Failed;
@@ -1508,7 +1526,9 @@ fn resolve_u16_lut_into_vec_crc(
 ) -> u32 {
     let plen = src.len();
     out.clear();
-    out.reserve(plen);
+    if out.capacity() < plen {
+        out.reserve_exact(plen);
+    }
     let spare = &mut out.spare_capacity_mut()[..plen];
     let mut crc = 0u32;
     if !has_markers {
@@ -1600,6 +1620,7 @@ enum MarkerStep {
         saw_bfinal: bool,
         end_bit: usize,
     },
+    ExceededMaxOut,
     Failed,
 }
 
@@ -2611,6 +2632,323 @@ fn stream_sequential_to_eof(
     }
 }
 
+const SINGLE_CHUNK_STREAM_BUF: usize = 256 * 1024;
+const OUT_SLACK_BYTES: usize = WINDOW_SIZE + SENTINEL.len();
+
+enum SingleChunkOutcome {
+    Ok {
+        saw_bfinal: bool,
+        bytes: u64,
+        crc: u32,
+    },
+    BadBoundary,
+    OutputLimitExceeded,
+    Cancelled,
+    IoErr(UnzippyError),
+}
+
+/// Bounded-memory (`~512 KiB`) streaming decode of one exact DEFLATE bit interval
+/// `[start_bit .. end_bit)` using `zlib_rs::Inflate` primed with `tail_window[..*tail_len]`.
+/// When `!is_last`, appends `build_sentinel_tail` and requires exact `SENTINEL` verification
+/// and exact input byte consumption so false splits / tampered hints return `BadBoundary`.
+#[allow(clippy::too_many_arguments)]
+fn stream_single_chunk_range(
+    reader: &ArchiveReader,
+    data_offset: u64,
+    comp_size: u64,
+    start_bit: usize,
+    end_bit: usize,
+    is_last: bool,
+    tail_window: &mut [u8; WINDOW_SIZE],
+    tail_len: &mut usize,
+    max_output_bytes: u64,
+    entry_name: &str,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+) -> SingleChunkOutcome {
+    if end_bit <= start_bit || (end_bit >> 3) > comp_size as usize {
+        return SingleChunkOutcome::BadBoundary;
+    }
+    let start_byte = (start_bit >> 3) as u64;
+    let start_b = (start_bit & 7) as u8;
+    let end_byte = (end_bit >> 3) as u64;
+    let end_b = (end_bit & 7) as u8;
+    if !is_last && start_byte >= end_byte {
+        return SingleChunkOutcome::BadBoundary;
+    }
+
+    let mut inf = Inflate::new(false, 15);
+    if *tail_len > 0 && inf.set_dictionary(&tail_window[..*tail_len]).is_err() {
+        return SingleChunkOutcome::BadBoundary;
+    }
+
+    let mut out_buf = vec![0u8; SINGLE_CHUNK_STREAM_BUF];
+    let mut in_buf = vec![0u8; SINGLE_CHUNK_STREAM_BUF];
+    let mut expected_in = 0u64;
+    let mut saw_end = false;
+    let mut emitted_bytes = 0u64;
+    let mut chunk_crc = 0u32;
+
+    // For non-final chunks, hold back the trailing 4 bytes so `SENTINEL` is never emitted.
+    let mut hold = [0u8; SENTINEL.len()];
+    let mut hold_len = 0usize;
+
+    let mut emit_verified = |slice: &[u8]| -> std::result::Result<(), SingleChunkOutcome> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let Some(next) = emitted_bytes.checked_add(slice.len() as u64) else {
+            return Err(SingleChunkOutcome::OutputLimitExceeded);
+        };
+        if next > max_output_bytes {
+            return Err(SingleChunkOutcome::OutputLimitExceeded);
+        }
+        emitted_bytes = next;
+        chunk_crc = crc32_update(chunk_crc, slice);
+        update_tail_window(tail_window, tail_len, slice);
+        if let Err(e) = on_chunk(slice) {
+            return Err(SingleChunkOutcome::IoErr(e));
+        }
+        Ok(())
+    };
+
+    let mut handle_produced = |slice: &[u8]| -> std::result::Result<(), SingleChunkOutcome> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        if is_last {
+            return emit_verified(slice);
+        }
+        let s_len = SENTINEL.len();
+        if slice.len() >= s_len {
+            if hold_len > 0 {
+                emit_verified(&hold[..hold_len])?;
+            }
+            let emit_len = slice.len() - s_len;
+            if emit_len > 0 {
+                emit_verified(&slice[..emit_len])?;
+            }
+            hold.copy_from_slice(&slice[emit_len..]);
+            hold_len = s_len;
+        } else {
+            let total = hold_len + slice.len();
+            if total <= s_len {
+                hold[hold_len..total].copy_from_slice(slice);
+                hold_len = total;
+            } else {
+                let flush_n = total - s_len;
+                emit_verified(&hold[..flush_n])?;
+                let keep = hold_len - flush_n;
+                hold.copy_within(flush_n..hold_len, 0);
+                hold[keep..keep + slice.len()].copy_from_slice(slice);
+                hold_len = s_len;
+            }
+        }
+        Ok(())
+    };
+
+    let feed = |inf: &mut Inflate,
+                slice: &[u8],
+                flush: InflateFlush,
+                out_buf: &mut [u8],
+                handle: &mut dyn FnMut(&[u8]) -> std::result::Result<(), SingleChunkOutcome>,
+                expected_in: &mut u64|
+     -> std::result::Result<bool, SingleChunkOutcome> {
+        *expected_in += slice.len() as u64;
+        let mut off = 0usize;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(SingleChunkOutcome::Cancelled);
+            }
+            let before_in = inf.total_in();
+            let before_out = inf.total_out();
+            let st = match inf.decompress(&slice[off..], out_buf, flush) {
+                Ok(st) => st,
+                Err(_) => return Err(SingleChunkOutcome::BadBoundary),
+            };
+            let consumed = (inf.total_in() - before_in) as usize;
+            let produced = (inf.total_out() - before_out) as usize;
+            off += consumed;
+            if produced > 0 {
+                handle(&out_buf[..produced])?;
+            }
+            match st {
+                Status::StreamEnd => return Ok(true),
+                Status::Ok => {
+                    if matches!(flush, InflateFlush::NoFlush) && off == slice.len() {
+                        return Ok(false);
+                    }
+                    if consumed == 0 && produced == 0 && off == slice.len() {
+                        return Err(SingleChunkOutcome::BadBoundary);
+                    }
+                }
+                Status::BufError => {
+                    if matches!(flush, InflateFlush::NoFlush) && off == slice.len() {
+                        return Ok(false);
+                    }
+                    if consumed == 0 && produced == 0 {
+                        return Err(SingleChunkOutcome::BadBoundary);
+                    }
+                }
+            }
+        }
+    };
+
+    let mid_start = if start_b > 0 {
+        let mut b = [0u8; 1];
+        if let Err(e) = reader.read_exact_at(data_offset + start_byte, &mut b) {
+            return SingleChunkOutcome::IoErr(UnzippyError::runtime_entry(
+                entry_name,
+                format!("read failed: {e}"),
+            ));
+        }
+        let (align, align_len) = build_align_prefix(start_b, b[0]);
+        match feed(
+            &mut inf,
+            &align[..align_len],
+            InflateFlush::NoFlush,
+            &mut out_buf,
+            &mut handle_produced,
+            &mut expected_in,
+        ) {
+            Ok(true) => return SingleChunkOutcome::BadBoundary,
+            Ok(false) => start_byte + 1,
+            Err(e) => return e,
+        }
+    } else {
+        start_byte
+    };
+
+    let mid_end = if is_last { comp_size } else { end_byte };
+    let mut cur = mid_start;
+    while cur < mid_end {
+        let want = (in_buf.len() as u64).min(mid_end - cur) as usize;
+        if let Err(e) = reader.read_exact_at(data_offset + cur, &mut in_buf[..want]) {
+            return SingleChunkOutcome::IoErr(UnzippyError::runtime_entry(
+                entry_name,
+                format!("read failed: {e}"),
+            ));
+        }
+        cur += want as u64;
+        let flush = if is_last && cur == mid_end {
+            InflateFlush::Finish
+        } else {
+            InflateFlush::NoFlush
+        };
+        match feed(
+            &mut inf,
+            &in_buf[..want],
+            flush,
+            &mut out_buf,
+            &mut handle_produced,
+            &mut expected_in,
+        ) {
+            Ok(true) => {
+                saw_end = true;
+                break;
+            }
+            Ok(false) => {}
+            Err(e) => return e,
+        }
+    }
+
+    if !is_last {
+        if saw_end {
+            // Unexpected BFINAL before end_bit on a non-last chunk.
+            return SingleChunkOutcome::BadBoundary;
+        }
+        let last_partial = if end_b > 0 {
+            let mut b = [0u8; 1];
+            if let Err(e) = reader.read_exact_at(data_offset + end_byte, &mut b) {
+                return SingleChunkOutcome::IoErr(UnzippyError::runtime_entry(
+                    entry_name,
+                    format!("read failed: {e}"),
+                ));
+            }
+            b[0]
+        } else {
+            0
+        };
+        let (tail_bytes, tail_b_len) = build_sentinel_tail(last_partial, end_b);
+        match feed(
+            &mut inf,
+            &tail_bytes[..tail_b_len],
+            InflateFlush::Finish,
+            &mut out_buf,
+            &mut handle_produced,
+            &mut expected_in,
+        ) {
+            Ok(true) => saw_end = true,
+            Ok(false) => return SingleChunkOutcome::BadBoundary,
+            Err(e) => return e,
+        }
+        if !saw_end
+            || inf.total_in() != expected_in
+            || hold_len != SENTINEL.len()
+            || hold != SENTINEL
+        {
+            return SingleChunkOutcome::BadBoundary;
+        }
+        SingleChunkOutcome::Ok {
+            saw_bfinal: false,
+            bytes: emitted_bytes,
+            crc: chunk_crc,
+        }
+    } else {
+        if !saw_end || inf.total_in() != expected_in {
+            return SingleChunkOutcome::BadBoundary;
+        }
+        SingleChunkOutcome::Ok {
+            saw_bfinal: true,
+            bytes: emitted_bytes,
+            crc: chunk_crc,
+        }
+    }
+}
+
+/// Push one verified split into `recorded_splits` while enforcing both `max_record_bytes`
+/// (live + encoded budget) and `MAX_SIDECAR_BYTES`, thinning in place if needed.
+fn push_recorded_split_bounded(
+    recorded_splits: &mut Vec<SeekSplit>,
+    recorded_live_bytes: &mut usize,
+    start_bit: u64,
+    tail: &[u8],
+    max_record_bytes: usize,
+) {
+    if max_record_bytes == 0 {
+        return;
+    }
+    if recorded_splits
+        .last()
+        .is_some_and(|prev| prev.start_bit >= start_bit)
+    {
+        return;
+    }
+    // Cap encoded splits comfortably below MAX_SIDECAR_BYTES (leave header/name headroom).
+    let hard_cap = max_record_bytes.min(MAX_SIDECAR_BYTES.saturating_sub(64 * 1024));
+    let entry_cost = tail.len().saturating_add(std::mem::size_of::<SeekSplit>() + 10);
+    if entry_cost > hard_cap {
+        return;
+    }
+    while recorded_splits.len() >= MAX_SPLITS_PER_ENTRY
+        || recorded_live_bytes.saturating_add(entry_cost) > hard_cap
+    {
+        if recorded_splits.len() <= 1 {
+            return;
+        }
+        SeekIndexStore::thin_splits_halve(recorded_splits);
+        *recorded_live_bytes = recorded_splits
+            .iter()
+            .map(|s| s.tail.len().saturating_add(std::mem::size_of::<SeekSplit>() + 10))
+            .sum();
+    }
+    recorded_splits.push(SeekSplit {
+        start_bit,
+        tail: tail.to_vec(),
+    });
+    *recorded_live_bytes = recorded_live_bytes.saturating_add(entry_cost);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_target_split(
     reader: &ArchiveReader,
@@ -2729,6 +3067,8 @@ struct Sched {
     recovery_at: Option<usize>,
     bfinal_at_k: Option<usize>,
     hints_active: bool,
+    active_decode_workers: usize,
+    active_worker_limit: usize,
     stop_after_tail: bool,
     done: bool,
     aborted: bool,
@@ -2803,108 +3143,490 @@ enum WorkerJob {
 /// speculative direct cascade, Stored-start bypass (M2.2), opt-in verified seek-index hints
 /// (M4.2), fast `u32` Huffman tables, 64 KiB branchless LUT resolve, parallel CRC-32, and
 const MAX_RING_SLOTS: usize = 32;
+const WORKER_FIXED_HINT_BYTES: usize = 80 * 1024;
+const WORKER_FIXED_UNHINT_BYTES: usize = SCAN_WINDOW_BYTES as usize + LUT_LEN + WINDOW_SIZE + 48 * 1024;
+const SLOT_FIXED_HINT_BYTES: usize = 64 * 1024;
+const SLOT_FIXED_UNHINT_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DeflateRingPlan {
+struct DeflateJointPlan {
     wave_workers: usize,
     ring_size: usize,
     writer_queue_cap: usize,
     max_chunk_out_bytes: usize,
+    max_comp_read: usize,
+    chunk_comp_bytes: u64,
+    overflow_reserve_bytes: usize,
+    budgeted_total_bytes: usize,
 }
 
-fn compute_deflate_ring_plan(
-    workers: usize,
-    num_chunks_est: usize,
-    shared_pool_cap: usize,
+/// Exact worst-case live retained capacity inside `decode_deflate_parallel` across ALL buffers
+/// (compressed input buffers, `work_out`, `slot.prefix`, `slot.out` + `slot.body` capped jointly,
+/// recycled writer-queue `(out, body)` pairs, dictionary/sentinel slack, scan windows, LUTs,
+/// slot metadata, and the coordinator overflow reserve).
+#[allow(clippy::too_many_arguments)]
+fn deflate_joint_budget_bytes(
+    wave_workers: usize,
+    ring_size: usize,
+    writer_queue_cap: usize,
+    max_chunk_out_bytes: usize,
+    max_comp_read: usize,
+    overflow_reserve_bytes: usize,
     skip_write: bool,
     has_hints: bool,
-    high_ratio_verify: bool,
-) -> DeflateRingPlan {
-    let num_chunks = num_chunks_est.max(1);
-    let max_ring = MAX_RING_SLOTS.min(num_chunks);
-    let mut wave_workers = workers.clamp(1, max_ring);
-
-    let (ring_size, writer_queue_cap, max_chunk_out_bytes) = if skip_write {
-        if has_hints {
-            // Hinted `-t` runs direct `libdeflate` into thread-local `work_out` only (zero
-            // `slot.prefix` or `slot.out` allocation), staying strictly within `shared_pool_cap`.
-            let min_ring = (wave_workers + 4).min(max_ring);
-            let ring = (wave_workers * 2).clamp(min_ring, max_ring);
-            let mut cap =
-                (shared_pool_cap / (wave_workers + 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
-            while cap < 2 * 1024 * 1024 && wave_workers > 2 {
-                wave_workers = (wave_workers / 2).max(2);
-                cap = (shared_pool_cap / (wave_workers + 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
-            }
-            (ring, 0usize, cap)
-        } else {
-            let mut ring = if high_ratio_verify {
-                // M2.3: Keep ring equal to wave_workers on high-ratio `-t` so granted_cap
-                // rises from 7.81 MiB to 10.42 MiB (500 MiB / 48), covering 34.35x streams.
-                wave_workers.min(max_ring)
-            } else {
-                let min_ring = (wave_workers + 4).min(max_ring);
-                (wave_workers * 2).clamp(min_ring, max_ring)
-            };
-            while ring > wave_workers
-                && shared_pool_cap / (ring * 2 + wave_workers) < 7 * 1024 * 1024
-            {
-                ring = (ring.saturating_sub(4)).max(wave_workers);
-            }
-            let mut cap =
-                (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
-            while cap < 2 * 1024 * 1024 && wave_workers > 2 {
-                wave_workers = (wave_workers / 2).max(2);
-                ring = ring.min(wave_workers);
-                cap = (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
-            }
-            (ring, 0usize, cap)
-        }
-    } else if has_hints {
-        // Hinted extract never allocates `slot.prefix` (`Vec<u16>`), only `slot.out` + writer queue.
-        let mut wq = wave_workers.clamp(2, 6);
-        let min_ring = (wave_workers + 2).min(max_ring);
-        let mut ring = (wave_workers * 2).clamp(min_ring, max_ring);
-        let mut denom = ring + wave_workers + wq;
-        while ring > wave_workers && shared_pool_cap / denom < 8 * 1024 * 1024 {
-            ring = (ring.saturating_sub(4)).max(wave_workers);
-            denom = ring + wave_workers + wq;
-        }
-        let mut cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
-        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
-            wave_workers = (wave_workers / 2).max(2);
-            ring = ring.min(wave_workers);
-            wq = wave_workers.clamp(2, 4);
-            denom = ring + wave_workers + wq;
-            cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
-        }
-        (ring, wq, cap)
+) -> usize {
+    let comp_buf_cap = max_comp_read
+        .saturating_add(INPLACE_HEADROOM)
+        .saturating_add(INPLACE_TAILROOM);
+    let out_single = max_chunk_out_bytes.saturating_add(OUT_SLACK_BYTES);
+    let out_pair = max_chunk_out_bytes.saturating_add(OUT_SLACK_BYTES.saturating_mul(2));
+    let prefix_bytes = max_chunk_out_bytes
+        .saturating_add(16)
+        .saturating_mul(std::mem::size_of::<u16>());
+    let reserve_total = if overflow_reserve_bytes > 0 {
+        overflow_reserve_bytes
+            .saturating_add(OUT_SLACK_BYTES)
+            .saturating_add(comp_buf_cap)
     } else {
-        let mut wq = wave_workers.clamp(2, 6);
-        let min_ring = (wave_workers + 2).min(max_ring);
-        let mut ring = (wave_workers * 2).clamp(min_ring, max_ring);
-        let mut denom = ring * 2 + wave_workers + wq * 2;
-        while ring > wave_workers && shared_pool_cap / denom < 6 * 1024 * 1024 {
-            ring = (ring.saturating_sub(4)).max(wave_workers);
-            denom = ring * 2 + wave_workers + wq * 2;
-        }
-        let mut cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
-        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
-            wave_workers = (wave_workers / 2).max(2);
-            ring = ring.min(wave_workers);
-            wq = wave_workers.clamp(2, 4);
-            denom = ring * 2 + wave_workers + wq * 2;
-            cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
-        }
-        (ring, wq, cap)
+        0
     };
 
-    DeflateRingPlan {
+    if skip_write {
+        if has_hints {
+            wave_workers
+                .saturating_mul(comp_buf_cap + out_single + WORKER_FIXED_HINT_BYTES)
+                .saturating_add(ring_size.saturating_mul(SLOT_FIXED_HINT_BYTES))
+                .saturating_add(reserve_total)
+        } else {
+            // In `-t`, `work_out` is reused for both direct and marker-body decode.
+            wave_workers
+                .saturating_mul(comp_buf_cap + out_single + WORKER_FIXED_UNHINT_BYTES)
+                .saturating_add(ring_size.saturating_mul(prefix_bytes + SLOT_FIXED_UNHINT_BYTES))
+                .saturating_add(reserve_total)
+        }
+    } else if has_hints {
+        wave_workers
+            .saturating_mul(comp_buf_cap + WORKER_FIXED_HINT_BYTES)
+            .saturating_add(ring_size.saturating_mul(out_single + SLOT_FIXED_HINT_BYTES))
+            .saturating_add(writer_queue_cap.saturating_mul(out_single))
+            .saturating_add(reserve_total)
+    } else {
+        // Every extract slot and recycled writer-queue pair enforces `out.cap + body.cap <= out_pair`.
+        wave_workers
+            .saturating_mul(comp_buf_cap + WORKER_FIXED_UNHINT_BYTES)
+            .saturating_add(
+                ring_size.saturating_mul(prefix_bytes + out_pair + SLOT_FIXED_UNHINT_BYTES),
+            )
+            .saturating_add(writer_queue_cap.saturating_mul(out_pair))
+            .saturating_add(reserve_total)
+    }
+}
+
+/// Maximum `max_chunk_out_bytes` that keeps `deflate_joint_budget_bytes(...) <= shared_pool_cap`.
+#[allow(clippy::too_many_arguments)]
+fn max_chunk_cap_for_joint_budget(
+    shared_pool_cap: usize,
+    wave_workers: usize,
+    ring_size: usize,
+    writer_queue_cap: usize,
+    max_comp_read: usize,
+    overflow_reserve_bytes: usize,
+    skip_write: bool,
+    has_hints: bool,
+) -> usize {
+    let base = deflate_joint_budget_bytes(
         wave_workers,
         ring_size,
         writer_queue_cap,
-        max_chunk_out_bytes,
+        0,
+        max_comp_read,
+        overflow_reserve_bytes,
+        skip_write,
+        has_hints,
+    );
+    if base >= shared_pool_cap {
+        return 0;
     }
+    let avail = shared_pool_cap - base;
+    let coeff = if skip_write {
+        if has_hints {
+            wave_workers
+        } else {
+            wave_workers + ring_size * 2
+        }
+    } else if has_hints {
+        ring_size + writer_queue_cap
+    } else {
+        ring_size * 3 + writer_queue_cap
+    };
+    if coeff == 0 {
+        return 0;
+    }
+    (avail / coeff).min(MAX_CHUNK_OUT_CAP_BYTES)
+}
+
+/// Joint Wave `0.1` + `0.2` + `0.2b` + `0.3` planner:
+/// - Never panics for any `workers` / `num_chunks` (`0.1`).
+/// - Derives nominal chunk target from the actual grant and handles `MIN_CHUNK_COMP_BYTES` floor (`0.2`).
+/// - Pre-sizes active workers & compressed-read allowance for hinted runs with `~2x` headroom (`0.2b`).
+/// - Strictly enforces `budgeted_total_bytes <= shared_pool_cap` across all live buffers (`0.3`).
+#[allow(clippy::too_many_arguments)]
+fn compute_deflate_joint_plan(
+    workers: usize,
+    comp_size: u64,
+    uncomp_size: u64,
+    shared_pool_cap: usize,
+    skip_write: bool,
+    hint_splits: &[SeekSplit],
+    high_ratio_verify: bool,
+) -> Option<DeflateJointPlan> {
+    let has_hints = !hint_splits.is_empty();
+    let total_comp_bits = usize::try_from(comp_size.saturating_mul(8)).ok()?;
+
+    // Carve an overflow retry reserve when the pool has comfortable headroom (`0.2` / `0.2b`).
+    let mut overflow_reserve_bytes = if shared_pool_cap >= 96 * 1024 * 1024 {
+        MAX_CHUNK_OUT_CAP_BYTES
+    } else if shared_pool_cap >= 48 * 1024 * 1024 {
+        8 * 1024 * 1024
+    } else {
+        0
+    };
+
+    if has_hints {
+        let num_chunks = hint_splits.len() + 1;
+        let max_ring = MAX_RING_SLOTS.min(num_chunks).max(1);
+
+        // Compute hinted chunk compressed spans to size workers (`~2x` output headroom) and `max_comp_read`.
+        let mut spans: Vec<usize> = Vec::with_capacity(num_chunks);
+        let mut prev_bit = 0usize;
+        for h in hint_splits {
+            let sb = h.start_bit as usize;
+            let span = (sb >> 3).saturating_sub(prev_bit >> 3).saturating_add(1);
+            spans.push(span);
+            prev_bit = sb;
+        }
+        let last_span = (comp_size as usize)
+            .saturating_sub(prev_bit >> 3)
+            .max(1);
+        spans.push(last_span);
+        spans.sort_unstable();
+        let p75_span = spans[(spans.len().saturating_mul(3) / 4).min(spans.len() - 1)];
+        let p90_span = spans[(spans.len().saturating_mul(9) / 10).min(spans.len() - 1)];
+
+        let est_typical_uncomp = if comp_size > 0 {
+            ((p75_span as u128)
+                .saturating_mul(uncomp_size as u128)
+                / (comp_size as u128))
+                .clamp(512 * 1024, MAX_CHUNK_OUT_CAP_BYTES as u128) as usize
+        } else {
+            2 * 1024 * 1024
+        };
+        let desired_out_cap = est_typical_uncomp
+            .saturating_mul(2)
+            .clamp(2 * 1024 * 1024, MAX_CHUNK_OUT_CAP_BYTES);
+        let desired_comp_read = p90_span
+            .saturating_add(64 * 1024)
+            .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
+
+        for &reserve in &[overflow_reserve_bytes, 0usize] {
+            let mut wave_workers = workers.clamp(1, max_ring);
+            loop {
+                let comp_cap_limit = (shared_pool_cap / 4)
+                    .checked_div(wave_workers.max(1))
+                    .unwrap_or(MIN_COMP_READ_CAP_BYTES)
+                    .saturating_sub(INPLACE_HEADROOM + INPLACE_TAILROOM)
+                    .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
+                let max_comp_read = desired_comp_read.min(comp_cap_limit);
+
+                let (mut ring_size, wq) = if skip_write {
+                    let min_r = (wave_workers + 4).min(max_ring);
+                    ((wave_workers * 2).clamp(min_r, max_ring), 0usize)
+                } else {
+                    let wq = wave_workers.clamp(2, 6);
+                    let min_r = (wave_workers + 2).min(max_ring);
+                    ((wave_workers * 2).clamp(min_r, max_ring), wq)
+                };
+
+                while !skip_write
+                    && ring_size > wave_workers
+                    && max_chunk_cap_for_joint_budget(
+                        shared_pool_cap,
+                        wave_workers,
+                        ring_size,
+                        wq,
+                        max_comp_read,
+                        reserve,
+                        skip_write,
+                        true,
+                    ) < desired_out_cap
+                {
+                    ring_size = ring_size.saturating_sub(4).max(wave_workers);
+                }
+
+                let cap = max_chunk_cap_for_joint_budget(
+                    shared_pool_cap,
+                    wave_workers,
+                    ring_size,
+                    wq,
+                    max_comp_read,
+                    reserve,
+                    skip_write,
+                    true,
+                );
+                let comp_fits = max_comp_read >= p75_span.min(MAX_CHUNK_COMP_BYTES as usize);
+                if (cap >= desired_out_cap && comp_fits) || wave_workers <= 2 {
+                    if cap >= 512 * 1024 {
+                        let total = deflate_joint_budget_bytes(
+                            wave_workers,
+                            ring_size,
+                            wq,
+                            cap,
+                            max_comp_read,
+                            reserve,
+                            skip_write,
+                            true,
+                        );
+                        debug_assert!(total <= shared_pool_cap);
+                        return Some(DeflateJointPlan {
+                            wave_workers,
+                            ring_size,
+                            writer_queue_cap: wq,
+                            max_chunk_out_bytes: cap,
+                            max_comp_read,
+                            chunk_comp_bytes: p75_span.max(MIN_CHUNK_COMP_BYTES as usize) as u64,
+                            overflow_reserve_bytes: reserve,
+                            budgeted_total_bytes: total,
+                        });
+                    }
+                    break;
+                }
+                wave_workers = if wave_workers > 8 {
+                    (wave_workers - 2).max(2)
+                } else {
+                    (wave_workers - 1).max(2)
+                };
+            }
+        }
+        return None;
+    }
+
+    // Unhinted mode (`0.2` + `0.3`): derive chunk target from the actual jointly budgeted grant.
+    let initial_chunk_comp = if uncomp_size > 0 {
+        TARGET_CHUNK_UNCOMP_BYTES
+            .saturating_mul(comp_size)
+            .checked_div(uncomp_size)
+            .unwrap_or(MIN_CHUNK_COMP_BYTES)
+    } else {
+        MIN_CHUNK_COMP_BYTES
+    }
+    .clamp(MIN_CHUNK_COMP_BYTES, MAX_CHUNK_COMP_BYTES);
+
+    let mut chunk_comp_bytes = initial_chunk_comp;
+    let mut wave_workers = workers.clamp(1, MAX_RING_SLOTS);
+    let mut final_plan: Option<DeflateJointPlan> = None;
+
+    for _iter in 0..4 {
+        let num_chunks_est = (comp_size / chunk_comp_bytes) as usize;
+        if num_chunks_est < 2 {
+            return None;
+        }
+        let max_ring = MAX_RING_SLOTS.min(num_chunks_est).max(1);
+        wave_workers = wave_workers.clamp(1, max_ring);
+
+        let max_comp_read = ((chunk_comp_bytes as usize).saturating_mul(2))
+            .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
+
+        let compute_for_w = |w: usize, reserve: usize, comp_read: usize| -> (usize, usize, usize) {
+            let max_r = MAX_RING_SLOTS.min(num_chunks_est).max(1);
+            let w_clamped = w.clamp(1, max_r);
+            if skip_write {
+                let mut r = if high_ratio_verify {
+                    w_clamped
+                } else {
+                    let min_r = (w_clamped + 4).min(max_r);
+                    (w_clamped * 2).clamp(min_r, max_r)
+                };
+                while r > w_clamped
+                    && max_chunk_cap_for_joint_budget(
+                        shared_pool_cap,
+                        w_clamped,
+                        r,
+                        0,
+                        comp_read,
+                        reserve,
+                        true,
+                        false,
+                    ) < 7 * 1024 * 1024
+                {
+                    r = r.saturating_sub(4).max(w_clamped);
+                }
+                let cap = max_chunk_cap_for_joint_budget(
+                    shared_pool_cap,
+                    w_clamped,
+                    r,
+                    0,
+                    comp_read,
+                    reserve,
+                    true,
+                    false,
+                );
+                (r, 0, cap)
+            } else {
+                let wq = w_clamped.clamp(2, 6);
+                let min_r = (w_clamped + 2).min(max_r);
+                let mut r = (w_clamped * 2).clamp(min_r, max_r);
+                while r > w_clamped
+                    && max_chunk_cap_for_joint_budget(
+                        shared_pool_cap,
+                        w_clamped,
+                        r,
+                        wq,
+                        comp_read,
+                        reserve,
+                        false,
+                        false,
+                    ) < 6 * 1024 * 1024
+                {
+                    r = r.saturating_sub(4).max(w_clamped);
+                }
+                let cap = max_chunk_cap_for_joint_budget(
+                    shared_pool_cap,
+                    w_clamped,
+                    r,
+                    wq,
+                    comp_read,
+                    reserve,
+                    false,
+                    false,
+                );
+                (r, wq, cap)
+            }
+        };
+
+        let (mut ring_size, mut wq, mut cap) =
+            compute_for_w(wave_workers, overflow_reserve_bytes, max_comp_read);
+        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+            wave_workers = (wave_workers / 2).max(2);
+            let res = compute_for_w(wave_workers, overflow_reserve_bytes, max_comp_read);
+            ring_size = res.0;
+            wq = res.1;
+            cap = res.2;
+        }
+        if cap < 512 * 1024 && overflow_reserve_bytes > 0 {
+            overflow_reserve_bytes = 0;
+            let res = compute_for_w(wave_workers, 0, max_comp_read);
+            ring_size = res.0;
+            wq = res.1;
+            cap = res.2;
+        }
+        if cap < 512 * 1024 {
+            return None;
+        }
+
+        // Wave 0.2: derive effective nominal chunk target from actual grant so cap >= 2x nominal.
+        let eff_nominal_uncomp = TARGET_CHUNK_UNCOMP_BYTES
+            .min((cap as u64) / 2)
+            .max(512 * 1024);
+        let new_chunk_comp = if uncomp_size > 0 {
+            eff_nominal_uncomp
+                .saturating_mul(comp_size)
+                .checked_div(uncomp_size)
+                .unwrap_or(MIN_CHUNK_COMP_BYTES)
+        } else {
+            MIN_CHUNK_COMP_BYTES
+        }
+        .clamp(MIN_CHUNK_COMP_BYTES, MAX_CHUNK_COMP_BYTES);
+
+        // If `MIN_CHUNK_COMP_BYTES` prevents meeting `cap >= 2x expected_out`, lower ring/workers.
+        let expected_out = if comp_size > 0 {
+            ((new_chunk_comp as u128).saturating_mul(uncomp_size as u128) / (comp_size as u128))
+                as usize
+        } else {
+            0
+        };
+        if new_chunk_comp == MIN_CHUNK_COMP_BYTES && cap < expected_out.saturating_mul(2) {
+            let tight_comp_read = ((new_chunk_comp as usize).saturating_mul(2))
+                .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
+            while ring_size > wave_workers && cap < expected_out.saturating_mul(2) {
+                ring_size = ring_size.saturating_sub(4).max(wave_workers);
+                cap = max_chunk_cap_for_joint_budget(
+                    shared_pool_cap,
+                    wave_workers,
+                    ring_size,
+                    wq,
+                    tight_comp_read,
+                    overflow_reserve_bytes,
+                    skip_write,
+                    false,
+                );
+            }
+            while wave_workers > 2 && cap < expected_out.saturating_mul(2) {
+                wave_workers = (wave_workers - 1).max(2);
+                ring_size = ring_size.min(wave_workers);
+                wq = if skip_write { 0 } else { wave_workers.clamp(2, 4) };
+                cap = max_chunk_cap_for_joint_budget(
+                    shared_pool_cap,
+                    wave_workers,
+                    ring_size,
+                    wq,
+                    tight_comp_read,
+                    overflow_reserve_bytes,
+                    skip_write,
+                    false,
+                );
+            }
+            if cap < expected_out {
+                return None;
+            }
+        }
+
+        let new_comp_read = ((new_chunk_comp as usize).saturating_mul(2))
+            .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
+        let updated_cap = max_chunk_cap_for_joint_budget(
+            shared_pool_cap,
+            wave_workers,
+            ring_size,
+            wq,
+            new_comp_read,
+            overflow_reserve_bytes,
+            skip_write,
+            false,
+        );
+        if updated_cap < 512 * 1024 {
+            return None;
+        }
+        let total = deflate_joint_budget_bytes(
+            wave_workers,
+            ring_size,
+            wq,
+            updated_cap,
+            new_comp_read,
+            overflow_reserve_bytes,
+            skip_write,
+            false,
+        );
+        debug_assert!(total <= shared_pool_cap);
+        final_plan = Some(DeflateJointPlan {
+            wave_workers,
+            ring_size,
+            writer_queue_cap: wq,
+            max_chunk_out_bytes: updated_cap,
+            max_comp_read: new_comp_read,
+            chunk_comp_bytes: new_chunk_comp,
+            overflow_reserve_bytes,
+            budgeted_total_bytes: total,
+        });
+
+        // Converged when chunk_comp_bytes stabilized within 5%.
+        let diff = chunk_comp_bytes.abs_diff(new_chunk_comp);
+        chunk_comp_bytes = new_chunk_comp;
+        if diff <= (chunk_comp_bytes / 20).max(4096) {
+            break;
+        }
+    }
+
+    let _ = total_comp_bits;
+    final_plan
 }
 
 /// per-chunk overlapped writer.
@@ -2919,7 +3641,7 @@ pub fn decode_deflate_parallel<F>(
     shared_pool_cap: usize,
     skip_write: bool,
     seek_hints: Option<&[SeekSplit]>,
-    record_seek_splits: bool,
+    record_seek_max_bytes: usize,
     entry_name: &str,
     cancel: &AtomicBool,
     progress: Option<&AtomicU64>,
@@ -2957,49 +3679,46 @@ where
     };
     let has_hints = !hint_splits.is_empty();
 
-    let target_comp = if uncomp_size > 0 {
-        TARGET_CHUNK_UNCOMP_BYTES
-            .saturating_mul(comp_size)
-            .checked_div(uncomp_size)
-            .unwrap_or(MIN_CHUNK_COMP_BYTES)
-    } else {
-        MIN_CHUNK_COMP_BYTES
+    // Wave 0.1 + 0.2 + 0.2b + 0.3: Joint live-memory planning across ALL buffers.
+    let Some(DeflateJointPlan {
+        wave_workers,
+        ring_size,
+        writer_queue_cap,
+        max_chunk_out_bytes,
+        max_comp_read,
+        chunk_comp_bytes,
+        overflow_reserve_bytes,
+        budgeted_total_bytes: _,
+    }) = compute_deflate_joint_plan(
+        workers,
+        comp_size,
+        uncomp_size,
+        shared_pool_cap,
+        skip_write,
+        hint_splits,
+        high_ratio_verify,
+    )
+    else {
+        return Ok(ParallelDeflateOutcome::FallbackToSerial);
     };
-    let chunk_comp_bytes = target_comp.clamp(MIN_CHUNK_COMP_BYTES, MAX_CHUNK_COMP_BYTES);
-    let (targets, num_chunks_est) = if has_hints {
-        (Vec::new(), hint_splits.len() + 1)
+
+    let targets: Vec<u64> = if has_hints {
+        Vec::new()
     } else {
         let num_targets = (comp_size / chunk_comp_bytes) as usize;
         if num_targets < 2 {
             return Ok(ParallelDeflateOutcome::FallbackToSerial);
         }
-        let t: Vec<u64> = (1..num_targets)
+        (1..num_targets)
             .map(|i| (i as u64) * chunk_comp_bytes)
-            .collect();
-        (t, num_targets)
+            .collect()
     };
     let num_targets_total = targets.len();
     let max_scan_bytes = chunk_comp_bytes as usize;
     let min_gap_bits = 32 * 1024 * 8;
+    let max_prefix_symbols = max_chunk_out_bytes;
+    let max_out_pair_cap = max_chunk_out_bytes.saturating_add(OUT_SLACK_BYTES.saturating_mul(2));
 
-    // Budget `wave_workers`, `ring_size`, `writer_queue_cap`, and `max_chunk_out_bytes`
-    // strictly inside `shared_pool_cap`.
-    let DeflateRingPlan {
-        wave_workers,
-        ring_size,
-        writer_queue_cap,
-        max_chunk_out_bytes,
-    } = compute_deflate_ring_plan(
-        workers,
-        num_chunks_est,
-        shared_pool_cap,
-        skip_write,
-        has_hints,
-        high_ratio_verify,
-    );
-    if max_chunk_out_bytes < 512 * 1024 {
-        return Ok(ParallelDeflateOutcome::FallbackToSerial);
-    }
     if !has_hints
         && high_ratio_verify
         && !high_ratio_fits_granted_cap(comp_size, uncomp_size, max_chunk_out_bytes)
@@ -3014,12 +3733,6 @@ where
         }
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
-    let max_prefix_symbols = max_chunk_out_bytes;
-    // M1.3: Hard permit-backed cap on compressed read per worker slot (checked before resizing `comp_buf`).
-    let per_worker_comp_budget = (shared_pool_cap / 4) / wave_workers.max(1);
-    let max_comp_read = per_worker_comp_budget
-        .saturating_sub(INPLACE_HEADROOM + INPLACE_TAILROOM)
-        .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
 
     let fixed_fast = fixed_fast_tables();
 
@@ -3075,6 +3788,8 @@ where
             recovery_at: None,
             bfinal_at_k: None,
             hints_active: has_hints,
+            active_decode_workers: 0,
+            active_worker_limit: wave_workers,
             stop_after_tail: false,
             done: false,
             aborted: false,
@@ -3094,6 +3809,9 @@ where
     let mut hint_chunks_verified = 0usize;
     let mut hint_rejected = false;
     let mut recorded_splits: Vec<SeekSplit> = Vec::new();
+    let mut recorded_live_bytes = 0usize;
+    let mut overflow_retries = 0usize;
+    let mut consecutive_hint_retries = 0usize;
 
     let mut tail_window = [0u8; WINDOW_SIZE];
     let mut tail_len = 0usize;
@@ -3110,6 +3828,12 @@ where
     let mut saw_real_stream_end = false;
     let mut early_fallback = false;
     let mut outcome: Result<()> = Ok(());
+
+    // Coordinator overflow-reserve buffers (lazy-allocated on first outlier chunk, budgeted in `0.3`).
+    let mut overflow_ld: Option<LibdeflateDecoder> = None;
+    let mut overflow_tiny_scratch: Vec<u8> = Vec::new();
+    let mut overflow_comp_buf: Vec<u8> = Vec::new();
+    let mut overflow_out_buf: Vec<u8> = Vec::new();
 
     // Per-chunk streaming writer channel (`!skip_write`).
     let writer_chan_cap = writer_queue_cap.max(1);
@@ -3171,7 +3895,6 @@ where
                     vec![0u8; SCAN_WINDOW_BYTES as usize]
                 };
                 let mut work_out = Vec::new();
-                let mut work_body = Vec::new();
                 let mut local_tail = Box::new([0u8; WINDOW_SIZE]);
                 let mut lut_box = if has_hints {
                     Vec::new().into_boxed_slice()
@@ -3227,6 +3950,7 @@ where
                                     let epoch = sched.decode_gen;
                                     sched.slot_states[k % ring_size] =
                                         SlotState::Decoding { k, epoch };
+                                    sched.active_decode_workers += 1;
                                     break WorkerJob::Decode {
                                         k,
                                         epoch,
@@ -3265,6 +3989,7 @@ where
                             if !sched.stop_after_tail
                                 && sched.recovery_at.is_none()
                                 && sched.bfinal_at_k.is_none()
+                                && sched.active_decode_workers < sched.active_worker_limit
                                 && sched.next_decode_k < sched.k_commit + ring_size
                                 && sched.next_decode_k + 1 < sched.splits.len()
                                 && matches!(
@@ -3302,6 +4027,7 @@ where
                                 let epoch = sched.decode_gen;
                                 sched.slot_states[k % ring_size] =
                                     SlotState::Decoding { k, epoch };
+                                sched.active_decode_workers += 1;
                                 break WorkerJob::Decode {
                                     k,
                                     epoch,
@@ -3383,6 +4109,13 @@ where
                                             slot.out_offset = 0;
                                             slot.out_len = plen;
                                         } else {
+                                            // Enforce joint `slot.out.cap + slot.body.cap <= max_out_pair_cap` (`0.3`).
+                                            if slot.out.capacity().saturating_add(slot.body.capacity())
+                                                > max_out_pair_cap
+                                                && slot.out.capacity() > plen
+                                            {
+                                                slot.out = Vec::new();
+                                            }
                                             slot.prefix_crc = resolve_u16_lut_into_vec_crc(
                                                 &slot.prefix,
                                                 &mut slot.out,
@@ -3485,6 +4218,9 @@ where
                                 } else {
                                     let buf_need = INPLACE_HEADROOM + read_len + INPLACE_TAILROOM;
                                     if comp_buf.len() < buf_need {
+                                        if comp_buf.capacity() < buf_need {
+                                            comp_buf.reserve_exact(buf_need - comp_buf.len());
+                                        }
                                         comp_buf.resize(buf_need, 0);
                                     }
                                     let read_ok = reader
@@ -3526,6 +4262,9 @@ where
                                             } else {
                                                 None
                                             };
+                                            if !skip_write && slot.body.capacity() > 0 {
+                                                slot.body = Vec::new();
+                                            }
                                             let out_vec = if skip_write {
                                                 &mut work_out
                                             } else {
@@ -3595,8 +4334,25 @@ where
                                             match marker_step {
                                                 MarkerStep::Cleared { handoff_bit, dict } => {
                                                     let abs_handoff = start_byte * 8 + handoff_bit;
+                                                    let body_max_out = max_chunk_out_bytes
+                                                        .saturating_sub(slot.prefix.len());
+                                                    let body_cap_limit = body_max_out
+                                                        .saturating_add(OUT_SLACK_BYTES);
+                                                    if !skip_write {
+                                                        if slot
+                                                            .out
+                                                            .capacity()
+                                                            .saturating_add(body_cap_limit)
+                                                            > max_out_pair_cap
+                                                        {
+                                                            slot.out = Vec::new();
+                                                        }
+                                                        if slot.body.capacity() > body_cap_limit {
+                                                            slot.body = Vec::new();
+                                                        }
+                                                    }
                                                     let body_vec = if skip_write {
-                                                        &mut work_body
+                                                        &mut work_out
                                                     } else {
                                                         &mut slot.body
                                                     };
@@ -3610,7 +4366,7 @@ where
                                                         end_bit,
                                                         is_last,
                                                         Some(&dict[..]),
-                                                        max_chunk_out_bytes,
+                                                        body_max_out,
                                                         body_vec,
                                                     ) {
                                                         InflateRangeResult::Ok {
@@ -3646,11 +4402,18 @@ where
                                                     saw_bfinal,
                                                     end_bit: rel_end_done,
                                                 } => {
+                                                    if !skip_write && slot.body.capacity() > 0 {
+                                                        slot.body = Vec::new();
+                                                    }
                                                     slot.end_bit = start_byte * 8 + rel_end_done;
                                                     slot.saw_bfinal = saw_bfinal;
                                                     slot.extract_tail_u16_from(&[]);
                                                     slot.ok = true;
                                                     (true, false, false, false)
+                                                }
+                                                MarkerStep::ExceededMaxOut => {
+                                                    slot.overflow = true;
+                                                    (false, false, true, false)
                                                 }
                                                 MarkerStep::Failed => (false, false, false, false),
                                             }
@@ -3666,6 +4429,8 @@ where
                             }
 
                             let mut sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            sched.active_decode_workers =
+                                sched.active_decode_workers.saturating_sub(1);
                             if epoch != sched.decode_gen
                                 || sched.recovery_at.is_some_and(|rk| k >= rk)
                             {
@@ -3700,10 +4465,11 @@ where
         }
 
         // Main Coordinator loop: two cursors `k_tail` (verifies sliding tail & triggers
-        // Resolve / RetryDirect / Recovery) and `k_commit` (CRC-32 combine & streaming write).
+        // Resolve / RetryDirect / OversizeRetry / Recovery) and `k_commit` (CRC-32 combine & streaming write).
         let (sched_mu, sched_cv) = &sched_state;
         let mut resolve_tmp = [0u8; WINDOW_SIZE];
         let mut pending_recovery_overflow = false;
+        let mut pending_oversize_kt: Option<usize> = None;
         let mut sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
 
         loop {
@@ -3732,6 +4498,7 @@ where
                 && sched.bfinal_at_k.is_none()
                 && sched.recovery_at.is_none()
                 && sched.retry_direct_k.is_none()
+                && pending_oversize_kt.is_none()
                 && sched.k_tail < sched.k_commit + ring_size
             {
                 let kt = sched.k_tail;
@@ -3782,6 +4549,7 @@ where
                         if ok && hint_tail_valid {
                             if used_hint_idx.is_some() {
                                 hint_chunks_verified += 1;
+                                consecutive_hint_retries = 0;
                             }
                             if tail_copy > 0 {
                                 update_tail_window(
@@ -3791,20 +4559,19 @@ where
                                 );
                             }
                             verified_bit = end_bit;
-                            if record_seek_splits
+                            if record_seek_max_bytes > 0
                                 && !has_hints
                                 && !saw_bfinal
                                 && verified_bit > 0
                                 && verified_bit < total_comp_bits
-                                && recorded_splits.len() < MAX_SPLITS_PER_ENTRY
-                                && recorded_splits
-                                    .last()
-                                    .is_none_or(|p| p.start_bit < verified_bit as u64)
                             {
-                                recorded_splits.push(SeekSplit {
-                                    start_bit: verified_bit as u64,
-                                    tail: tail_window[..tail_len].to_vec(),
-                                });
+                                push_recorded_split_bounded(
+                                    &mut recorded_splits,
+                                    &mut recorded_live_bytes,
+                                    verified_bit as u64,
+                                    &tail_window[..tail_len],
+                                    record_seek_max_bytes,
+                                );
                             }
                             sched.slot_states[k % ring_size] =
                                 SlotState::ReadyToCommit { k, epoch };
@@ -3821,11 +4588,22 @@ where
                             made_progress = true;
                         } else if sched.hints_active {
                             // Untrusted sidecar hint mismatch/tampering: quarantine all remaining
-                            // speculative chunks and stream cleanly from verified_bit to EOF.
+                            // speculative chunks and stream/re-record cleanly from verified_bit.
                             hint_rejected = true;
                             sched.hints_active = false;
                             sched.decode_gen += 1;
                             sched.stop_after_tail = true;
+                            if record_seek_max_bytes > 0 && kt > 1 {
+                                for h in hint_splits.iter().take(kt - 1) {
+                                    push_recorded_split_bounded(
+                                        &mut recorded_splits,
+                                        &mut recorded_live_bytes,
+                                        h.start_bit,
+                                        &h.tail,
+                                        record_seek_max_bytes,
+                                    );
+                                }
+                            }
                             for st in &mut sched.slot_states {
                                 match *st {
                                     SlotState::DecodedDirect { k: sk, .. }
@@ -3910,20 +4688,19 @@ where
                         };
                         if ok {
                             verified_bit = end_bit;
-                            if record_seek_splits
+                            if record_seek_max_bytes > 0
                                 && !has_hints
                                 && !saw_bfinal
                                 && verified_bit > 0
                                 && verified_bit < total_comp_bits
-                                && recorded_splits.len() < MAX_SPLITS_PER_ENTRY
-                                && recorded_splits
-                                    .last()
-                                    .is_none_or(|p| p.start_bit < verified_bit as u64)
                             {
-                                recorded_splits.push(SeekSplit {
-                                    start_bit: verified_bit as u64,
-                                    tail: tail_window[..tail_len].to_vec(),
-                                });
+                                push_recorded_split_bounded(
+                                    &mut recorded_splits,
+                                    &mut recorded_live_bytes,
+                                    verified_bit as u64,
+                                    &tail_window[..tail_len],
+                                    record_seek_max_bytes,
+                                );
                             }
                             sched.slot_states[k % ring_size] = if prefix_empty {
                                 SlotState::ReadyToCommit { k, epoch }
@@ -3954,11 +4731,68 @@ where
                         overflow,
                         tried_with_known_tail,
                     } if k == kt && epoch == cur_gen => {
-                        if sched.hints_active {
+                        if overflow {
+                            // Wave 0.2 & 0.2b: Resource-cap failure (output ExceededMaxOut OR
+                            // compressed-input read_len > max_comp_read). Separate from hint
+                            // tamper / false splits: check predecessor hint tail first, then
+                            // decode ONLY chunk `kt` cleanly without flushing successor chunks!
+                            let pred_hint_ok = if sched.hints_active && kt > 0 {
+                                let hi = kt - 1;
+                                hi < hint_splits.len()
+                                    && hint_splits[hi].tail.as_slice() == &tail_window[..tail_len]
+                            } else {
+                                true
+                            };
+                            if !pred_hint_ok {
+                                hint_rejected = true;
+                                sched.hints_active = false;
+                                sched.decode_gen += 1;
+                                sched.stop_after_tail = true;
+                                if record_seek_max_bytes > 0 && kt > 1 {
+                                    for h in hint_splits.iter().take(kt - 1) {
+                                        push_recorded_split_bounded(
+                                            &mut recorded_splits,
+                                            &mut recorded_live_bytes,
+                                            h.start_bit,
+                                            &h.tail,
+                                            record_seek_max_bytes,
+                                        );
+                                    }
+                                }
+                                for st in &mut sched.slot_states {
+                                    match *st {
+                                        SlotState::DecodedDirect { k: sk, .. }
+                                        | SlotState::DecodedMarkers { k: sk, .. }
+                                        | SlotState::Failed { k: sk, .. }
+                                            if sk >= kt =>
+                                        {
+                                            *st = SlotState::Empty;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                made_progress = true;
+                                break;
+                            }
+                            pending_oversize_kt = Some(kt);
+                            made_progress = true;
+                            break;
+                        } else if sched.hints_active {
                             hint_rejected = true;
                             sched.hints_active = false;
                             sched.decode_gen += 1;
                             sched.stop_after_tail = true;
+                            if record_seek_max_bytes > 0 && kt > 1 {
+                                for h in hint_splits.iter().take(kt - 1) {
+                                    push_recorded_split_bounded(
+                                        &mut recorded_splits,
+                                        &mut recorded_live_bytes,
+                                        h.start_bit,
+                                        &h.tail,
+                                        record_seek_max_bytes,
+                                    );
+                                }
+                            }
                             for st in &mut sched.slot_states {
                                 match *st {
                                     SlotState::DecodedDirect { k: sk, .. }
@@ -3979,7 +4813,7 @@ where
                             made_progress = true;
                             break;
                         } else {
-                            pending_recovery_overflow = overflow;
+                            pending_recovery_overflow = false;
                             sched.recovery_at = Some(kt);
                             sched.decode_gen += 1;
                             for st in &mut sched.slot_states {
@@ -4256,6 +5090,358 @@ where
                 break;
             }
 
+            // Wave 0.2 & 0.2b: Single-chunk verified oversize retry once `k_commit == kt`.
+            // All already-decoded successor chunks (`k > kt`) stay intact in the ring!
+            if let Some(kt) = pending_oversize_kt
+                && sched.k_commit == kt
+            {
+                let start_bit = sched.splits[kt];
+                let end_bit = if kt + 1 < sched.splits.len() {
+                    sched.splits[kt + 1]
+                } else {
+                    total_comp_bits
+                };
+                let is_last = end_bit == total_comp_bits;
+                let was_hinted = sched.hints_active;
+                drop(sched);
+
+                let rem_uncomp = uncomp_size.saturating_sub(total_written);
+                let mut send_verified_slice = |mut slice: &[u8]| -> Result<()> {
+                    while !slice.is_empty() {
+                        let take = slice.len().min(max_chunk_out_bytes);
+                        let ww_t0 = if debug_enabled {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        let Ok((mut empty_out, mut empty_body)) = recycled_rx.recv() else {
+                            return Err(UnzippyError::runtime_entry(
+                                entry_name,
+                                "writer channel closed during oversize chunk commit",
+                            ));
+                        };
+                        if let Some(t) = ww_t0 {
+                            writer_wait_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        if empty_body.capacity() > 0 {
+                            empty_body = Vec::new();
+                        }
+                        empty_out.clear();
+                        if empty_out.capacity() < take {
+                            empty_out.reserve_exact(take);
+                        }
+                        empty_out.extend_from_slice(&slice[..take]);
+                        if to_writer_tx
+                            .send(WriteChunk {
+                                out: empty_out,
+                                out_off: 0,
+                                body: empty_body,
+                                body_off: 0,
+                            })
+                            .is_err()
+                        {
+                            return Err(UnzippyError::runtime_entry(
+                                entry_name,
+                                "writer channel send failed during oversize chunk commit",
+                            ));
+                        }
+                        slice = &slice[take..];
+                    }
+                    Ok(())
+                };
+
+                let retry_res = if start_bit != verified_bit || end_bit <= start_bit {
+                    SingleChunkOutcome::BadBoundary
+                } else {
+                    let start_byte = start_bit >> 3;
+                    let end_byte_incl = if is_last {
+                        (comp_size as usize).saturating_sub(1)
+                    } else {
+                        (end_bit >> 3).min((comp_size as usize).saturating_sub(1))
+                    };
+                    let read_len = end_byte_incl.saturating_sub(start_byte) + 1;
+                    let mut fast_res: Option<SingleChunkOutcome> = None;
+
+                    // Fast path: 1-shot `libdeflate` into the budgeted overflow reserve (<= 16 MiB).
+                    if overflow_reserve_bytes > max_chunk_out_bytes && read_len <= max_comp_read {
+                        let buf_need = INPLACE_HEADROOM + read_len + INPLACE_TAILROOM;
+                        if overflow_comp_buf.len() < buf_need {
+                            if overflow_comp_buf.capacity() < buf_need {
+                                overflow_comp_buf.reserve_exact(buf_need - overflow_comp_buf.len());
+                            }
+                            overflow_comp_buf.resize(buf_need, 0);
+                        }
+                        if ordered_reader
+                            .read_exact_at(
+                                data_offset + start_byte as u64,
+                                &mut overflow_comp_buf
+                                    [INPLACE_HEADROOM..INPLACE_HEADROOM + read_len],
+                            )
+                            .is_ok()
+                        {
+                            if overflow_ld.is_none() {
+                                overflow_ld = LibdeflateDecoder::new().ok();
+                            }
+                            if let Some(ld) = overflow_ld.as_mut() {
+                                let dict = if tail_len > 0 {
+                                    Some(&tail_window[..tail_len])
+                                } else {
+                                    None
+                                };
+                                match inflate_bit_range_inplace(
+                                    ld,
+                                    &mut overflow_tiny_scratch,
+                                    &mut overflow_comp_buf,
+                                    read_len,
+                                    start_byte,
+                                    start_bit,
+                                    end_bit,
+                                    is_last,
+                                    dict,
+                                    overflow_reserve_bytes,
+                                    &mut overflow_out_buf,
+                                ) {
+                                    InflateRangeResult::Ok {
+                                        saw_bfinal,
+                                        out_offset,
+                                    } => {
+                                        let slice = &overflow_out_buf[out_offset..];
+                                        if slice.len() as u64 > rem_uncomp {
+                                            fast_res =
+                                                Some(SingleChunkOutcome::OutputLimitExceeded);
+                                        } else {
+                                            let crc = crc32_whole(slice);
+                                            update_tail_window(&mut tail_window, &mut tail_len, slice);
+                                            let write_ok = if !skip_write {
+                                                send_verified_slice(slice)
+                                            } else {
+                                                Ok(())
+                                            };
+                                            fast_res = Some(match write_ok {
+                                                Ok(()) => SingleChunkOutcome::Ok {
+                                                    saw_bfinal,
+                                                    bytes: slice.len() as u64,
+                                                    crc,
+                                                },
+                                                Err(e) => SingleChunkOutcome::IoErr(e),
+                                            });
+                                        }
+                                        overflow_out_buf.clear();
+                                    }
+                                    InflateRangeResult::Failed => {
+                                        fast_res = Some(SingleChunkOutcome::BadBoundary);
+                                    }
+                                    InflateRangeResult::ExceededMaxOut => {
+                                        // Exceeded reserve too -> fall through to bounded streaming.
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    match fast_res {
+                        Some(r) => r,
+                        None if skip_write => {
+                            let mut local_tail = tail_window;
+                            let mut local_tail_len = tail_len;
+                            let r = stream_single_chunk_range(
+                                &ordered_reader,
+                                data_offset,
+                                comp_size,
+                                start_bit,
+                                end_bit,
+                                is_last,
+                                &mut local_tail,
+                                &mut local_tail_len,
+                                rem_uncomp,
+                                entry_name,
+                                cancel,
+                                |_| Ok(()),
+                            );
+                            if matches!(r, SingleChunkOutcome::Ok { .. }) {
+                                tail_window = local_tail;
+                                tail_len = local_tail_len;
+                            }
+                            r
+                        }
+                        None => {
+                            // Extract mode fallback (> reserve OR read_len > max_comp_read):
+                            // Pass 1 proves exact boundary & CRC in ~512 KiB BEFORE writing a byte;
+                            // Pass 2 emits the proven chunk cleanly through the writer channel.
+                            let mut probe_tail = tail_window;
+                            let mut probe_tail_len = tail_len;
+                            let probe = stream_single_chunk_range(
+                                &ordered_reader,
+                                data_offset,
+                                comp_size,
+                                start_bit,
+                                end_bit,
+                                is_last,
+                                &mut probe_tail,
+                                &mut probe_tail_len,
+                                rem_uncomp,
+                                entry_name,
+                                cancel,
+                                |_| Ok(()),
+                            );
+                            match probe {
+                                SingleChunkOutcome::Ok { .. } => stream_single_chunk_range(
+                                    &ordered_reader,
+                                    data_offset,
+                                    comp_size,
+                                    start_bit,
+                                    end_bit,
+                                    is_last,
+                                    &mut tail_window,
+                                    &mut tail_len,
+                                    rem_uncomp,
+                                    entry_name,
+                                    cancel,
+                                    &mut send_verified_slice,
+                                ),
+                                other => other,
+                            }
+                        }
+                    }
+                };
+
+                sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                pending_oversize_kt = None;
+
+                match retry_res {
+                    SingleChunkOutcome::Ok {
+                        saw_bfinal,
+                        bytes,
+                        crc,
+                    } => {
+                        overflow_retries += 1;
+                        total_written += bytes;
+                        running_crc = crc32_combine(running_crc, crc, bytes);
+                        committed_chunks += 1;
+                        parallel_bytes += bytes;
+                        if debug_enabled {
+                            direct_bytes += bytes;
+                        }
+                        if let Some(p) = progress
+                            && bytes > 0
+                        {
+                            p.fetch_add(bytes, Ordering::Relaxed);
+                        }
+                        verified_bit = end_bit;
+                        if was_hinted && kt > 0 {
+                            hint_chunks_verified += 1;
+                        }
+                        if record_seek_max_bytes > 0
+                            && !has_hints
+                            && !saw_bfinal
+                            && verified_bit > 0
+                            && verified_bit < total_comp_bits
+                        {
+                            push_recorded_split_bounded(
+                                &mut recorded_splits,
+                                &mut recorded_live_bytes,
+                                verified_bit as u64,
+                                &tail_window[..tail_len],
+                                record_seek_max_bytes,
+                            );
+                        }
+                        sched.slot_states[kt % ring_size] = SlotState::Empty;
+                        sched.k_tail += 1;
+                        sched.k_commit += 1;
+                        sched.known_tail_k = sched.k_tail;
+                        sched.known_tail_len = tail_len;
+                        if tail_len > 0 {
+                            sched.known_tail[..tail_len]
+                                .copy_from_slice(&tail_window[..tail_len]);
+                        }
+                        if was_hinted {
+                            consecutive_hint_retries += 1;
+                            if consecutive_hint_retries >= 4 && sched.active_worker_limit > 2 {
+                                sched.active_worker_limit = (sched.active_worker_limit / 2).max(2);
+                                consecutive_hint_retries = 0;
+                            }
+                        }
+                        made_progress = true;
+                        if saw_bfinal {
+                            saw_real_stream_end = true;
+                            if end_bit.div_ceil(8) != comp_size as usize {
+                                outcome = Err(UnzippyError::runtime_entry(
+                                    entry_name,
+                                    format!(
+                                        "trailing compressed data: consumed {} of {comp_size} bytes",
+                                        end_bit.div_ceil(8)
+                                    ),
+                                ));
+                            }
+                            sched.done = true;
+                            sched_cv.notify_all();
+                            break;
+                        }
+                    }
+                    SingleChunkOutcome::OutputLimitExceeded => {
+                        outcome = Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            format!("DEFLATE stream exceeds declared uncompressed size {uncomp_size}"),
+                        ));
+                        sched.aborted = true;
+                        sched_cv.notify_all();
+                        break;
+                    }
+                    SingleChunkOutcome::Cancelled => {
+                        outcome = Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                        sched.aborted = true;
+                        sched_cv.notify_all();
+                        break;
+                    }
+                    SingleChunkOutcome::IoErr(e) => {
+                        outcome = Err(e);
+                        sched.aborted = true;
+                        sched_cv.notify_all();
+                        break;
+                    }
+                    SingleChunkOutcome::BadBoundary => {
+                        if was_hinted {
+                            hint_rejected = true;
+                            sched.hints_active = false;
+                            sched.decode_gen += 1;
+                            sched.stop_after_tail = true;
+                            if record_seek_max_bytes > 0 && kt > 1 {
+                                for h in hint_splits.iter().take(kt - 1) {
+                                    push_recorded_split_bounded(
+                                        &mut recorded_splits,
+                                        &mut recorded_live_bytes,
+                                        h.start_bit,
+                                        &h.tail,
+                                        record_seek_max_bytes,
+                                    );
+                                }
+                            }
+                        } else {
+                            pending_recovery_overflow = false;
+                            sched.recovery_at = Some(kt);
+                            sched.decode_gen += 1;
+                        }
+                        for st in &mut sched.slot_states {
+                            match *st {
+                                SlotState::DecodedDirect { k: sk, .. }
+                                | SlotState::DecodedMarkers { k: sk, .. }
+                                | SlotState::Failed { k: sk, .. }
+                                    if sk >= kt =>
+                                {
+                                    *st = SlotState::Empty;
+                                }
+                                _ => {}
+                            }
+                        }
+                        made_progress = true;
+                    }
+                }
+            }
+
+            if sched.done || sched.aborted {
+                break;
+            }
+
             if sched.stop_after_tail && sched.k_commit == sched.k_tail {
                 sched.done = true;
                 sched_cv.notify_all();
@@ -4266,6 +5452,7 @@ where
                 && sched.k_commit == sched.k_tail
                 && sched.recovery_at.is_none()
                 && sched.retry_direct_k.is_none()
+                && pending_oversize_kt.is_none()
             {
                 sched.done = true;
                 sched_cv.notify_all();
@@ -4305,48 +5492,158 @@ where
     }
     outcome?;
 
-    if early_fallback || (!saw_real_stream_end && total_written == 0 && parallel_bytes == 0) {
+    if !hint_rejected && (early_fallback || (!saw_real_stream_end && total_written == 0 && parallel_bytes == 0)) {
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
 
-    // If recovery stopped early, stream ONCE from `verified_bit` to real EOF.
+    // If recovery or hint rejection stopped early, finish cleanly from `verified_bit` to real EOF.
+    // On hint rejection with recording enabled (`0.2b`), scan & record fresh verified splits
+    // in one pass so the stale/tampered sidecar is replaced instead of repeating rejection.
     let seq_before = total_written;
     if !saw_real_stream_end {
-        if skip_write {
-            let mut noop = |_s: &[u8]| Ok(());
-            stream_sequential_to_eof(
-                &ordered_reader,
-                data_offset,
-                comp_size,
-                verified_bit,
-                &mut tail_window,
-                &mut tail_len,
-                &mut running_crc,
-                &mut total_written,
-                uncomp_size,
-                entry_name,
-                cancel,
-                progress,
-                &mut noop,
-            )?;
-        } else {
-            let mut cb = fallback_writer.expect("writer reclaimed");
-            stream_sequential_to_eof(
-                &ordered_reader,
-                data_offset,
-                comp_size,
-                verified_bit,
-                &mut tail_window,
-                &mut tail_len,
-                &mut running_crc,
-                &mut total_written,
-                uncomp_size,
-                entry_name,
-                cancel,
-                progress,
-                &mut cb,
-            )?;
+        let mut emit_fallback = |slice: &[u8]| -> Result<()> {
+            if skip_write {
+                Ok(())
+            } else {
+                fallback_writer
+                    .as_mut()
+                    .expect("writer reclaimed")
+                    .call_mut_chunk(slice)
+            }
+        };
+        if hint_rejected && record_seek_max_bytes > 0 {
+            let step_comp = if uncomp_size > 0 {
+                TARGET_CHUNK_UNCOMP_BYTES
+                    .saturating_mul(comp_size)
+                    .checked_div(uncomp_size)
+                    .unwrap_or(MIN_CHUNK_COMP_BYTES)
+            } else {
+                MIN_CHUNK_COMP_BYTES
+            }
+            .clamp(MIN_CHUNK_COMP_BYTES, MAX_CHUNK_COMP_BYTES);
+            let mut scan_win = vec![0u8; SCAN_WINDOW_BYTES as usize];
+            let mut search_byte = ((verified_bit >> 3) as u64).saturating_add(step_comp);
+            let mut misses = 0usize;
+            while search_byte + 64 < comp_size && misses < 4 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                }
+                let Some(cand_bit) = find_target_split(
+                    &ordered_reader,
+                    data_offset,
+                    comp_size,
+                    search_byte,
+                    step_comp as usize,
+                    &mut scan_win,
+                    &fixed_fast,
+                    false,
+                ) else {
+                    search_byte = search_byte.saturating_add(step_comp);
+                    misses += 1;
+                    continue;
+                };
+                if cand_bit <= verified_bit + min_gap_bits
+                    || cand_bit + min_gap_bits >= total_comp_bits
+                {
+                    search_byte = ((cand_bit >> 3) as u64).saturating_add(step_comp);
+                    continue;
+                }
+                let rem_uncomp = uncomp_size.saturating_sub(total_written);
+                let mut probe_tail = tail_window;
+                let mut probe_tail_len = tail_len;
+                let probe = stream_single_chunk_range(
+                    &ordered_reader,
+                    data_offset,
+                    comp_size,
+                    verified_bit,
+                    cand_bit,
+                    false,
+                    &mut probe_tail,
+                    &mut probe_tail_len,
+                    rem_uncomp,
+                    entry_name,
+                    cancel,
+                    |_| Ok(()),
+                );
+                match probe {
+                    SingleChunkOutcome::Ok { bytes, crc, .. } => {
+                        if !skip_write {
+                            let res2 = stream_single_chunk_range(
+                                &ordered_reader,
+                                data_offset,
+                                comp_size,
+                                verified_bit,
+                                cand_bit,
+                                false,
+                                &mut tail_window,
+                                &mut tail_len,
+                                rem_uncomp,
+                                entry_name,
+                                cancel,
+                                &mut emit_fallback,
+                            );
+                            match res2 {
+                                SingleChunkOutcome::Ok { .. } => {}
+                                SingleChunkOutcome::IoErr(e) => return Err(e),
+                                SingleChunkOutcome::Cancelled => {
+                                    return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                                }
+                                _ => break,
+                            }
+                        } else {
+                            tail_window = probe_tail;
+                            tail_len = probe_tail_len;
+                        }
+                        total_written += bytes;
+                        running_crc = crc32_combine(running_crc, crc, bytes);
+                        if let Some(p) = progress
+                            && bytes > 0
+                        {
+                            p.fetch_add(bytes, Ordering::Relaxed);
+                        }
+                        verified_bit = cand_bit;
+                        push_recorded_split_bounded(
+                            &mut recorded_splits,
+                            &mut recorded_live_bytes,
+                            verified_bit as u64,
+                            &tail_window[..tail_len],
+                            record_seek_max_bytes,
+                        );
+                        search_byte = ((verified_bit >> 3) as u64).saturating_add(step_comp);
+                        misses = 0;
+                    }
+                    SingleChunkOutcome::OutputLimitExceeded => {
+                        return Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            format!("DEFLATE stream exceeds declared uncompressed size {uncomp_size}"),
+                        ));
+                    }
+                    SingleChunkOutcome::Cancelled => {
+                        return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                    }
+                    SingleChunkOutcome::IoErr(e) => return Err(e),
+                    SingleChunkOutcome::BadBoundary => {
+                        search_byte = ((cand_bit >> 3) as u64).saturating_add(step_comp);
+                        misses += 1;
+                    }
+                }
+            }
         }
+        stream_sequential_to_eof(
+            &ordered_reader,
+            data_offset,
+            comp_size,
+            verified_bit,
+            &mut tail_window,
+            &mut tail_len,
+            &mut running_crc,
+            &mut total_written,
+            uncomp_size,
+            entry_name,
+            cancel,
+            progress,
+            &mut emit_fallback,
+        )?;
     }
     let seq_bytes = total_written.saturating_sub(seq_before);
 
@@ -4355,14 +5652,16 @@ where
         let wall_ms = entry_t0.elapsed().as_secs_f64() * 1000.0;
         eprint!("\r\x1b[K");
         eprintln!(
-            "par_deflate: profile={} targets={} splits={} ring={} recoveries={} rec_overflow={} rec_false_split={} empty_stored_skipped={} cascade={} stored_bypass={} hints_ok={} hint_rejected={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
+            "par_deflate: profile={} targets={} splits={} ring={} workers={} recoveries={} rec_overflow={} rec_false_split={} overflow_retries={} empty_stored_skipped={} cascade={} stored_bypass={} hints_ok={} hint_rejected={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
             stream_profile.as_str(),
             num_targets_total,
             final_splits,
             ring_size,
+            wave_workers,
             recoveries,
             recoveries_overflow,
             recoveries_false_split,
+            overflow_retries,
             empty_stored_skipped,
             cascade_chunks,
             stored_bypass_chunks,
@@ -4399,7 +5698,10 @@ where
         } else {
             1
         },
-        recorded_splits: if record_seek_splits && !has_hints && !recorded_splits.is_empty() {
+        recorded_splits: if record_seek_max_bytes > 0
+            && (!has_hints || hint_rejected)
+            && !recorded_splits.is_empty()
+        {
             Some(recorded_splits)
         } else {
             None
@@ -4407,6 +5709,17 @@ where
         hint_chunks_verified,
         hint_rejected,
     })
+}
+
+trait ChunkSink {
+    fn call_mut_chunk(&mut self, slice: &[u8]) -> Result<()>;
+}
+
+impl<F: FnMut(&[u8]) -> Result<()>> ChunkSink for F {
+    #[inline]
+    fn call_mut_chunk(&mut self, slice: &[u8]) -> Result<()> {
+        (self)(slice)
+    }
 }
 
 #[cfg(test)]
@@ -4999,7 +6312,7 @@ mod tests {
                     96 * 1024 * 1024,
                     skip_write,
                     None,
-                    false,
+                    0,
                     "mixed.bin",
                     &cancel,
                     None,
@@ -5062,7 +6375,7 @@ mod tests {
             96 * 1024 * 1024,
             true,
             None,
-            false,
+            0,
             "cancel.bin",
             &cancel,
             None,
@@ -5368,7 +6681,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_deflate_ring_plan_exhaustive_never_panics() {
+    fn compute_deflate_joint_plan_exhaustive_never_panics_and_respects_budget() {
         let pool_caps = [
             12 * 1024 * 1024,
             64 * 1024 * 1024,
@@ -5376,57 +6689,244 @@ mod tests {
             256 * 1024 * 1024,
             512 * 1024 * 1024,
         ];
+        // Synthetic hint splits for hinted-mode checks.
+        let make_hints = |n: usize, comp: u64| -> Vec<SeekSplit> {
+            let step = (comp * 8) / (n as u64 + 1).max(2);
+            (1..=n)
+                .map(|i| SeekSplit {
+                    start_bit: (i as u64) * step,
+                    tail: Vec::new(),
+                })
+                .collect()
+        };
+        let hint_sets = [
+            (2usize, 4 * 1024 * 1024u64, make_hints(1, 4 * 1024 * 1024)),
+            (36, 40 * 1024 * 1024, make_hints(35, 40 * 1024 * 1024)),
+            (256, 280 * 1024 * 1024, make_hints(255, 280 * 1024 * 1024)),
+        ];
+
         for workers in 2..=256usize {
-            for num_chunks in [2usize, 3, 16, 31, 32, 33, 36, 64, 128, 256, 512] {
-                for &pool_cap in &pool_caps {
-                    for skip_write in [false, true] {
-                        for has_hints in [false, true] {
-                            for high_ratio in [false, true] {
-                                let plan = compute_deflate_ring_plan(
-                                    workers,
-                                    num_chunks,
-                                    pool_cap,
-                                    skip_write,
-                                    has_hints,
-                                    high_ratio,
-                                );
-                                assert!(plan.wave_workers >= 1);
-                                assert!(plan.wave_workers <= MAX_RING_SLOTS.min(num_chunks));
-                                assert!(plan.ring_size >= 1);
-                                assert!(plan.ring_size <= MAX_RING_SLOTS.min(num_chunks));
-                                assert!(plan.ring_size >= plan.wave_workers);
-                                if skip_write {
-                                    assert_eq!(plan.writer_queue_cap, 0);
-                                } else {
-                                    assert!(plan.writer_queue_cap >= 2);
-                                }
-                                assert!(plan.max_chunk_out_bytes <= MAX_CHUNK_OUT_CAP_BYTES);
+            for &pool_cap in &pool_caps {
+                for skip_write in [false, true] {
+                    // Unhinted sweep across ratios & chunk counts
+                    for &(comp_mib, ratio) in &[(4u64, 3u64), (60, 34), (275, 4), (512, 1)] {
+                        let comp = comp_mib * 1024 * 1024;
+                        let uncomp = comp * ratio;
+                        let high_ratio = skip_write && ratio > 16;
+                        if let Some(plan) = compute_deflate_joint_plan(
+                            workers,
+                            comp,
+                            uncomp,
+                            pool_cap,
+                            skip_write,
+                            &[],
+                            high_ratio,
+                        ) {
+                            assert!(plan.wave_workers >= 1 && plan.wave_workers <= MAX_RING_SLOTS);
+                            assert!(plan.ring_size >= plan.wave_workers && plan.ring_size <= MAX_RING_SLOTS);
+                            assert!(
+                                plan.budgeted_total_bytes <= pool_cap,
+                                "over budget: {} > {} (w={workers} cap={pool_cap})",
+                                plan.budgeted_total_bytes,
+                                pool_cap
+                            );
+                            if skip_write {
+                                assert_eq!(plan.writer_queue_cap, 0);
+                            } else {
+                                assert!(plan.writer_queue_cap >= 2);
                             }
                         }
                     }
-                }
-            }
-        }
-        // Full dense sweep over all workers in 2..=256 x num_chunks in 2..=512 at boundary pool caps.
-        for workers in 2..=256usize {
-            for num_chunks in 2..=512usize {
-                for &pool_cap in &[12 * 1024 * 1024usize, 512 * 1024 * 1024usize] {
-                    for skip_write in [false, true] {
-                        for has_hints in [false, true] {
-                            let plan = compute_deflate_ring_plan(
-                                workers,
-                                num_chunks,
-                                pool_cap,
-                                skip_write,
-                                has_hints,
-                                false,
+                    // Hinted sweep
+                    for &(_nc, comp, ref hs) in &hint_sets {
+                        if let Some(plan) = compute_deflate_joint_plan(
+                            workers,
+                            comp,
+                            comp * 4,
+                            pool_cap,
+                            skip_write,
+                            hs,
+                            false,
+                        ) {
+                            assert!(plan.wave_workers >= 1 && plan.wave_workers <= MAX_RING_SLOTS);
+                            assert!(plan.ring_size >= plan.wave_workers && plan.ring_size <= MAX_RING_SLOTS);
+                            assert!(
+                                plan.budgeted_total_bytes <= pool_cap,
+                                "hinted over budget: {} > {}",
+                                plan.budgeted_total_bytes,
+                                pool_cap
                             );
-                            assert!(plan.ring_size >= 1 && plan.ring_size <= MAX_RING_SLOTS);
-                            assert!(plan.wave_workers >= 1 && plan.wave_workers <= plan.ring_size);
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn mixed_marker_prefix_and_direct_body_stays_within_joint_budget() {
+        // Construct a compressible payload with a high-entropy section followed by repetitive
+        // data so marker decode triggers early handoff (`MarkerStep::Cleared`) into `slot.body`
+        // while `slot.prefix` holds markers — exercising the mixed prefix+body extract path.
+        let mut plain = Vec::with_capacity(12 * 1024 * 1024);
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        for i in 0..(12 * 1024 * 1024) {
+            if (i / (2 * 1024 * 1024)) % 2 == 0 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                plain.push((s >> 56) as u8);
+            } else {
+                plain.push((i % 251) as u8);
+            }
+        }
+        let mut comp = Vec::new();
+        {
+            let mut enc = flate2::write::DeflateEncoder::new(&mut comp, flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &plain).unwrap();
+            enc.finish().unwrap();
+        }
+        let expected_crc = crc32_whole(&plain);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unzippy_03_mixed_body_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &comp).unwrap();
+        let archive = ArchiveFile::open(&tmp_path).unwrap();
+
+        // Tight 24 MiB pool with 4 workers exercises both joint cap and mixed prefix+body recycling.
+        for skip_write in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let mut got = Vec::new();
+            let res = decode_deflate_parallel(
+                &archive,
+                0,
+                comp.len() as u64,
+                plain.len() as u64,
+                expected_crc,
+                4,
+                24 * 1024 * 1024,
+                skip_write,
+                None,
+                0,
+                "mixed_body.bin",
+                &cancel,
+                None,
+                |chunk| {
+                    got.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(matches!(res, ParallelDeflateOutcome::Completed { .. }));
+            if !skip_write {
+                assert_eq!(got, plain);
+            }
+        }
+        drop(archive);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn hinted_compressed_span_boundary_and_thinned_reuse_succeeds_without_rejection() {
+        // Build a ~8 MiB compressed Deflate stream and test:
+        // (1) thinned sidecar where a merged interval spans > max_comp_read (triggers compressed-input
+        //     overflow recovery via `stream_single_chunk_range`, NOT hint rejection), and
+        // (2) exact interior byte-boundary merged interval requiring `span + 1` inclusive read.
+        let mut plain = Vec::with_capacity(20 * 1024 * 1024);
+        let mut s = 0xCAFE_BABE_1122_3344u64;
+        for i in 0..(20 * 1024 * 1024) {
+            if (i & 7) == 0 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                plain.push((s >> 48) as u8);
+            } else {
+                plain.push(((i * 13 + (i >> 9)) % 239) as u8);
+            }
+        }
+        let mut comp = Vec::new();
+        {
+            let mut enc = flate2::write::DeflateEncoder::new(&mut comp, flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &plain).unwrap();
+            enc.finish().unwrap();
+        }
+        let expected_crc = crc32_whole(&plain);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unzippy_02b_thinned_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &comp).unwrap();
+        let archive = ArchiveFile::open(&tmp_path).unwrap();
+
+        // Pass 1: record verified splits.
+        let cancel = AtomicBool::new(false);
+        let res1 = decode_deflate_parallel(
+            &archive,
+            0,
+            comp.len() as u64,
+            plain.len() as u64,
+            expected_crc,
+            4,
+            64 * 1024 * 1024,
+            true,
+            None,
+            16 * 1024 * 1024,
+            "thinned.bin",
+            &cancel,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut splits = match res1 {
+            ParallelDeflateOutcome::Completed {
+                recorded_splits: Some(sp),
+                ..
+            } => sp,
+            other => panic!("expected recorded splits, got {other:?}"),
+        };
+        assert!(splits.len() >= 2, "need >= 2 splits, got {}", splits.len());
+
+        // Thin splits by half (increasing compressed span of each merged chunk).
+        SeekIndexStore::thin_splits_halve(&mut splits);
+        assert!(!splits.is_empty());
+
+        // Pass 2: replay thinned splits under a tight 16 MiB pool (small max_comp_read & cap)
+        // in both `-t` and extract modes — must succeed with `hint_rejected == false` and bit-exact output!
+        for skip_write in [true, false] {
+            let mut got = Vec::new();
+            let res2 = decode_deflate_parallel(
+                &archive,
+                0,
+                comp.len() as u64,
+                plain.len() as u64,
+                expected_crc,
+                4,
+                16 * 1024 * 1024,
+                skip_write,
+                Some(&splits),
+                0,
+                "thinned.bin",
+                &cancel,
+                None,
+                |chunk| {
+                    got.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            match res2 {
+                ParallelDeflateOutcome::Completed {
+                    hint_rejected,
+                    hint_chunks_verified,
+                    ..
+                } => {
+                    assert!(!hint_rejected, "thinned sidecar must not reject hints (skip_write={skip_write})");
+                    assert!(hint_chunks_verified >= 1);
+                }
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+            if !skip_write {
+                assert_eq!(got, plain);
+            }
+        }
+        drop(archive);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

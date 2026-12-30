@@ -114,7 +114,9 @@ impl LibdeflateDecoder {
         max_out: usize,
     ) -> RawDecompressStatus {
         out.clear();
-        out.reserve(max_out);
+        if out.capacity() < max_out {
+            out.reserve_exact(max_out);
+        }
         let mut actual_in: usize = 0;
         let mut actual_out: usize = 0;
         let res = unsafe {

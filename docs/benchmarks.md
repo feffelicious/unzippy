@@ -367,6 +367,30 @@ Measured on **Apple M2 (`UMA=true`, 8 CPU cores)**, median of 3 runs, bit-exactn
 
 *`M4.5` verdict: **FAIL** — keep CPU-only `libdeflate`; do not add a Metal GPU backend to `src/`.*
 
+## Plan v3 — Wave 0 (`0.1` + `0.4` + `0.2` + `0.2b` + `0.3`)
+
+Joint interleaved A/B gate on Windows (`ReFS`/NVMe, Ryzen 7 9800X3D 8C/16T) comparing `v0.3.0 + 0.1 + 0.4` (`fd1e6ac`, required as the 32-worker baseline because unmodified `985297b` panics in `clamp(min > max)` at `src/parallel_deflate.rs:2904, 2944`) against Wave `0.2` + `0.2b` + `0.3`:
+
+| Gate / Workload | Threads / Cap | Baseline (`fd1e6ac`) | Wave `0.2+0.2b+0.3` | Delta | Verdict |
+|---|---|---:|---:|---:|---|
+| `single-huge-real -t` (`192M` cliff) | 16T / `192M` | 0.7504s (`rec=32`, `seq=896 MiB`) | **0.1248s** (`rec=0`, `seq=0.0 MiB`) | **+83.36%** (**6.01×**) | **GAIN** |
+| `uneven-binary-512m -t` | 16T / `512M` | 0.3299s (`rec=10`, `seq=408 MiB`) | **0.1123s** (`rec=0`, `seq=0.0 MiB`) | **+65.96%** (**2.94×**) | **GAIN** |
+| `uneven-binary-512m` extract | 16T / `512M` | 0.4370s (`rec=11`, `seq=408 MiB`) | **0.2173s** (`rec=0`, `seq=0.0 MiB`) | **+50.27%** (**2.01×**) | **GAIN** |
+| `single-huge-real -t` | 16T / `512M` | 0.1437s | **0.1311s** | **+8.75%** | **GAIN** |
+| `single-huge -t` | 16T / `512M` | 0.1839s | 0.1844s | −0.31% | **FLAT** |
+| `single-huge-real` extract | 16T / `512M` | 0.4016s | **0.3817s** | +4.95% | **FLAT** |
+| `single-huge` extract | 16T / `512M` | 0.6046s | 0.6017s | +0.48% | **FLAT** |
+| `single-huge-real -t` | 8T / `512M` (`n=15`) | 0.1645s | 0.1659s | −0.81% | **FLAT** |
+| `single-huge -t` | 8T / `512M` (`n=15`) | 0.1530s | 0.1533s | −0.18% | **FLAT** |
+| `single-huge-real` extract | 8T / `512M` | 0.3685s | 0.3729s | −1.20% | **FLAT** |
+| `single-huge` extract | 8T / `512M` | 0.6265s | 0.5570s | +11.09% | **FLAT** |
+| `single-huge-real -t` | 32T / `512M` | 0.1687s | **0.1476s** | **+12.54%** | **GAIN** |
+| `single-huge -t` | 32T / `512M` | 0.2445s | **0.1917s** | **+21.60%** | **GAIN** |
+| `single-huge-real` extract | 32T / `512M` | 0.4055s | **0.3826s** | **+5.66%** | **GAIN** |
+| `single-huge` extract | 32T / `512M` | 0.5822s | 0.5927s | −1.81% | **FLAT** |
+
+*Wave `0.2b` hinted-extract survival checks (`hint_rejected=false`, `seq_mib=0.0` across all cases): `uneven-binary-512m` record@`-t` → extract at `512M` (`211.5 ms`), `256M` (`200.5 ms`), `192M` (`199.0 ms`), and `record@1G → extract@512M` (`198.9 ms`); `single-huge-real` hinted `-t` at `96M` (`71.5 ms`, `workers=8`) / `80M` (`79.5 ms`, `workers=7`), and hinted extract at `192M` (`286.6 ms`, `workers=14`) / `160M` (`267.1 ms`, `workers=10`).*
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |
@@ -391,6 +415,13 @@ Measured on **Apple M2 (`UMA=true`, 8 CPU cores)**, median of 3 runs, bit-exactn
 | [`18-linux-ext4-v012-vs-v023-core-extract.json`](./benchmarks/18-linux-ext4-v012-vs-v023-core-extract.json) | `2026-12-30` | Linux `ext4` (WSL 2) interleaved A/B `v0.1.2` vs `v0.2.3` core 11 corpora extract (`n>=5`) |
 | [`19-linux-ext4-v012-vs-v023-extended-verify.json`](./benchmarks/19-linux-ext4-v012-vs-v023-extended-verify.json) | `2026-12-30` | Linux `ext4` (WSL 2) interleaved A/B `v0.1.2` vs `v0.2.3` extended 6 corpora `-t` (`n>=5`) |
 | [`20-linux-ext4-v012-vs-v023-extended-extract.json`](./benchmarks/20-linux-ext4-v012-vs-v023-extended-extract.json) | `2026-12-30` | Linux `ext4` (WSL 2) interleaved A/B `v0.1.2` vs `v0.2.3` extended 6 corpora extract (`n>=5`) |
+| [`wave0-192m-cliff-win.json`](./benchmarks/wave0-192m-cliff-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` `192M` cliff `-t` gate (`single-huge-real`, Windows) |
+| [`wave0-joint-t-j8-win.json`](./benchmarks/wave0-joint-t-j8-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 8T default-`512M` `-t` gate (`n=15`, Windows) |
+| [`wave0-joint-t-j16-win.json`](./benchmarks/wave0-joint-t-j16-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 16T default-`512M` `-t` gate (Windows) |
+| [`wave0-joint-t-j32-win.json`](./benchmarks/wave0-joint-t-j32-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 32T default-`512M` `-t` gate vs `0.1+0.4` (Windows) |
+| [`wave0-joint-ext-j8-win.json`](./benchmarks/wave0-joint-ext-j8-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 8T default-`512M` extract gate (Windows) |
+| [`wave0-joint-ext-j16-win.json`](./benchmarks/wave0-joint-ext-j16-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 16T default-`512M` extract gate (Windows) |
+| [`wave0-joint-ext-j32-win.json`](./benchmarks/wave0-joint-ext-j32-win.json) | `2026-12-30` | Wave `0.2+0.2b+0.3` 32T default-`512M` extract gate vs `0.1+0.4` (Windows) |
 
 ## Reproducing
 

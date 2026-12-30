@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,6 +13,24 @@ pub const MAX_ENTRY_NAME_BYTES: usize = 4096;
 pub const MAX_TAIL_BYTES: usize = 32 * 1024;
 
 static SIDECAR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Explicit 4-state result of inspecting an optional `--seek-index` path.
+/// Only `Missing` and `Loaded` may be written or updated; `BudgetSkipped` and
+/// `Unrecognized` must always be preserved byte-for-byte on disk.
+#[derive(Debug)]
+pub enum SeekIndexLoadState {
+    Missing,
+    Loaded {
+        store: SeekIndexStore,
+        live_bytes: usize,
+    },
+    BudgetSkipped {
+        file_bytes: u64,
+    },
+    Unrecognized {
+        reason: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryKey {
@@ -68,30 +86,201 @@ impl SeekIndexStore {
         }
     }
 
+    pub fn remove(&mut self, key: &EntryKey) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| &e.key != key);
+        self.entries.len() != before
+    }
+
+    /// Exact encoded byte length of this store in `UZPX0001` format.
+    pub fn encoded_size(&self) -> usize {
+        let mut total = 16usize; // 8-byte magic + entry_count + flags
+        for entry in self.entries.iter().take(MAX_ENTRIES) {
+            total = total.saturating_add(36 + entry.key.name.len());
+            for sp in entry.splits.iter().take(MAX_SPLITS_PER_ENTRY) {
+                total = total.saturating_add(10 + sp.tail.len());
+            }
+        }
+        total
+    }
+
+    /// Conservative live heap memory retained by this decoded store.
+    pub fn live_memory_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            + self.entries.capacity().saturating_mul(std::mem::size_of::<EntrySeekHints>());
+        for entry in &self.entries {
+            total = total
+                .saturating_add(entry.key.name.capacity())
+                .saturating_add(
+                    entry
+                        .splits
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<SeekSplit>()),
+                );
+            for sp in &entry.splits {
+                total = total.saturating_add(sp.tail.capacity());
+            }
+        }
+        total
+    }
+
+    /// Thin a split list in place by keeping every second split (preserving ascending `start_bit`).
+    pub fn thin_splits_halve(splits: &mut Vec<SeekSplit>) {
+        if splits.len() <= 1 {
+            splits.clear();
+            return;
+        }
+        let mut write_idx = 0usize;
+        for read_idx in (0..splits.len()).step_by(2) {
+            if write_idx != read_idx {
+                splits.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+        splits.truncate(write_idx);
+        splits.shrink_to_fit();
+    }
+
+    /// Best-effort thinning so the encoded representation fits within
+    /// `max_encoded_bytes.min(MAX_SIDECAR_BYTES)`. Returns `true` if the store fits.
+    pub fn fit_within_limits(&mut self, max_encoded_bytes: usize) -> bool {
+        let cap = max_encoded_bytes.min(MAX_SIDECAR_BYTES);
+        if cap < 16 {
+            return false;
+        }
+        if self.entries.len() > MAX_ENTRIES {
+            self.entries.truncate(MAX_ENTRIES);
+        }
+        for entry in &mut self.entries {
+            if entry.splits.len() > MAX_SPLITS_PER_ENTRY {
+                while entry.splits.len() > MAX_SPLITS_PER_ENTRY {
+                    Self::thin_splits_halve(&mut entry.splits);
+                }
+            }
+        }
+        while self.encoded_size() > cap {
+            let Some((best_idx, best_len)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (i, e.splits.len()))
+                .max_by_key(|&(_, len)| len)
+            else {
+                return false;
+            };
+            if best_len <= 1 {
+                // Drop empty/single-split entries if even minimal entries exceed budget.
+                self.entries.remove(best_idx);
+                if self.entries.is_empty() {
+                    return self.encoded_size() <= cap;
+                }
+            } else {
+                Self::thin_splits_halve(&mut self.entries[best_idx].splits);
+            }
+        }
+        self.entries.retain(|e| !e.splits.is_empty());
+        self.encoded_size() <= cap
+    }
+
+    /// Bounded 4-state loader for an untrusted sidecar file.
+    /// Enforces `max_budget_bytes` (covering raw parse buffer + decoded store concurrently)
+    /// and never classifies non-sidecar or unreadable files as `Missing`.
+    pub fn load_untrusted_bounded(path: &Path, max_budget_bytes: usize) -> SeekIndexLoadState {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return SeekIndexLoadState::Missing,
+            Err(e) => {
+                return SeekIndexLoadState::Unrecognized {
+                    reason: format!("cannot stat seek-index: {e}"),
+                };
+            }
+        };
+        if !meta.file_type().is_file() {
+            return SeekIndexLoadState::Unrecognized {
+                reason: "target is not a regular file".to_owned(),
+            };
+        }
+        let mut file = match open_readonly_nofollow(path) {
+            Ok(f) => f,
+            Err(e) => {
+                return SeekIndexLoadState::Unrecognized {
+                    reason: format!("cannot open seek-index: {e}"),
+                };
+            }
+        };
+        let mut magic = [0u8; 8];
+        let mut read_magic = 0usize;
+        while read_magic < magic.len() {
+            match file.read(&mut magic[read_magic..]) {
+                Ok(0) => break,
+                Ok(n) => read_magic += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return SeekIndexLoadState::Unrecognized {
+                        reason: format!("cannot read seek-index header: {e}"),
+                    };
+                }
+            }
+        }
+        if read_magic < 8 || magic != SEEK_INDEX_MAGIC {
+            return SeekIndexLoadState::Unrecognized {
+                reason: "existing file does not start with UZPX0001 magic".to_owned(),
+            };
+        }
+        let file_len = meta.len();
+        if file_len > MAX_SIDECAR_BYTES as u64 {
+            return SeekIndexLoadState::Unrecognized {
+                reason: format!("existing sidecar exceeds {MAX_SIDECAR_BYTES}-byte format limit"),
+            };
+        }
+        // Parsing holds both raw `buf` and decoded `SeekIndexStore` concurrently.
+        let est_parse_peak = (file_len as usize).saturating_mul(2).saturating_add(4096);
+        if est_parse_peak > max_budget_bytes {
+            return SeekIndexLoadState::BudgetSkipped {
+                file_bytes: file_len,
+            };
+        }
+        let mut buf = Vec::new();
+        let cap_hint = (file_len as usize).min(MAX_SIDECAR_BYTES);
+        buf.reserve_exact(cap_hint);
+        buf.extend_from_slice(&magic);
+        let rem_limit = (MAX_SIDECAR_BYTES + 1).saturating_sub(8) as u64;
+        if file.take(rem_limit).read_to_end(&mut buf).is_err() {
+            return SeekIndexLoadState::Unrecognized {
+                reason: "failed reading seek-index payload".to_owned(),
+            };
+        }
+        if buf.len() > MAX_SIDECAR_BYTES {
+            return SeekIndexLoadState::Unrecognized {
+                reason: format!("existing sidecar exceeds {MAX_SIDECAR_BYTES}-byte format limit"),
+            };
+        }
+        if buf.len().saturating_mul(2) > max_budget_bytes {
+            return SeekIndexLoadState::BudgetSkipped {
+                file_bytes: buf.len() as u64,
+            };
+        }
+        let Some(store) = Self::decode_bytes(&buf) else {
+            return SeekIndexLoadState::Unrecognized {
+                reason: "corrupt or unsupported UZPX0001 payload".to_owned(),
+            };
+        };
+        let live_bytes = store.live_memory_bytes();
+        if live_bytes > max_budget_bytes {
+            return SeekIndexLoadState::BudgetSkipped {
+                file_bytes: buf.len() as u64,
+            };
+        }
+        SeekIndexLoadState::Loaded { store, live_bytes }
+    }
+
     /// Best-effort bounded parser for an untrusted sidecar file.
     /// Any missing file, symlink, oversize file, or malformed payload returns an empty store.
     pub fn load_untrusted(path: &Path) -> Self {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return Self::default();
-        };
-        if !meta.file_type().is_file() || meta.len() > MAX_SIDECAR_BYTES as u64 {
-            return Self::default();
+        match Self::load_untrusted_bounded(path, usize::MAX) {
+            SeekIndexLoadState::Loaded { store, .. } => store,
+            _ => Self::default(),
         }
-        let Ok(file) = fs::File::open(path) else {
-            return Self::default();
-        };
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_SIDECAR_BYTES));
-        if file
-            .take((MAX_SIDECAR_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            return Self::default();
-        }
-        if buf.len() > MAX_SIDECAR_BYTES {
-            return Self::default();
-        }
-        Self::decode_bytes(&buf).unwrap_or_default()
     }
 
     pub fn decode_bytes(buf: &[u8]) -> Option<Self> {
@@ -191,16 +380,10 @@ impl SeekIndexStore {
     }
 
     /// Write the sidecar atomically via an owner-only sibling temp file (`0600` on Unix),
-    /// refusing to overwrite symlinks or directories.
+    /// refusing to overwrite symlinks, directories, or any existing file that does not
+    /// start with the `UZPX0001` magic (re-checked immediately before atomic replace).
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && !meta.file_type().is_file()
-        {
-            return Err(UnzippyError::runtime(format!(
-                "refusing to overwrite non-regular seek-index target '{}'",
-                path.display()
-            )));
-        }
+        verify_target_safe_to_replace(path)?;
         let encoded = self.encode_bytes()?;
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -243,19 +426,74 @@ impl SeekIndexStore {
             })?;
         drop(tmp_file);
 
-        // Re-check destination immediately before atomic replace.
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && !meta.file_type().is_file()
-        {
-            return Err(UnzippyError::runtime(format!(
-                "refusing to overwrite non-regular seek-index target '{}'",
-                path.display()
-            )));
-        }
+        // Re-check destination immediately before atomic replace (O40 + O46):
+        // refuses non-regular files AND any file created mid-run without `UZPX0001` magic.
+        verify_target_safe_to_replace(path)?;
         replace_file_atomic(&tmp_path, path)?;
         cleanup.0 = None;
         Ok(())
     }
+}
+
+fn verify_target_safe_to_replace(path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(UnzippyError::runtime(format!(
+                "cannot stat seek-index target '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(UnzippyError::runtime(format!(
+            "refusing to overwrite non-regular seek-index target '{}'",
+            path.display()
+        )));
+    }
+    let mut f = open_readonly_nofollow(path).map_err(|e| {
+        UnzippyError::runtime(format!(
+            "refusing to overwrite unreadable seek-index target '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let mut magic = [0u8; 8];
+    let mut got = 0usize;
+    while got < magic.len() {
+        match f.read(&mut magic[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(UnzippyError::runtime(format!(
+                    "refusing to overwrite seek-index target '{}': {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if got < 8 || magic != SEEK_INDEX_MAGIC {
+        return Err(UnzippyError::runtime(format!(
+            "refusing to overwrite non-sidecar file '{}' (missing UZPX0001 magic)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_readonly_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_readonly_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new().read(true).open(path)
 }
 
 #[cfg(unix)]
@@ -367,5 +605,107 @@ mod tests {
         let mut bad_magic = bytes;
         bad_magic[0] = b'X';
         assert!(SeekIndexStore::decode_bytes(&bad_magic).is_none());
+    }
+
+    #[test]
+    fn seek_index_4096_split_boundary_thins_cleanly_within_max_sidecar_bytes() {
+        let mut splits = Vec::with_capacity(MAX_SPLITS_PER_ENTRY);
+        for i in 0..MAX_SPLITS_PER_ENTRY {
+            splits.push(SeekSplit {
+                start_bit: ((i as u64) + 1) * 100_000,
+                tail: vec![(i & 0xFF) as u8; MAX_TAIL_BYTES],
+            });
+        }
+        let mut store = SeekIndexStore::default();
+        store.upsert(EntrySeekHints {
+            key: EntryKey {
+                data_offset: 64,
+                comp_size: 600_000_000,
+                uncomp_size: 20_000_000_000,
+                crc32: 0x1234_5678,
+                name: "huge_19g.bin".to_owned(),
+            },
+            splits,
+        });
+        assert!(
+            store.encoded_size() > MAX_SIDECAR_BYTES,
+            "4096 full 32 KiB splits must exceed MAX_SIDECAR_BYTES before thinning"
+        );
+        assert!(store.fit_within_limits(MAX_SIDECAR_BYTES));
+        assert!(store.encoded_size() <= MAX_SIDECAR_BYTES);
+        assert_eq!(store.entries[0].splits.len(), MAX_SPLITS_PER_ENTRY / 2);
+        let encoded = store.encode_bytes().unwrap();
+        assert!(encoded.len() <= MAX_SIDECAR_BYTES);
+        let decoded = SeekIndexStore::decode_bytes(&encoded).unwrap();
+        assert_eq!(decoded.entries[0].splits.len(), MAX_SPLITS_PER_ENTRY / 2);
+    }
+
+    #[test]
+    fn seek_index_load_states_and_non_destructive_save() {
+        let td = std::env::temp_dir().join(format!(
+            "unzippy_seek_states_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        // Missing
+        let missing = td.join("missing.uzpx");
+        assert!(matches!(
+            SeekIndexStore::load_untrusted_bounded(&missing, 1024 * 1024),
+            SeekIndexLoadState::Missing
+        ));
+
+        // Unrecognized: plain text, empty, newer version magic, truncated UZPX0001
+        for (name, bytes) in [
+            ("notes.txt", b"important notes".as_slice()),
+            ("empty.dat", b"".as_slice()),
+            ("v2.uzpx", b"UZPX0002\x00\x00\x00\x00\x00\x00\x00\x00".as_slice()),
+            ("trunc.uzpx", b"UZPX0001\x01\x00\x00".as_slice()),
+        ] {
+            let p = td.join(name);
+            fs::write(&p, bytes).unwrap();
+            assert!(
+                matches!(
+                    SeekIndexStore::load_untrusted_bounded(&p, 1024 * 1024),
+                    SeekIndexLoadState::Unrecognized { .. }
+                ),
+                "expected Unrecognized for {name}"
+            );
+            // Save must refuse to overwrite non-UZPX0001 files (and preserve byte-for-byte).
+            if !bytes.starts_with(&SEEK_INDEX_MAGIC) {
+                let st = SeekIndexStore::default();
+                assert!(st.save_atomic(&p).is_err());
+                assert_eq!(fs::read(&p).unwrap(), bytes);
+            }
+        }
+
+        // Valid UZPX0001 -> Loaded under sufficient budget, BudgetSkipped under tiny budget
+        let valid_p = td.join("valid.uzpx");
+        let mut store = SeekIndexStore::default();
+        store.upsert(EntrySeekHints {
+            key: EntryKey {
+                data_offset: 64,
+                comp_size: 200_000,
+                uncomp_size: 1_000_000,
+                crc32: 0xAA,
+                name: "x.bin".to_owned(),
+            },
+            splits: vec![SeekSplit {
+                start_bit: 1024,
+                tail: vec![0x42; 32 * 1024],
+            }],
+        });
+        store.save_atomic(&valid_p).unwrap();
+        assert!(matches!(
+            SeekIndexStore::load_untrusted_bounded(&valid_p, 1024 * 1024),
+            SeekIndexLoadState::Loaded { .. }
+        ));
+        assert!(matches!(
+            SeekIndexStore::load_untrusted_bounded(&valid_p, 1024),
+            SeekIndexLoadState::BudgetSkipped { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&td);
     }
 }

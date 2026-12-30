@@ -1,5 +1,5 @@
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,9 +23,11 @@ use crate::parallel_codecs::{
 use crate::parallel_deflate::{ParallelDeflateOutcome, decode_deflate_parallel};
 use crate::plan::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan,
-    entry_matches_any, filter_plan, normalize_match_path,
+    collision_key, entry_matches_any, filter_plan, normalize_match_path,
 };
-use crate::seek_index::{EntryKey, EntrySeekHints, SeekIndexStore};
+use crate::seek_index::{
+    EntryKey, EntrySeekHints, MAX_SIDECAR_BYTES, SeekIndexLoadState, SeekIndexStore,
+};
 use crate::zip::{
     CREATOR_MACOS, CREATOR_UNIX, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED, FLAG_STRONG_ENCRYPT,
     METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, decode_entry_name, parse_index,
@@ -811,6 +813,216 @@ impl WorkerState {
     }
 }
 
+pub(crate) struct SeekRecorder {
+    max_budget: usize,
+    used_bytes: usize,
+    upserts: Vec<EntrySeekHints>,
+    removals: Vec<EntryKey>,
+}
+
+impl SeekRecorder {
+    fn new(max_budget: usize) -> Self {
+        Self {
+            max_budget,
+            used_bytes: 0,
+            upserts: Vec::new(),
+            removals: Vec::new(),
+        }
+    }
+
+    fn remaining_budget(&self) -> usize {
+        self.max_budget.saturating_sub(self.used_bytes)
+    }
+
+    fn push_upsert(&mut self, entry: EntrySeekHints) {
+        let cost: usize = entry
+            .key
+            .name
+            .len()
+            .saturating_add(
+                entry
+                    .splits
+                    .iter()
+                    .map(|s| s.tail.len().saturating_add(std::mem::size_of::<crate::seek_index::SeekSplit>()))
+                    .sum::<usize>(),
+            );
+        if self.used_bytes.saturating_add(cost) <= self.max_budget {
+            self.used_bytes = self.used_bytes.saturating_add(cost);
+            self.upserts.push(entry);
+        }
+    }
+
+    fn push_removal(&mut self, key: EntryKey) {
+        self.removals.push(key);
+    }
+}
+
+/// Normalize lexical `.` / `..` components and canonicalize the deepest existing on-disk
+/// ancestor so symlinked output directories (`O48`) resolve to their real path before comparing.
+fn resolve_path_for_collision(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    // Lexical normalization first so `a/b/../c` collapses before walking ancestors.
+    let mut norm = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !norm.pop() {
+                    norm.push(comp);
+                }
+            }
+            other => norm.push(other),
+        }
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = norm.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = strip_verbatim_prefix(canon);
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return strip_verbatim_prefix(norm);
+        };
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => return strip_verbatim_prefix(norm),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    p
+}
+
+fn path_collision_parts(resolved: &Path) -> (String, Vec<String>) {
+    let mut prefix_key = String::new();
+    let mut parts = Vec::new();
+    for comp in resolved.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_key = p.as_os_str().to_string_lossy().to_ascii_uppercase();
+            }
+            Component::RootDir => {
+                prefix_key.push('/');
+            }
+            Component::Normal(s) => {
+                parts.push(collision_key(&s.to_string_lossy()));
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    (prefix_key, parts)
+}
+
+/// Reject `--seek-index` if it points to the input archive itself (by OS file ID, `O40`).
+fn reject_seek_index_matching_archive(archive: &ArchiveFile, seek_path: &Path) -> Result<()> {
+    if let Ok(f) = std::fs::File::open(seek_path)
+        && let Ok(sid) = crate::io::file_id(&f)
+        && sid == archive.id()
+    {
+        return Err(UnzippyError::usage(format!(
+            "--seek-index '{}' cannot point to the input archive",
+            seek_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Exclude `--seek-index` from all planned extraction destinations (`O47` + `O48`)
+/// using on-disk resolved paths and OS-aware `collision_key` matching before any write.
+fn reject_seek_index_matching_planned_outputs(
+    dest_dir: &Path,
+    plan: &ExtractionPlan,
+    seek_path: &Path,
+) -> Result<()> {
+    let dest_resolved = resolve_path_for_collision(dest_dir);
+    let seek_resolved = resolve_path_for_collision(seek_path);
+    let (dest_pref, dest_parts) = path_collision_parts(&dest_resolved);
+    let (seek_pref, seek_parts) = path_collision_parts(&seek_resolved);
+
+    if dest_pref != seek_pref
+        || seek_parts.len() < dest_parts.len()
+        || seek_parts[..dest_parts.len()] != dest_parts[..]
+    {
+        return Ok(());
+    }
+    let rel = &seek_parts[dest_parts.len()..];
+    if rel.is_empty() {
+        return Err(UnzippyError::usage(format!(
+            "--seek-index '{}' cannot equal destination directory '{}'",
+            seek_path.display(),
+            dest_dir.display()
+        )));
+    }
+
+    let mut cur_dir = 0u32;
+    for (idx, comp_key) in rel.iter().enumerate() {
+        let is_last = idx + 1 == rel.len();
+        // Check planned files in `cur_dir`.
+        for e in &plan.entries {
+            if !e.is_dir
+                && !e.is_root_marker
+                && e.parent_dir == cur_dir
+                && collision_key(&e.file_name) == *comp_key
+            {
+                return Err(UnzippyError::usage(format!(
+                    "--seek-index '{}' collides with planned extraction output '{}'",
+                    seek_path.display(),
+                    e.display_name
+                )));
+            }
+        }
+        // Check child directories in `cur_dir`.
+        let matching_child = plan.dirs.iter().enumerate().skip(1).find_map(|(d_idx, dn)| {
+            if dn.parent == cur_dir && collision_key(&dn.name) == *comp_key {
+                Some(d_idx as u32)
+            } else {
+                None
+            }
+        });
+        if is_last {
+            if matching_child.is_some() {
+                return Err(UnzippyError::usage(format!(
+                    "--seek-index '{}' collides with planned extraction directory",
+                    seek_path.display()
+                )));
+            }
+            return Ok(());
+        }
+        match matching_child {
+            Some(next_dir) => cur_dir = next_dir,
+            None => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
 pub fn run(
     archive_path: &Path,
     dest_dir: &Path,
@@ -827,6 +1039,9 @@ pub fn run(
 
     // Stage 0: Open archive.
     let archive = ArchiveFile::open(archive_path)?;
+    if let Some(seek_path) = opts.seek_index.as_deref() {
+        reject_seek_index_matching_archive(&archive, seek_path)?;
+    }
 
     // Stage 1: Parse EOCD / ZIP64 / Central Directory (exit 3 on rejection).
     let index = parse_index(&archive, opts.max_index_mem)?;
@@ -841,6 +1056,12 @@ pub fn run(
     let plan = build_plan(&index, &limits)?;
     drop(index);
     let plan = filter_plan(plan, &opts.patterns);
+
+    if !opts.verify_only
+        && let Some(seek_path) = opts.seek_index.as_deref()
+    {
+        reject_seek_index_matching_planned_outputs(dest_dir, &plan, seek_path)?;
+    }
 
     if plan.entries.is_empty() && !opts.patterns.is_empty() {
         return Ok(ExtractStats {
@@ -905,12 +1126,44 @@ pub fn run(
     };
 
     let pool = SharedBudgetPool::new(mem_plan.shared_pool_cap);
-    let loaded_seek_index = opts
-        .seek_index
-        .as_deref()
-        .map(SeekIndexStore::load_untrusted);
-    let recorded_seek_entries: Mutex<Vec<EntrySeekHints>> = Mutex::new(Vec::new());
-    let seek_recorder_opt = opts.seek_index.as_ref().map(|_| &recorded_seek_entries);
+    let remaining_index_budget = opts.max_index_mem.saturating_sub(plan.planner_bytes);
+    let mut peak_index_bytes = plan.planner_bytes;
+    let (loaded_seek_index, can_save_seek_index, loaded_seek_live_bytes) =
+        if let Some(seek_path) = opts.seek_index.as_deref() {
+            match SeekIndexStore::load_untrusted_bounded(seek_path, remaining_index_budget) {
+                SeekIndexLoadState::Missing => (None, true, 0usize),
+                SeekIndexLoadState::Loaded { store, live_bytes } => {
+                    peak_index_bytes =
+                        peak_index_bytes.max(plan.planner_bytes.saturating_add(live_bytes));
+                    (Some(store), true, live_bytes)
+                }
+                SeekIndexLoadState::BudgetSkipped { file_bytes } => {
+                    eprintln!(
+                        "unzippy: warning: skipping seek-index '{}' ({file_bytes} bytes exceeds remaining --max-index-mem); existing file preserved",
+                        seek_path.display()
+                    );
+                    (None, false, 0usize)
+                }
+                SeekIndexLoadState::Unrecognized { reason } => {
+                    eprintln!(
+                        "unzippy: warning: ignoring seek-index '{}' ({reason}); existing file preserved",
+                        seek_path.display()
+                    );
+                    (None, false, 0usize)
+                }
+            }
+        } else {
+            (None, false, 0usize)
+        };
+    let record_budget = remaining_index_budget
+        .saturating_sub(loaded_seek_live_bytes)
+        .min(MAX_SIDECAR_BYTES);
+    let recorded_seek_entries: Mutex<SeekRecorder> = Mutex::new(SeekRecorder::new(record_budget));
+    let seek_recorder_opt = if can_save_seek_index {
+        Some(&recorded_seek_entries)
+    } else {
+        None
+    };
     let mut stats = ExtractStats {
         workers_used: workers,
         ..ExtractStats::default()
@@ -1475,21 +1728,48 @@ pub fn run(
         }
     }
 
-    if let Some(seek_path) = opts.seek_index.as_deref() {
-        let new_entries = recorded_seek_entries
+    if can_save_seek_index
+        && let Some(seek_path) = opts.seek_index.as_deref()
+    {
+        let rec = recorded_seek_entries
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
-        if !new_entries.is_empty() {
+        if !rec.upserts.is_empty() || !rec.removals.is_empty() {
             let mut store = loaded_seek_index.unwrap_or_default();
-            for e in new_entries {
+            for key in rec.removals {
+                store.remove(&key);
+            }
+            for e in rec.upserts {
                 store.upsert(e);
             }
-            store.save_atomic(seek_path)?;
+            let live_after = store.live_memory_bytes();
+            let max_save_enc = remaining_index_budget
+                .saturating_sub(live_after)
+                .min(MAX_SIDECAR_BYTES);
+            if store.fit_within_limits(max_save_enc) {
+                let enc_bytes = store.encoded_size();
+                peak_index_bytes = peak_index_bytes.max(
+                    plan.planner_bytes
+                        .saturating_add(store.live_memory_bytes())
+                        .saturating_add(enc_bytes),
+                );
+                if let Err(e) = store.save_atomic(seek_path) {
+                    eprintln!(
+                        "unzippy: warning: could not save seek-index '{}': {e}",
+                        seek_path.display()
+                    );
+                }
+            } else {
+                eprintln!(
+                    "unzippy: warning: skipping seek-index save for '{}' (exceeds --max-index-mem or format limit)",
+                    seek_path.display()
+                );
+            }
         }
     }
 
     stats.peak_pool_retained = pool.peak_retained_bytes();
-    stats.peak_index_bytes = plan.planner_bytes;
+    stats.peak_index_bytes = peak_index_bytes;
     stats.dos_time_os_calls = crate::zip::dos_time_os_calls().saturating_sub(dos_calls_before);
     stats.elapsed = t0.elapsed();
     Ok(stats)
@@ -1561,7 +1841,7 @@ pub(crate) fn process_entry(
     par_workers: usize,
     max_par_pool_bytes: usize,
     seek_store: Option<&SeekIndexStore>,
-    seek_recorder: Option<&Mutex<Vec<EntrySeekHints>>>,
+    seek_recorder: Option<&Mutex<SeekRecorder>>,
     opts: &ExtractOptions,
     pool: &SharedBudgetPool,
     cancel: &AtomicBool,
@@ -1940,7 +2220,9 @@ pub(crate) fn process_entry(
         let mut entry_recorded_splits = None;
         let entry_key = entry_key_for_par;
         let entry_seek_hints = entry_seek_hints_for_par;
-        let record_seek = seek_recorder.is_some() && entry_seek_hints.is_none();
+        let record_seek_max_bytes = seek_recorder
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).remaining_budget())
+            .unwrap_or(0);
         fs.write_entry_file(
             &plan.dirs,
             entry.parent_dir,
@@ -1969,7 +2251,7 @@ pub(crate) fn process_entry(
                             permit.bytes(),
                             false,
                             entry_seek_hints,
-                            record_seek,
+                            record_seek_max_bytes,
                             &entry.display_name,
                             cancel,
                             live_progress,
@@ -2241,12 +2523,16 @@ pub(crate) fn process_entry(
         }
         ws.seek_hint_chunks_verified += entry_hint_verified;
         ws.seek_hint_rejected |= entry_hint_rejected;
-        if let (Some(rec), Some(key), Some(splits)) =
-            (seek_recorder, entry_key, entry_recorded_splits)
-        {
-            rec.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(EntrySeekHints { key, splits });
+        if let (Some(rec), Some(key)) = (seek_recorder, entry_key) {
+            if let Some(splits) = entry_recorded_splits {
+                rec.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_upsert(EntrySeekHints { key, splits });
+            } else if entry_hint_rejected {
+                rec.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_removal(key);
+            }
         }
     } else {
         let mut par_done = false;
@@ -2257,7 +2543,9 @@ pub(crate) fn process_entry(
             {
                 let entry_key = entry_key_for_par;
                 let entry_seek_hints = entry_seek_hints_for_par;
-                let record_seek = seek_recorder.is_some() && entry_seek_hints.is_none();
+                let record_seek_max_bytes = seek_recorder
+                    .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).remaining_budget())
+                    .unwrap_or(0);
                 let res = decode_deflate_parallel(
                     archive,
                     lfh.data_offset,
@@ -2268,7 +2556,7 @@ pub(crate) fn process_entry(
                     permit.bytes(),
                     true,
                     entry_seek_hints,
-                    record_seek,
+                    record_seek_max_bytes,
                     &entry.display_name,
                     cancel,
                     live_progress,
@@ -2287,18 +2575,27 @@ pub(crate) fn process_entry(
                         }
                         ws.seek_hint_chunks_verified += hint_chunks_verified;
                         ws.seek_hint_rejected |= hint_rejected;
-                        if let (Some(rec), Some(key), Some(splits)) =
-                            (seek_recorder, entry_key, recorded_splits)
-                        {
-                            rec.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(EntrySeekHints { key, splits });
+                        if let (Some(rec), Some(key)) = (seek_recorder, entry_key) {
+                            if let Some(splits) = recorded_splits {
+                                rec.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_upsert(EntrySeekHints { key, splits });
+                            } else if hint_rejected {
+                                rec.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_removal(key);
+                            }
                         }
                         par_done = true;
                     }
                     ParallelDeflateOutcome::FallbackToSerial => {
                         if entry_seek_hints.is_some() {
                             ws.seek_hint_rejected = true;
+                            if let (Some(rec), Some(key)) = (seek_recorder, entry_key) {
+                                rec.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_removal(key);
+                            }
                         }
                     }
                 }
