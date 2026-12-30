@@ -7,7 +7,7 @@ Ultra-fast, safe, multi-threaded `.zip` extractor written in Rust for Windows, L
 ## Highlights
 
 - **#1 on 11/11 Windows benchmark corpora** vs `ripunzip 2.0.3` (`1.14×–8.85×` faster), `bsdtar 3.8.9` (`1.2×–4.6×`), `7-Zip 26.05` (`1.8×–10×`), and `Info-ZIP 6.00` (`2.5×–28×`).
-- **Barrier-free speculative parallel DEFLATE:** Unpacks single huge Deflate entries across all CPU cores using pipelined zero-alloc Stage A boundary discovery, an M4.1 `< 384 KiB` entropy micro-probe, a register-hoisted branchless `u64` marker decoder, clean-chunk AVX2/NEON narrowing, Stored-start `libdeflate` bypass, and speculative direct cascade—pushing single-entry verification up to **11.3 GiB/s** (or **48.1 GiB/s** with `--seek-index`) and beating macOS `ditto` by **1.86×–3.3×** on real-world multi-gigabyte archives.
+- **Barrier-free speculative parallel DEFLATE:** Unpacks single huge Deflate entries across all CPU cores using pipelined zero-alloc Stage A boundary discovery, an M4.1 `< 384 KiB` entropy micro-probe, a register-hoisted branchless `u64` marker decoder, clean-chunk AVX2/NEON narrowing, Stored-start `libdeflate` bypass, and speculative direct cascade—pushing single-entry verification up to **11.3 GiB/s** (or **48.1 GiB/s** with `--seek-index`) and beating macOS `ditto` by **4.10×–4.33×** on real-world multi-gigabyte archives (`3.51s` normal extract, `3.32s` with `--seek-index`, `1.99s` `-t` with `--seek-index`).
 - **Parallel Stored & multi-frame Zstd + positioned async I/O:** Multi-core chunked Stored & multi-frame Zstd decompression with zero-copy multi-handle Windows `FILE_FLAG_OVERLAPPED` writes and Linux `O_TMPFILE` + `pwrite` + atomic `linkat` publication (`4.35 GiB/s` on Linux `ext4`).
 - **Daily-driver CLI:** Zero-decompression listing (`-l`/`--list`), glob entry filtering (`unzippy archive.zip "*.tif" "docs/*"` with automatic unneeded-directory pruning), integrity verification (`-t`), live TTY progress, and opt-in verified seek-index sidecars (`--seek-index`).
 - **Strict safety & bounded memory:** Outermost-first EOCD/ZIP64 discovery (blocks nested comment-ZIP takeover), upfront Central Directory non-overlap & `1032:1` Deflate zip-bomb checks, anchored parent handles (`NtCreateFile` / `openat` + `O_NOFOLLOW`), NTFS `$UpCase`-accurate collision checks (`straße.txt` and `strasse.txt` coexist), atomic `-f` overwrite, universal RAII `FileGuard` cleanup, and hard `--max-mem` / `--max-index-mem` caps.
@@ -150,14 +150,20 @@ Full benchmark history, progression sweeps (`v0.1.2 → v0.3.0`), and archived r
 | `huge-plus-many` extract (mixed 512 MiB + 40×5 MiB) | 0.2615s | **0.1514s** | **1.73×** | — |
 | `repro-2pct-128m` extract (2%-compressed proxy) | 0.0685s | **0.0513s** | **1.34×** | **2.5 GiB/s** |
 
-### Real-World macOS Apple Silicon (5.32 GiB `sksTradhojd04.zip`, 2%-Compressed GeoTIFF)
+### Real-World macOS Apple Silicon (Apple M2 8C, 5.32 GiB `sksTradhojd04.zip`, 2%-Compressed GeoTIFF)
 
 | Tool | Wall Time | Throughput | Speedup vs `ditto` |
 |---|---:|---:|---:|
-| **`unzippy v0.1.2 -t`** (8T) | **4.37s** | **1,245.6 MiB/s** | **3.29× faster** |
-| **`unzippy v0.1.1` extract** (8T) | **7.72s** | **705.0 MiB/s** | **1.86× faster** |
+| **`unzippy v0.3.0 --seek-index -t`** (8T) | **1.99s** | **2,740.4 MiB/s** | **7.25×** (`2.20×` vs `v0.1.2`) |
+| **`unzippy v0.3.0 -t`** (8T, warm pass 1 / run 1) | **2.31s / 2.64s** | **2,361.1 / 2,063.4 MiB/s** | **6.24× / 5.46×** |
+| **`unzippy v0.3.0 --seek-index`** extract (8T) | **3.32s** | **1,639.3 MiB/s** | **4.33× faster** |
+| **`unzippy v0.3.0`** extract (8T) | **3.51s** | **1,550.1 MiB/s** | **4.10× faster** |
+| `unzippy v0.1.2 -t` (8T) | 4.37s | 1,245.6 MiB/s | 3.29× |
+| `unzippy v0.1.1` extract (8T) | 7.72s | 705.0 MiB/s | 1.86× |
 | macOS `ditto -xk` (Finder engine) | 14.40s | 378.1 MiB/s | 1.00× |
 | `unzippy -j 1 -t` (single-core) | 17.13s | 317.8 MiB/s | 0.84× |
+
+*Note (`M3.4` macOS I/O verdict): `UNZIPPY_MACOS_NOCACHE=1` regressed APFS extraction by 26% (`4.43s` vs `3.51s`), and on `-t` both `UNZIPPY_MACOS_NOCACHE=1` (`2.28s`) and `UNZIPPY_MACOS_RDADVISE=1` (`2.29s`) were within ~1% of warm normal (`2.31s`). Both remain opt-in OFF by default.*
 
 ### Opt-In Verified Seek-Index Sidecar (`--seek-index`, `v0.3.0`)
 
@@ -173,7 +179,7 @@ Full benchmark history, progression sweeps (`v0.1.2 → v0.3.0`), and archived r
 
 ## Experimental Prototypes
 
-- [`proto/metal_deflate_probe/`](proto/metal_deflate_probe/README.md): Standalone Apple Silicon Metal GPU DEFLATE kill-gate prototype (`swiftc`, zero Xcode dependencies) to evaluate GPU UMA throughput against multi-core CPU before considering GPU integration.
+- [`proto/metal_deflate_probe/`](proto/metal_deflate_probe/README.md): Standalone Apple Silicon Metal GPU DEFLATE kill-gate prototype (`swiftc`, zero Xcode dependencies). Tested on Apple M2 (`UMA=true`, 8 CPU cores): **FAIL** (`0.08×–0.13×` vs 8-core CPU `zlib`, `0.04×–0.06×` vs est. `libdeflate`, threshold `>= 1.50×`), so `unzippy` stays CPU-only.
 
 ## Testing, CI & Fuzzing
 

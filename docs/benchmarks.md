@@ -333,6 +333,40 @@ Measured on Ryzen 7 9800X3D (16T) comparing normal `unzippy` vs `unzippy --seek-
 
 *On Dynamic-Huffman archives (`single-huge-real`, `single-huge`), `--seek-index` eliminates Stage A boundary scanning (`find_cpu_ms = 0`), custom marker decoding (`marker_mib = 0`), and LUT resolution (`resolve_cpu_ms = 0`), running pure parallel `libdeflate` + hardware CRC-32 across all cores from millisecond 0 while preserving 100% untrusted-hint verification.*
 
+## macOS Apple M2 Validation & Kill-Gates (v0.3.0)
+
+### Real-World `sksTradhojd04.zip` Progression (Apple M2 8C, 5.32 GiB, 2%-Compressed GeoTIFF)
+
+| Version / Mode | Wall Time | Throughput | vs macOS `ditto` | vs `v0.1.2` |
+|---|---:|---:|---:|---:|
+| macOS `ditto -xk` (Finder engine) | 14.395s | 378.1 MiB/s | 1.00× | — |
+| `unzippy -j 1 -t` (single-core) | 17.1334s | 317.8 MiB/s | 0.84× | — |
+| `unzippy v0.1.1` extract (8T) | 7.7222s | 705.0 MiB/s | 1.86× | — |
+| `unzippy v0.1.2 -t` (8T) | 4.3708s | 1,245.6 MiB/s | 3.29× | 1.00× |
+| `unzippy v0.3.0` normal `-t` (8T, run 1) | 2.6385s | 2,063.4 MiB/s | 5.46× | 1.66× |
+| `unzippy v0.3.0` `UNZIPPY_MACOS_NOCACHE=1 -t` (8T) | 2.2767s | 2,391.4 MiB/s | 6.32× | 1.92× |
+| `unzippy v0.3.0` `UNZIPPY_MACOS_RDADVISE=1 -t` (8T) | 2.2931s | 2,374.2 MiB/s | 6.28× | 1.91× |
+| `unzippy v0.3.0` normal `-t` (8T, warm pass 1 `--seek-index` build) | 2.3059s | 2,361.1 MiB/s | 6.24× | 1.90× |
+| **`unzippy v0.3.0 --seek-index -t`** (8T, pass 2) | **1.9867s** | **2,740.4 MiB/s** | **7.25×** | **2.20×** |
+| **`unzippy v0.3.0`** normal extract (8T) | **3.5124s** | **1,550.1 MiB/s** | **4.10×** | — |
+| `unzippy v0.3.0` `UNZIPPY_MACOS_NOCACHE=1` extract (8T) | 4.4251s | 1,230.3 MiB/s | 3.25× | *(−26.0% vs normal)* |
+| **`unzippy v0.3.0 --seek-index`** extract (8T) | **3.3212s** | **1,639.3 MiB/s** | **4.33×** | — |
+
+*`M3.4` macOS I/O verdict: keep both `F_NOCACHE` and `F_RDADVISE` **OFF** by default. `UNZIPPY_MACOS_NOCACHE=1` regressed APFS extraction by 26.0% (`3.5124s → 4.4251s`), and on `-t` both `UNZIPPY_MACOS_NOCACHE=1` (`2.2767s`) and `UNZIPPY_MACOS_RDADVISE=1` (`2.2931s`) were within ~1% of warm normal (`2.3059s`).*
+
+### `M4.5` Apple M2 Metal GPU DEFLATE Kill-Gate (`proto/metal_deflate_probe/`)
+
+Measured on **Apple M2 (`UMA=true`, 8 CPU cores)**, median of 3 runs, bit-exactness and CRC-32 verified against 8-core CPU `zlib` (`MTLResourceStorageModeShared` zero-copy buffers, kill-gate threshold `>= 1.50×` vs est. CPU `libdeflate`):
+
+| Workload | Size / Grid | CPU (8C, `zlib` + HW CRC) | Metal GPU (M2 UMA) | GPU / CPU | Est. vs `libdeflate` | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| Stored copy+CRC | 128 MiB (2,048 × 64 KiB) | **0.0059s** (21,679 MiB/s) | 0.0334s (3,830 MiB/s) | 0.18× | — | **FAIL** |
+| Stored copy+CRC | 512 MiB (4,096 × 128 KiB) | **0.0244s** (21,019 MiB/s) | 0.1476s (3,468 MiB/s) | 0.16× | — | **FAIL** |
+| `Z_FIXED` inflate | 128 MiB (2,048 × 64 KiB) | **0.0126s** (10,182 MiB/s) | 0.1527s (838 MiB/s) | 0.08× | 0.04× | **FAIL** |
+| `Z_FIXED` inflate | 512 MiB (4,096 × 128 KiB) | **0.0507s** (10,103 MiB/s) | 0.3997s (1,281 MiB/s) | 0.13× | 0.06× | **FAIL** |
+
+*`M4.5` verdict: **FAIL** — keep CPU-only `libdeflate`; do not add a Metal GPU backend to `src/`.*
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |

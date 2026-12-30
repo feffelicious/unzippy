@@ -389,7 +389,7 @@ for i in 0..<numChunks {
     storedDescs.append(ChunkDesc(in_offset: UInt32(outOff), in_len: UInt32(chunkBytes), out_offset: UInt32(outOff), out_len: UInt32(chunkBytes)))
     let clen = compChunksPtr[i].count
     compChunksPtr[i].withUnsafeBufferPointer { cp in
-        memcpy(fixedInPtr.advanced(by: compCursor), cp.baseAddress!, clen)
+        _ = memcpy(fixedInPtr.advanced(by: compCursor), cp.baseAddress!, clen)
     }
     fixedDescs.append(ChunkDesc(in_offset: UInt32(compCursor), in_len: UInt32(clen), out_offset: UInt32(outOff), out_len: UInt32(chunkBytes)))
     compCursor += clen
