@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use crate::error::{Result, UnzippyError};
 use crate::zip::{
-    ArchiveIndex, CREATOR_MACOS, CREATOR_UNIX, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED,
+    ArchiveIndex, CREATOR_MACOS, CREATOR_UNIX, DosTimeCache, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED,
     FLAG_STRONG_ENCRYPT, METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD,
 };
 
@@ -121,6 +121,7 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
     let mut total_files = 0usize;
     let mut total_uncomp_bytes = 0u64;
     let mut root_marker_seen = false;
+    let mut dos_time_cache = DosTimeCache::new(DosTimeCache::DEFAULT_MAX_ENTRIES);
 
     for (entry_idx, raw) in index.entries.iter().enumerate() {
         let name = crate::zip::decode_entry_name(index.name_bytes(raw), raw.flags)?;
@@ -351,7 +352,7 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
         let mtime = if is_dir || !limits.resolve_times {
             raw.utc_mtime
         } else {
-            raw.resolve_mtime()
+            dos_time_cache.resolve(raw)
         };
         entries.push(PlannedEntry {
             index_pos: entry_idx,

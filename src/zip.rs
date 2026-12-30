@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 thread_local! {
@@ -928,6 +929,61 @@ fn ntfs_ticks_to_system_time(ticks: u64) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
 }
 
+/// Bounded exact raw `(dos_date, dos_time)` memoization cache for extract and `-l` (Wave 1A-2).
+/// Preserves exact OS local-timezone conversion parity (including calendar edge cases like Feb 31
+/// and DST transitions) while avoiding repeated OS calls for duplicate DOS timestamps.
+pub struct DosTimeCache {
+    map: HashMap<u32, Option<SystemTime>>,
+    max_entries: usize,
+    last_key: u32,
+    last_val: Option<SystemTime>,
+    has_last: bool,
+}
+
+impl DosTimeCache {
+    pub const DEFAULT_MAX_ENTRIES: usize = 16_384;
+
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            max_entries,
+            last_key: 0,
+            last_val: None,
+            has_last: false,
+        }
+    }
+
+    #[inline]
+    pub fn resolve(&mut self, entry: &RawEntry) -> Option<SystemTime> {
+        if let Some(utc) = entry.utc_mtime {
+            return Some(utc);
+        }
+        self.convert(entry.dos_date, entry.dos_time)
+    }
+
+    #[inline]
+    pub fn convert(&mut self, dos_date: u16, dos_time: u16) -> Option<SystemTime> {
+        let key = ((dos_date as u32) << 16) | (dos_time as u32);
+        if self.has_last && self.last_key == key {
+            return self.last_val;
+        }
+        if let Some(&val) = self.map.get(&key) {
+            self.last_key = key;
+            self.last_val = val;
+            self.has_last = true;
+            return val;
+        }
+        let val = dos_datetime_to_local_system_time(dos_date, dos_time);
+        if self.map.len() < self.max_entries {
+            self.map.insert(key, val);
+        }
+        self.last_key = key;
+        self.last_val = val;
+        self.has_last = true;
+        val
+    }
+}
+
 /// Convert DOS date/time to UTC `SystemTime`, interpreting the input as LOCAL time
 /// per PKWARE APPNOTE §4.4.6 (returns `None` on out-of-range fields).
 pub fn dos_datetime_to_local_system_time(dos_date: u16, dos_time: u16) -> Option<SystemTime> {
@@ -1109,5 +1165,43 @@ mod tests {
 
         // Invalid next_lfh_offset < lfh_offset + LFH_LEN must fail loudly.
         assert!(verify_lfh_in_slice(&buf, off1, off1, off1 + 10, METHOD_STORED, 5, "a.txt").is_err());
+    }
+
+    #[test]
+    fn dos_time_cache_parity_and_bounded_memoization() {
+        let pack = |y: u16, m: u16, d: u16, h: u16, min: u16, s2: u16| {
+            (((y - 1980) << 9) | (m << 5) | d, (h << 11) | (min << 5) | s2)
+        };
+        let cases: &[(u16, u16)] = &[
+            pack(2026, 12, 29, 12, 0, 0),
+            pack(2024, 2, 29, 23, 59, 29), // leap day
+            pack(2025, 2, 29, 12, 30, 0),  // non-leap Feb 29
+            pack(2026, 2, 31, 10, 0, 0),   // Feb 31 edge
+            pack(2026, 3, 29, 2, 30, 0),   // DST spring
+            pack(2026, 10, 25, 2, 30, 0),  // DST fall
+            (0, 0),                        // invalid month/day
+        ];
+        let mut cache = DosTimeCache::new(4);
+        for _ in 0..10 {
+            for &(dd, dt) in cases {
+                let got = cache.convert(dd, dt);
+                let direct = dos_datetime_to_local_system_time(dd, dt);
+                assert_eq!(got, direct, "parity mismatch for date={dd:#x} time={dt:#x}");
+            }
+        }
+
+        // Distinct repeated timestamp should trigger only 1 OS call across 100 lookups.
+        let mut cache2 = DosTimeCache::new(64);
+        let d = ((2026 - 1980) << 9) | (6 << 5) | 15;
+        let t = (14 << 11) | (22 << 5) | 10;
+        let c0 = dos_time_os_calls();
+        let expected = dos_datetime_to_local_system_time(d, t);
+        let c1 = dos_time_os_calls();
+        assert_eq!(c1 - c0, 1);
+        for _ in 0..100 {
+            assert_eq!(cache2.convert(d, t), expected);
+        }
+        let c2 = dos_time_os_calls();
+        assert_eq!(c2 - c1, 1, "100 identical lookups must only invoke OS once");
     }
 }

@@ -29,9 +29,9 @@ use crate::seek_index::{
     EntryKey, EntrySeekHints, MAX_SIDECAR_BYTES, SeekIndexLoadState, SeekIndexStore,
 };
 use crate::zip::{
-    CREATOR_MACOS, CREATOR_UNIX, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED, FLAG_STRONG_ENCRYPT,
-    METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, decode_entry_name, parse_index,
-    read_and_verify_lfh, verify_lfh_in_slice,
+    CREATOR_MACOS, CREATOR_UNIX, DosTimeCache, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED,
+    FLAG_STRONG_ENCRYPT, METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, decode_entry_name,
+    parse_index, read_and_verify_lfh, verify_lfh_in_slice,
 };
 
 pub const TINY_MAX_FILES: usize = 8;
@@ -424,6 +424,7 @@ pub fn list_archive(archive_path: &Path, opts: &ExtractOptions) -> Result<ListSu
     let mut total_dirs = 0usize;
     let mut total_comp_bytes = 0u64;
     let mut total_uncomp_bytes = 0u64;
+    let mut dos_time_cache = DosTimeCache::new(DosTimeCache::DEFAULT_MAX_ENTRIES);
 
     for raw in &index.entries {
         let name = decode_entry_name(index.name_bytes(raw), raw.flags)?;
@@ -459,8 +460,8 @@ pub fn list_archive(archive_path: &Path, opts: &ExtractOptions) -> Result<ListSu
             crc32: raw.crc32,
             comp_size: raw.comp_size,
             uncomp_size: raw.uncomp_size,
-            // Always resolve listing timestamps even if `--no-times` was supplied (Wave 1A-1).
-            mtime: raw.resolve_mtime(),
+            // Always resolve listing timestamps even if `--no-times` was supplied (Wave 1A-1/1A-2).
+            mtime: dos_time_cache.resolve(raw),
         });
     }
 
