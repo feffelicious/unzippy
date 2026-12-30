@@ -83,12 +83,22 @@ fn parse_args() -> Result<Option<CliArgs>> {
     if let Ok(v) = std::env::var("UNZIPPY_SCHED") {
         opts.sched_mode = match v.to_ascii_lowercase().as_str() {
             "dirbatch" => SchedMode::DirBatch,
-            "unrestricted" | "open0" => SchedMode::Unrestricted,
+            "unrestricted" | "open0" | "active0" => SchedMode::Unrestricted,
             s if s.starts_with("open") => {
                 let n: usize = s[4..]
                     .parse()
                     .map_err(|_| UnzippyError::usage(format!("invalid UNZIPPY_SCHED='{v}'")))?;
                 SchedMode::PerDirOpenLimit(n)
+            }
+            s if s.starts_with("active") => {
+                let n: usize = s[6..]
+                    .parse()
+                    .map_err(|_| UnzippyError::usage(format!("invalid UNZIPPY_SCHED='{v}'")))?;
+                if n == 0 {
+                    SchedMode::Unrestricted
+                } else {
+                    SchedMode::PerDirActiveCap(n)
+                }
             }
             _ => return Err(UnzippyError::usage(format!("invalid UNZIPPY_SCHED='{v}'"))),
         };
@@ -283,7 +293,7 @@ fn main_inner() -> Result<()> {
         let mib = res.bytes as f64 / (1024.0 * 1024.0);
         let mib_s = if secs > 0.0 { mib / secs } else { 0.0 };
         eprintln!(
-            "files={} dirs_checked={} bytes={} elapsed={:.4}s throughput={:.1} MiB/s workers={} whole={} stream={} pool_peak={} index_peak={} dos_time_os={} hints_ok={} hint_rejected={}",
+            "files={} dirs_checked={} bytes={} elapsed={:.4}s throughput={:.1} MiB/s workers={} whole={} stream={} pool_peak={} index_peak={} dos_time_os={} dir_active_peak={} hints_ok={} hint_rejected={}",
             res.files,
             res.dirs_validated,
             res.bytes,
@@ -295,6 +305,7 @@ fn main_inner() -> Result<()> {
             res.peak_pool_retained,
             res.peak_index_bytes,
             res.dos_time_os_calls,
+            res.dir_active_peak,
             res.seek_hint_chunks_verified,
             res.seek_hint_rejected,
         );

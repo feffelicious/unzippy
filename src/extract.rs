@@ -318,14 +318,22 @@ fn compute_launch_plan(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedMode {
     PerDirOpenLimit(usize),
+    /// Linux Wave 1B: cap concurrent active workers inside small-file directories while
+    /// routing excess workers non-blockingly to other directories.
+    PerDirActiveCap(usize),
     DirBatch,
     Unrestricted,
 }
+
+pub const DEFAULT_LINUX_DIR_ACTIVE_CAP: usize = 4;
+const SMALL_DIR_MEAN_MAX_BYTES: u64 = 256 * 1024;
 
 impl Default for SchedMode {
     fn default() -> Self {
         if cfg!(windows) {
             SchedMode::DirBatch
+        } else if cfg!(target_os = "linux") {
+            SchedMode::PerDirActiveCap(DEFAULT_LINUX_DIR_ACTIVE_CAP)
         } else {
             SchedMode::Unrestricted
         }
@@ -725,6 +733,7 @@ pub struct ExtractStats {
     pub peak_pool_retained: usize,
     pub peak_index_bytes: usize,
     pub dos_time_os_calls: u64,
+    pub dir_active_peak: usize,
     pub workers_used: usize,
     pub seek_hint_chunks_verified: usize,
     pub seek_hint_rejected: bool,
@@ -1424,6 +1433,7 @@ pub fn run(
         stats.streaming_entries = ws.stream_count;
         stats.seek_hint_chunks_verified = ws.seek_hint_chunks_verified;
         stats.seek_hint_rejected = ws.seek_hint_rejected;
+        stats.dir_active_peak = usize::from(ws.files_done > 0);
         if ws.par_workers_used > stats.workers_used {
             stats.workers_used = ws.par_workers_used;
         }
@@ -1441,11 +1451,33 @@ pub fn run(
         };
         let open_limit = match sched_mode {
             SchedMode::PerDirOpenLimit(n) => n,
-            SchedMode::DirBatch | SchedMode::Unrestricted => 0,
+            SchedMode::PerDirActiveCap(_) | SchedMode::DirBatch | SchedMode::Unrestricted => 0,
         };
         let dir_gates: Vec<DirOpenGate> = (0..plan.dirs.len())
             .map(|_| DirOpenGate::new(open_limit))
             .collect();
+        let dir_active: Vec<AtomicUsize> = (0..num_dirs).map(|_| AtomicUsize::new(0)).collect();
+        let dir_active_peak = AtomicUsize::new(0);
+        let dir_active_caps: Vec<usize> = match sched_mode {
+            SchedMode::PerDirActiveCap(cap) if cap > 0 => plan
+                .dir_queues
+                .iter()
+                .map(|q| {
+                    if q.is_empty() {
+                        usize::MAX
+                    } else {
+                        let sum: u64 = q.iter().map(|&i| plan.entries[i].uncomp_size).sum();
+                        let mean = sum / (q.len() as u64);
+                        if mean <= SMALL_DIR_MEAN_MAX_BYTES {
+                            cap
+                        } else {
+                            usize::MAX
+                        }
+                    }
+                })
+                .collect(),
+            _ => vec![usize::MAX; num_dirs],
+        };
         let first_err: Mutex<Option<UnzippyError>> = Mutex::new(None);
 
         let record_err = |err: UnzippyError| {
@@ -1482,6 +1514,9 @@ pub fn run(
                     let next_dir_ref = &next_unclaimed_dir;
                     let dir_curs_ref = &dir_cursors;
                     let dir_gates_ref = &dir_gates;
+                    let dir_active_ref = &dir_active;
+                    let dir_peak_ref = &dir_active_peak;
+                    let dir_caps_ref = &dir_active_caps;
                     let err_cb = &record_err;
                     let small_each = mem_plan.small_scratch_each;
                     let sin_each = mem_plan.stream_in_each;
@@ -1547,6 +1582,40 @@ pub fn run(
                     // Phase B: Claim unclaimed directories first (high locality, low contention).
                     // Hold one anchored parent directory handle across the directory batch and
                     // claim contiguous 32-entry runs for M3.3 multi-LFH read coalescing.
+                    struct DirActiveGuard<'a>(&'a AtomicUsize);
+                    impl Drop for DirActiveGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let try_enter_dir = |d: usize| -> Option<DirActiveGuard<'_>> {
+                        let cap = dir_caps_ref[d];
+                        let active = &dir_active_ref[d];
+                        if cap == usize::MAX {
+                            let new_val = active.fetch_add(1, Ordering::AcqRel) + 1;
+                            dir_peak_ref.fetch_max(new_val, Ordering::Relaxed);
+                            return Some(DirActiveGuard(active));
+                        }
+                        let mut cur = active.load(Ordering::Relaxed);
+                        loop {
+                            if cur >= cap {
+                                return None;
+                            }
+                            match active.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => {
+                                    dir_peak_ref.fetch_max(cur + 1, Ordering::Relaxed);
+                                    return Some(DirActiveGuard(active));
+                                }
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                    };
+
                     const CLAIM_BATCH: usize = 32;
                     loop {
                         if cancel_ref.load(Ordering::Relaxed) {
@@ -1560,6 +1629,9 @@ pub fn run(
                         if q.is_empty() {
                             continue;
                         }
+                        let Some(_dir_guard) = try_enter_dir(d) else {
+                            continue;
+                        };
                         let cur = &dir_curs_ref[d];
                         let anchored = match dest_ref {
                             Some(fs) => match fs.open_dir_ref(&plan_ref.dirs, d as u32) {
@@ -1622,75 +1694,96 @@ pub fn run(
                         }
                     }
 
-                    // Phase C: Work-stealing across active directories (disabled in DirBatch).
+                    // Phase C: Non-blocking work-stealing across active directories (disabled in DirBatch).
+                    // Under `PerDirActiveCap(N)`, skip directories already at their active worker cap
+                    // so excess workers steal other directories or exit cleanly without lock thrashing.
                     if eff_sched_mode != SchedMode::DirBatch && num_dirs > 0 {
-                        for offset in 0..num_dirs {
-                            if cancel_ref.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let d = (worker_id + offset) % num_dirs;
-                            let q = &plan_ref.dir_queues[d];
-                            let cur = &dir_curs_ref[d];
-                            if cur.load(Ordering::Relaxed) >= q.len() {
-                                continue;
-                            }
-                            let anchored = match dest_ref {
-                                Some(fs) => match fs.open_dir_ref(&plan_ref.dirs, d as u32) {
-                                    Ok(a) => Some(a),
-                                    Err(e) => {
-                                        err_cb(e);
-                                        break;
-                                    }
-                                },
-                                None => None,
-                            };
-                            let dir_h = anchored.as_ref().map(|a| a.raw());
-                            let gate = dir_gates_ref.get(d);
-                            let mut failed_dir = false;
-                            loop {
+                        loop {
+                            let mut did_work = false;
+                            let mut failed_any = false;
+                            for offset in 0..num_dirs {
                                 if cancel_ref.load(Ordering::Relaxed) {
+                                    failed_any = true;
                                     break;
                                 }
-                                let start_pos = cur.fetch_add(CLAIM_BATCH, Ordering::Relaxed);
-                                if start_pos >= q.len() {
-                                    break;
+                                let d = (worker_id + offset) % num_dirs;
+                                let q = &plan_ref.dir_queues[d];
+                                let cur = &dir_curs_ref[d];
+                                if cur.load(Ordering::Relaxed) >= q.len() {
+                                    continue;
                                 }
-                                let end_pos = (start_pos + CLAIM_BATCH).min(q.len());
-                                for pos in start_pos..end_pos {
+                                let Some(_dir_guard) = try_enter_dir(d) else {
+                                    continue;
+                                };
+                                if cur.load(Ordering::Relaxed) >= q.len() {
+                                    continue;
+                                }
+                                let anchored = match dest_ref {
+                                    Some(fs) => match fs.open_dir_ref(&plan_ref.dirs, d as u32) {
+                                        Ok(a) => Some(a),
+                                        Err(e) => {
+                                            err_cb(e);
+                                            failed_any = true;
+                                            break;
+                                        }
+                                    },
+                                    None => None,
+                                };
+                                let dir_h = anchored.as_ref().map(|a| a.raw());
+                                let gate = dir_gates_ref.get(d);
+                                let mut failed_dir = false;
+                                loop {
                                     if cancel_ref.load(Ordering::Relaxed) {
+                                        failed_dir = true;
                                         break;
                                     }
-                                    prefetch_lfh_run(plan_ref, q, pos, end_pos, &mut ws);
-                                    let entry = &plan_ref.entries[q[pos]];
-                                    if let Err(e) = process_entry(
-                                        archive_ref,
-                                        plan_ref,
-                                        entry,
-                                        dest_ref,
-                                        dir_h,
-                                        gate,
-                                        base_allow_overlap,
-                                        0,
-                                        0,
-                                        None,
-                                        None,
-                                        opts,
-                                        pool_ref,
-                                        cancel_ref,
-                                        progress_ref,
-                                        None,
-                                        &mut ws,
-                                    ) {
-                                        err_cb(e);
-                                        failed_dir = true;
+                                    let start_pos = cur.fetch_add(CLAIM_BATCH, Ordering::Relaxed);
+                                    if start_pos >= q.len() {
+                                        break;
+                                    }
+                                    did_work = true;
+                                    let end_pos = (start_pos + CLAIM_BATCH).min(q.len());
+                                    for pos in start_pos..end_pos {
+                                        if cancel_ref.load(Ordering::Relaxed) {
+                                            failed_dir = true;
+                                            break;
+                                        }
+                                        prefetch_lfh_run(plan_ref, q, pos, end_pos, &mut ws);
+                                        let entry = &plan_ref.entries[q[pos]];
+                                        if let Err(e) = process_entry(
+                                            archive_ref,
+                                            plan_ref,
+                                            entry,
+                                            dest_ref,
+                                            dir_h,
+                                            gate,
+                                            base_allow_overlap,
+                                            0,
+                                            0,
+                                            None,
+                                            None,
+                                            opts,
+                                            pool_ref,
+                                            cancel_ref,
+                                            progress_ref,
+                                            None,
+                                            &mut ws,
+                                        ) {
+                                            err_cb(e);
+                                            failed_dir = true;
+                                            break;
+                                        }
+                                    }
+                                    if failed_dir {
                                         break;
                                     }
                                 }
                                 if failed_dir {
+                                    failed_any = true;
                                     break;
                                 }
                             }
-                            if failed_dir {
+                            if failed_any || !did_work {
                                 break;
                             }
                         }
@@ -1717,6 +1810,7 @@ pub fn run(
         if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
         }
+        stats.dir_active_peak = dir_active_peak.load(Ordering::Relaxed);
         for w in worker_results {
             stats.files += w.files;
             stats.dirs_validated += w.dirs;

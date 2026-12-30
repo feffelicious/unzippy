@@ -1962,3 +1962,89 @@ fn wave1a1_lazy_dos_time_skips_verify_and_no_times_while_preserving_list() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn wave1b_per_dir_active_cap_enforces_bound_and_completes_skewed_trees() {
+    let td = temp_dir("wave1b_active_cap");
+    let z = td.join("skewed.zip");
+
+    // 1 hot root dir (240 files) + 8 side subdirs (12 files each) = 336 small files.
+    let mut owned_specs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(336);
+    for i in 0..240usize {
+        let name = format!("hot_{i:04}.txt").into_bytes();
+        let body = format!("hot-payload-{i:04}-{}", "x".repeat(64)).into_bytes();
+        owned_specs.push((name, body));
+    }
+    for d in 0..8usize {
+        for i in 0..12usize {
+            let name = format!("sub_{d:02}/f_{i:03}.txt").into_bytes();
+            let body = format!("sub-{d}-file-{i}-{}", "y".repeat(48)).into_bytes();
+            owned_specs.push((name, body));
+        }
+    }
+    let specs: Vec<ZipEntrySpec> = owned_specs
+        .iter()
+        .map(|(name, body)| ZipEntrySpec {
+            name: name.as_slice(),
+            flags: 0x0800,
+            method: 8,
+            crc: crc32(body),
+            comp: deflate_raw(body),
+            uncomp_size: body.len() as u64,
+            lfh_extra: Vec::new(),
+            cd_extra: Vec::new(),
+            creator_os: 3,
+            ext_attrs: 0o100644 << 16,
+            disk_start: 0,
+            lfh_sig: 0x0403_4B50,
+            cd_sig: 0x0201_4B50,
+            lfh_method_override: None,
+            lfh_flags_override: None,
+        })
+        .collect();
+    fs::write(&z, build_zip(&specs, b"")).unwrap();
+
+    for cap in [1usize, 2, 3, 4] {
+        let out = td.join(format!("out_cap_{cap}"));
+        let st = run(
+            &z,
+            &out,
+            &ExtractOptions {
+                threads: Some(8),
+                sched_mode: unzippy::extract::SchedMode::PerDirActiveCap(cap),
+                progress: unzippy::extract::ProgressMode::Never,
+                ..ExtractOptions::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(st.files, owned_specs.len());
+        assert!(
+            st.dir_active_peak >= 1 && st.dir_active_peak <= cap,
+            "cap={cap} saw dir_active_peak={}",
+            st.dir_active_peak
+        );
+        for (name, body) in &owned_specs {
+            let p = out.join(std::str::from_utf8(name).unwrap());
+            assert_eq!(&fs::read(&p).unwrap(), body, "mismatch for {:?}", p);
+        }
+    }
+
+    // Verify mode (`-t`) stays unrestricted regardless of `PerDirActiveCap`.
+    let st_t = run(
+        &z,
+        &td.join("unused"),
+        &ExtractOptions {
+            verify_only: true,
+            threads: Some(8),
+            sched_mode: unzippy::extract::SchedMode::PerDirActiveCap(1),
+            progress: unzippy::extract::ProgressMode::Never,
+            ..ExtractOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_t.files, owned_specs.len());
+
+    let _ = fs::remove_dir_all(&td);
+}
