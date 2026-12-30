@@ -28,6 +28,277 @@ pub const OVERLAP_FALLBACK_CHUNK_BYTES: usize = 1024 * 1024;
 pub const OVERLAP_MIN_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
 pub const DEFAULT_PARALLEL_DEFLATE_MIN_COMP: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_PARALLEL_DEFLATE_MAX_RATIO: u64 = 16;
+const MIN_PAR_DEFLATE_POOL_BYTES: usize = 12 * 1024 * 1024;
+const PAR_HEADROOM_CAP_BYTES: usize = 64 * 1024 * 1024;
+const SIG_SMALL_FILES: usize = 64;
+const SIG_SMALL_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct EntryGrant {
+    par_helpers: usize,
+    overlap_writer: bool,
+    max_pool_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LargeCandidate {
+    comp_size: u64,
+    uncomp_size: u64,
+    par_eligible: bool,
+    streaming_eligible: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LaunchPlan {
+    grants: Vec<EntryGrant>,
+    reserved_total: usize,
+    other_outer: usize,
+    small_outer: usize,
+    free_slots: usize,
+}
+
+/// Proportional floor + largest-remainder allocation of `budget` slots across `(idx, weight)` items.
+fn alloc_proportional(budget: usize, items: &[(usize, u64)]) -> Vec<(usize, usize)> {
+    if budget == 0 || items.is_empty() {
+        return Vec::new();
+    }
+    let total: u128 = items.iter().map(|&(_, w)| w as u128).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+    let mut rems: Vec<(u128, usize, usize)> = Vec::with_capacity(items.len());
+    let mut used = 0usize;
+    for (pos, &(idx, w)) in items.iter().enumerate() {
+        let num = (budget as u128) * (w as u128);
+        let q = (num / total) as usize;
+        let r = num % total;
+        used += q;
+        out.push((idx, q));
+        rems.push((r, idx, pos));
+    }
+    let left = budget.saturating_sub(used);
+    rems.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for &(_, _, pos) in rems.iter().take(left) {
+        out[pos].1 += 1;
+    }
+    out
+}
+
+/// Deterministic 4-step launch allocator per `docs/plan-v2.md` M1.4.
+/// - `workers` is always `mem_plan.workers` (never entry-clamped local `workers`).
+/// - Guarantees `reserved_total <= workers`, complete partition, no `clamp` panic,
+///   bounded single-pass Step 3b, and no double-counting between Step 2 and Step 4.
+#[allow(clippy::too_many_arguments)]
+fn compute_launch_plan(
+    workers: usize,
+    pool_cap: usize,
+    headroom: usize,
+    skip_write: bool,
+    min_useful_h: usize,
+    writer_cost: usize,
+    other_small_count: usize,
+    other_small_bytes: u64,
+    large: &[LargeCandidate],
+) -> LaunchPlan {
+    let mut grants = vec![EntryGrant::default(); large.len()];
+    if workers < 2 || large.is_empty() {
+        let small_outer = other_small_count.min(workers);
+        return LaunchPlan {
+            grants,
+            reserved_total: 0,
+            other_outer: large.len().min(workers),
+            small_outer: if large.is_empty() { small_outer } else { workers.saturating_sub(large.len()).min(other_small_count) },
+            free_slots: workers
+                .saturating_sub(large.len().min(workers))
+                .saturating_sub(if large.is_empty() { small_outer } else { 0 }),
+        };
+    }
+
+    let has_sig_small = other_small_count >= SIG_SMALL_FILES || other_small_bytes >= SIG_SMALL_BYTES;
+    let total_large_comp: u128 = large.iter().map(|c| c.comp_size as u128).sum();
+    let total_large_uncomp: u128 = large.iter().map(|c| c.uncomp_size as u128).sum();
+    let usable_pool = pool_cap.saturating_sub(headroom);
+    let w_m1 = (workers - 1) as u128;
+
+    let mut reserved_total = 0usize;
+    let mut step1_reserved = vec![false; large.len()];
+    let mut step1_forced_serial = vec![false; large.len()];
+    let mut step1_reserved_count = 0usize;
+
+    // Phase 1a: Overlap-dominant streaming entries (`!skip_write`, `uncomp_size > whole_buffer_cap`).
+    if !skip_write {
+        let overlap_cost = 1 + writer_cost;
+        let mut ov_cands: Vec<usize> = large
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                !c.par_eligible
+                    && c.streaming_eligible
+                    && (c.uncomp_size as u128) * w_m1
+                        > 2 * total_large_uncomp.saturating_sub(c.uncomp_size as u128)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        ov_cands.sort_by(|&a, &b| {
+            large[b]
+                .uncomp_size
+                .cmp(&large[a].uncomp_size)
+                .then_with(|| a.cmp(&b))
+        });
+        for idx in ov_cands {
+            let min_outer_cand = usize::from(has_sig_small || large.len() > step1_reserved_count + 1);
+            if reserved_total + overlap_cost <= workers.saturating_sub(min_outer_cand) {
+                grants[idx].overlap_writer = true;
+                step1_reserved[idx] = true;
+                step1_reserved_count += 1;
+                reserved_total += overlap_cost;
+            }
+        }
+    }
+
+    // Phase 1b: Parallel-dominant eligible entries.
+    let mut par_cands: Vec<usize> = large
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            !step1_reserved[*i]
+                && c.par_eligible
+                && (c.comp_size as u128) * w_m1
+                    > 2 * total_large_comp.saturating_sub(c.comp_size as u128)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    par_cands.sort_by(|&a, &b| {
+        large[b]
+            .comp_size
+            .cmp(&large[a].comp_size)
+            .then_with(|| a.cmp(&b))
+    });
+
+    if !par_cands.is_empty() {
+        let min_outer = usize::from(
+            has_sig_small || large.len() > step1_reserved_count + par_cands.len(),
+        );
+        let par_budget = workers
+            .saturating_sub(reserved_total)
+            .saturating_sub(min_outer);
+        let min_target = 1 + min_useful_h;
+        if par_budget < min_target {
+            for idx in par_cands {
+                step1_forced_serial[idx] = true;
+            }
+        } else if par_cands.len() == 1 {
+            let idx = par_cands[0];
+            let raw = ((workers as u128) * (large[idx].comp_size as u128) + total_large_comp / 2)
+                .checked_div(total_large_comp)
+                .map_or(min_target, |v| v as usize);
+            let target = raw.clamp(min_target, par_budget);
+            grants[idx].par_helpers = target - 1;
+            grants[idx].max_pool_bytes = usable_pool.saturating_mul(target) / workers;
+            step1_reserved[idx] = true;
+            reserved_total += target;
+        } else {
+            let mut active = par_cands;
+            while !active.is_empty() {
+                let items: Vec<(usize, u64)> =
+                    active.iter().map(|&i| (i, large[i].comp_size)).collect();
+                let alloc = alloc_proportional(par_budget, &items);
+                if let Some((drop_idx, _)) = alloc
+                    .iter()
+                    .rev()
+                    .find(|&&(_, slots)| slots < min_target)
+                    .copied()
+                {
+                    active.retain(|&i| i != drop_idx);
+                    continue;
+                }
+                for (idx, slots) in alloc {
+                    grants[idx].par_helpers = slots - 1;
+                    grants[idx].max_pool_bytes = usable_pool.saturating_mul(slots) / workers;
+                    step1_reserved[idx] = true;
+                    reserved_total += slots;
+                }
+                break;
+            }
+        }
+    }
+
+    debug_assert!(reserved_total <= workers);
+
+    // Step 2: Unreserved `large` entries & outer workers (no small-file double-counting).
+    let other_large: Vec<usize> = (0..large.len()).filter(|&i| !step1_reserved[i]).collect();
+    let avail = workers.saturating_sub(reserved_total);
+    let other_outer = other_large.len().min(avail);
+    let mut free_slots = avail.saturating_sub(other_outer);
+
+    // Step 3a: Idle slots -> parallel-eligible `other_large \ step1_forced_serial`.
+    let mut step3_active: Vec<usize> = other_large
+        .iter()
+        .copied()
+        .filter(|&i| !step1_forced_serial[i] && large[i].par_eligible)
+        .collect();
+    if free_slots > 0 && !step3_active.is_empty() {
+        while !step3_active.is_empty() && free_slots > 0 {
+            let items: Vec<(usize, u64)> = step3_active
+                .iter()
+                .map(|&i| (i, large[i].comp_size))
+                .collect();
+            let alloc = alloc_proportional(free_slots, &items);
+            if let Some((drop_idx, _)) = alloc
+                .iter()
+                .rev()
+                .find(|&&(_, h)| h < min_useful_h)
+                .copied()
+            {
+                step3_active.retain(|&i| i != drop_idx);
+                continue;
+            }
+            let mut granted_any = false;
+            for (idx, h) in alloc {
+                if h >= min_useful_h {
+                    grants[idx].par_helpers = h;
+                    grants[idx].max_pool_bytes = usable_pool.saturating_mul(1 + h) / workers;
+                    free_slots = free_slots.saturating_sub(h);
+                    granted_any = true;
+                }
+            }
+            if !granted_any {
+                break;
+            }
+            break;
+        }
+    }
+
+    // Step 3b: Single bounded pass for leftover overlap-writer grants.
+    if !skip_write && free_slots > 0 {
+        for &idx in &other_large {
+            if grants[idx].par_helpers > 0
+                || grants[idx].overlap_writer
+                || !large[idx].streaming_eligible
+            {
+                continue;
+            }
+            if writer_cost == 1 && free_slots == 0 {
+                break;
+            }
+            grants[idx].overlap_writer = true;
+            free_slots = free_slots.saturating_sub(writer_cost);
+        }
+    }
+
+    // Step 4: Small-file outer workers (sole owner of small-entry workers).
+    let small_outer = free_slots.min(other_small_count);
+    free_slots = free_slots.saturating_sub(small_outer);
+
+    LaunchPlan {
+        grants,
+        reserved_total,
+        other_outer,
+        small_outer,
+        free_slots,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedMode {
@@ -384,22 +655,71 @@ pub fn run(
         ..ExtractStats::default()
     };
 
-    let spare_cores_overlap = opts.threads != Some(1)
-        && !is_tiny
-        && mem_plan.workers > 1
-        && plan.large_queue.len() < mem_plan.workers;
-    let allow_overlap = dest_fs.is_some()
-        && opts.threads != Some(1)
-        && (opts.overlap_streaming || spare_cores_overlap);
-    let allow_par_deflate = opts.threads != Some(1)
-        && opts.parallel_deflate
-        && mem_plan.workers >= 2
-        && plan.large_queue.len() < mem_plan.workers;
-    let par_workers = if allow_par_deflate {
-        mem_plan.workers
+    // M1.3 + M1.4: Conditional headroom + deterministic 4-step launch allocation.
+    let other_small_count: usize = plan.dir_queues.iter().map(|q| q.len()).sum();
+    let other_small_bytes: u64 = plan
+        .dir_queues
+        .iter()
+        .flat_map(|q| q.iter())
+        .map(|&i| plan.entries[i].uncomp_size)
+        .sum();
+    let has_non_huge_pool_users = other_small_count > 0
+        || plan
+            .large_queue
+            .iter()
+            .any(|&i| plan.entries[i].uncomp_size <= opts.whole_buffer_cap as u64);
+    let headroom = if has_non_huge_pool_users {
+        (pool.cap() / 4).min(PAR_HEADROOM_CAP_BYTES)
     } else {
         0
     };
+    let large_cands: Vec<LargeCandidate> = plan
+        .large_queue
+        .iter()
+        .map(|&i| {
+            let e = &plan.entries[i];
+            let par_eligible = opts.threads != Some(1)
+                && opts.parallel_deflate
+                && e.method == METHOD_DEFLATE
+                && e.comp_size >= opts.parallel_deflate_min_comp
+                && e.uncomp_size <= e.comp_size.saturating_mul(opts.parallel_deflate_max_ratio);
+            let streaming_eligible = e.uncomp_size > opts.whole_buffer_cap as u64;
+            LargeCandidate {
+                comp_size: e.comp_size,
+                uncomp_size: e.uncomp_size,
+                par_eligible,
+                streaming_eligible,
+            }
+        })
+        .collect();
+    let launch_plan = if opts.threads == Some(1) || (!opts.force_parallel && is_tiny) {
+        LaunchPlan {
+            grants: vec![EntryGrant::default(); plan.large_queue.len()],
+            reserved_total: 0,
+            other_outer: 0,
+            small_outer: 0,
+            free_slots: 0,
+        }
+    } else {
+        compute_launch_plan(
+            mem_plan.workers,
+            pool.cap(),
+            headroom,
+            opts.verify_only,
+            1,
+            0,
+            other_small_count,
+            other_small_bytes,
+            &large_cands,
+        )
+    };
+    let base_allow_overlap = dest_fs.is_some() && opts.threads != Some(1) && opts.overlap_streaming;
+    let grant_for_entry: std::collections::HashMap<usize, EntryGrant> = plan
+        .large_queue
+        .iter()
+        .enumerate()
+        .map(|(pos, &entry_idx)| (entry_idx, launch_plan.grants[pos]))
+        .collect();
 
     let show_progress = plan.total_uncomp_bytes > 0
         && match opts.progress {
@@ -440,14 +760,22 @@ pub fn run(
                 return Err(UnzippyError::runtime("cancelled"));
             }
             let prev_bytes = ws.bytes_done;
+            let grant = grant_for_entry.get(&idx).copied().unwrap_or_default();
+            let entry_par_workers = if grant.par_helpers >= 1 {
+                1 + grant.par_helpers
+            } else {
+                0
+            };
+            let entry_allow_overlap = base_allow_overlap || (dest_fs.is_some() && grant.overlap_writer);
             let res = process_entry(
                 &archive,
                 &plan,
                 &plan.entries[idx],
                 dest_fs.as_ref(),
                 None,
-                allow_overlap,
-                par_workers,
+                entry_allow_overlap,
+                entry_par_workers,
+                grant.max_pool_bytes,
                 opts,
                 &pool,
                 &cancel,
@@ -484,7 +812,14 @@ pub fn run(
         let large_cursor = AtomicUsize::new(0);
         let next_unclaimed_dir = AtomicUsize::new(0);
         let dir_cursors: Vec<AtomicUsize> = (0..num_dirs).map(|_| AtomicUsize::new(0)).collect();
-        let open_limit = match opts.sched_mode {
+        // M1.5: `-t` verification writes zero files, so DirBatch / DirOpenGate provide
+        // no filesystem lock benefit and would force one worker to drain flat directories.
+        let sched_mode = if opts.verify_only {
+            SchedMode::Unrestricted
+        } else {
+            opts.sched_mode
+        };
+        let open_limit = match sched_mode {
             SchedMode::PerDirOpenLimit(n) => n,
             SchedMode::DirBatch | SchedMode::Unrestricted => 0,
         };
@@ -518,7 +853,8 @@ pub fn run(
                 let small_each = mem_plan.small_scratch_each;
                 let sin_each = mem_plan.stream_in_each;
                 let sout_each = mem_plan.stream_out_each;
-                let sched_mode = opts.sched_mode;
+                let eff_sched_mode = sched_mode;
+                let grants_ref = &grant_for_entry;
 
                 handles.push(s.spawn(move || {
                     let mut ws = match WorkerState::new(archive_ref, small_each, sin_each, sout_each)
@@ -540,6 +876,14 @@ pub fn run(
                             break;
                         };
                         let entry = &plan_ref.entries[idx];
+                        let grant = grants_ref.get(&idx).copied().unwrap_or_default();
+                        let entry_par_workers = if grant.par_helpers >= 1 {
+                            1 + grant.par_helpers
+                        } else {
+                            0
+                        };
+                        let entry_allow_overlap =
+                            base_allow_overlap || (dest_ref.is_some() && grant.overlap_writer);
                         let gate = dir_gates_ref.get(entry.parent_dir as usize);
                         if let Err(e) = process_entry(
                             archive_ref,
@@ -547,8 +891,9 @@ pub fn run(
                             entry,
                             dest_ref,
                             gate,
-                            allow_overlap,
-                            par_workers,
+                            entry_allow_overlap,
+                            entry_par_workers,
+                            grant.max_pool_bytes,
                             opts,
                             pool_ref,
                             cancel_ref,
@@ -588,8 +933,9 @@ pub fn run(
                                 entry,
                                 dest_ref,
                                 gate,
-                                allow_overlap,
-                                par_workers,
+                                base_allow_overlap,
+                                0,
+                                0,
                                 opts,
                                 pool_ref,
                                 cancel_ref,
@@ -604,7 +950,7 @@ pub fn run(
                     }
 
                     // Phase C: Work-stealing across active directories (disabled in DirBatch).
-                    if sched_mode != SchedMode::DirBatch && num_dirs > 0 {
+                    if eff_sched_mode != SchedMode::DirBatch && num_dirs > 0 {
                         for offset in 0..num_dirs {
                             if cancel_ref.load(Ordering::Relaxed) {
                                 break;
@@ -628,8 +974,9 @@ pub fn run(
                                     entry,
                                     dest_ref,
                                     gate,
-                                    allow_overlap,
-                                    par_workers,
+                                    base_allow_overlap,
+                                    0,
+                                    0,
                                     opts,
                                     pool_ref,
                                     cancel_ref,
@@ -689,6 +1036,7 @@ pub(crate) fn process_entry(
     open_gate: Option<&DirOpenGate>,
     allow_overlap: bool,
     par_workers: usize,
+    max_par_pool_bytes: usize,
     opts: &ExtractOptions,
     pool: &SharedBudgetPool,
     cancel: &AtomicBool,
@@ -898,11 +1246,15 @@ pub(crate) fn process_entry(
             }
             &pair.comp
         } else {
-            pair.out.resize(uncomp_len, 0);
             if entry.method == METHOD_DEFLATE {
-                ws.dec
-                    .decompress_exact(&pair.comp, &mut pair.out, uncomp_len, &entry.display_name)?;
+                ws.dec.decompress_exact_into_vec(
+                    &pair.comp,
+                    &mut pair.out,
+                    uncomp_len,
+                    &entry.display_name,
+                )?;
             } else {
+                pair.out.resize(uncomp_len, 0);
                 ws.zstd_dec()?
                     .decompress_exact(&pair.comp, &mut pair.out, uncomp_len, &entry.display_name)?;
             }
@@ -973,36 +1325,42 @@ pub(crate) fn process_entry(
             &entry.display_name,
             |guard| {
                 if try_par_deflate {
-                    let wrote_any = AtomicBool::new(false);
-                    let res = decode_deflate_parallel(
-                        archive,
-                        lfh.data_offset,
-                        entry.comp_size,
-                        entry.uncomp_size,
-                        entry.crc32,
-                        par_workers,
-                        pool.cap(),
-                        false,
-                        &entry.display_name,
-                        cancel,
-                        live_progress,
-                        |chunk| {
-                            wrote_any.store(true, Ordering::Relaxed);
-                            guard.write_all(chunk, &entry.display_name)
-                        },
-                    )?;
-                    match res {
-                        ParallelDeflateOutcome::Completed { workers_used } => {
-                            par_used = workers_used;
-                            return Ok(());
-                        }
-                        ParallelDeflateOutcome::FallbackToSerial
-                            if !wrote_any.load(Ordering::Relaxed) => {}
-                        ParallelDeflateOutcome::FallbackToSerial => {
-                            return Err(UnzippyError::runtime_entry(
-                                &entry.display_name,
-                                "parallel DEFLATE fell back after emitting bytes",
-                            ));
+                    let par_max = max_par_pool_bytes.max(MIN_PAR_DEFLATE_POOL_BYTES);
+                    if let Some(permit) =
+                        pool.try_acquire_permit_range(MIN_PAR_DEFLATE_POOL_BYTES, par_max)
+                    {
+                        let wrote_any = AtomicBool::new(false);
+                        let res = decode_deflate_parallel(
+                            archive,
+                            lfh.data_offset,
+                            entry.comp_size,
+                            entry.uncomp_size,
+                            entry.crc32,
+                            par_workers,
+                            permit.bytes(),
+                            false,
+                            &entry.display_name,
+                            cancel,
+                            live_progress,
+                            |chunk| {
+                                wrote_any.store(true, Ordering::Relaxed);
+                                guard.write_all(chunk, &entry.display_name)
+                            },
+                        )?;
+                        drop(permit);
+                        match res {
+                            ParallelDeflateOutcome::Completed { workers_used } => {
+                                par_used = workers_used;
+                                return Ok(());
+                            }
+                            ParallelDeflateOutcome::FallbackToSerial
+                                if !wrote_any.load(Ordering::Relaxed) => {}
+                            ParallelDeflateOutcome::FallbackToSerial => {
+                                return Err(UnzippyError::runtime_entry(
+                                    &entry.display_name,
+                                    "parallel DEFLATE fell back after emitting bytes",
+                                ));
+                            }
                         }
                     }
                 }
@@ -1168,25 +1526,31 @@ pub(crate) fn process_entry(
     } else {
         let mut par_done = false;
         if try_par_deflate {
-            let res = decode_deflate_parallel(
-                archive,
-                lfh.data_offset,
-                entry.comp_size,
-                entry.uncomp_size,
-                entry.crc32,
-                par_workers,
-                pool.cap(),
-                true,
-                &entry.display_name,
-                cancel,
-                live_progress,
-                |_| Ok(()),
-            )?;
-            if let ParallelDeflateOutcome::Completed { workers_used } = res {
-                if workers_used > ws.par_workers_used {
-                    ws.par_workers_used = workers_used;
+            let par_max = max_par_pool_bytes.max(MIN_PAR_DEFLATE_POOL_BYTES);
+            if let Some(permit) =
+                pool.try_acquire_permit_range(MIN_PAR_DEFLATE_POOL_BYTES, par_max)
+            {
+                let res = decode_deflate_parallel(
+                    archive,
+                    lfh.data_offset,
+                    entry.comp_size,
+                    entry.uncomp_size,
+                    entry.crc32,
+                    par_workers,
+                    permit.bytes(),
+                    true,
+                    &entry.display_name,
+                    cancel,
+                    live_progress,
+                    |_| Ok(()),
+                )?;
+                drop(permit);
+                if let ParallelDeflateOutcome::Completed { workers_used } = res {
+                    if workers_used > ws.par_workers_used {
+                        ws.par_workers_used = workers_used;
+                    }
+                    par_done = true;
                 }
-                par_done = true;
             }
         }
         if !par_done {
@@ -1267,4 +1631,96 @@ pub(crate) fn process_entry(
     ws.files_done += 1;
     ws.bytes_done += entry.uncomp_size;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_par(comp_mib: u64, uncomp_mib: u64) -> LargeCandidate {
+        LargeCandidate {
+            comp_size: comp_mib * 1024 * 1024,
+            uncomp_size: uncomp_mib * 1024 * 1024,
+            par_eligible: true,
+            streaming_eligible: uncomp_mib > 16,
+        }
+    }
+
+    fn mk_inelig(comp_mib: u64, uncomp_mib: u64) -> LargeCandidate {
+        LargeCandidate {
+            comp_size: comp_mib * 1024 * 1024,
+            uncomp_size: uncomp_mib * 1024 * 1024,
+            par_eligible: false,
+            streaming_eligible: uncomp_mib > 16,
+        }
+    }
+
+    #[test]
+    fn launch_plan_matches_all_m14_scenarios() {
+        let pool = 500 * 1024 * 1024;
+        // 1 huge + 1 tiny sidecar on W = 8 -> H = 7 (wave_workers = 8).
+        let p = compute_launch_plan(8, pool, 0, true, 1, 0, 1, 90, &[mk_par(5300, 5400)]);
+        assert_eq!(p.grants[0].par_helpers, 7);
+        assert_eq!(p.reserved_total, 8);
+
+        // Bounds guard: W = 2 with 63 vs 64 tiny neighbors (no clamp panic).
+        let p63 = compute_launch_plan(2, pool, 0, true, 1, 0, 63, 6300, &[mk_par(79, 512)]);
+        assert_eq!(p63.grants[0].par_helpers, 1);
+        let p64 = compute_launch_plan(2, pool, 0, true, 1, 0, 64, 6400, &[mk_par(79, 512)]);
+        assert_eq!(p64.grants[0].par_helpers, 0);
+        assert_eq!(p64.other_outer, 1);
+        assert_eq!(p64.small_outer, 1);
+
+        // Mixed dominant codecs at W = 8 (both orders), writer_cost = 0 and 1.
+        let a = mk_par(128, 128);
+        let b = mk_inelig(15, 512);
+        for pair in [[a, b], [b, a]] {
+            let p0 = compute_launch_plan(8, pool, 0, false, 1, 0, 0, 0, &pair);
+            assert!(p0.reserved_total <= 8);
+            let p1 = compute_launch_plan(8, pool, 0, false, 2, 1, 0, 0, &pair);
+            assert!(p1.reserved_total <= 8);
+        }
+
+        // huge-plus-many: 1 x ~79 MiB + 40 x 5 MiB (~6.5x = 31 MiB total comp) on W = 16 -> H = 10.
+        let mut hpm = vec![mk_par(79, 512)];
+        hpm.extend((0..40).map(|_| mk_inelig(1, 5)));
+        let ph = compute_launch_plan(16, pool, 64 * 1024 * 1024, false, 1, 0, 0, 0, &hpm);
+        assert_eq!(ph.grants[0].par_helpers, 10);
+        assert_eq!(ph.other_outer, 5);
+
+        // three-large-plus-20k-small: 3 x 5 MiB + 20k small on W = 16 -> 0 reserved, 3 + 13 = 16.
+        let tl = vec![mk_inelig(1, 5); 3];
+        let pt = compute_launch_plan(16, pool, 64 * 1024 * 1024, false, 1, 0, 20_000, 10_000_000, &tl);
+        assert_eq!(pt.reserved_total, 0);
+        assert_eq!(pt.other_outer, 3);
+        assert_eq!(pt.small_outer, 13);
+
+        // equal-huge-plus-sidecars: 5 + 5 on W = 8 -> 3 entries at H = 1.
+        let eq5 = vec![mk_par(64, 128); 5];
+        let pe = compute_launch_plan(8, pool, 0, true, 1, 0, 5, 500, &eq5);
+        assert_eq!(pe.grants.iter().filter(|g| g.par_helpers == 1).count(), 3);
+        assert_eq!(pe.other_outer, 5);
+
+        // 16 equal on W = 16 -> all serial.
+        let eq16 = vec![mk_par(64, 128); 16];
+        let p16 = compute_launch_plan(16, pool, 0, true, 1, 0, 0, 0, &eq16);
+        assert!(p16.grants.iter().all(|g| g.par_helpers == 0));
+
+        // 8 equal on W = 16 -> all 8 at H = 1.
+        let eq8 = vec![mk_par(64, 128); 8];
+        let p8 = compute_launch_plan(16, pool, 0, true, 1, 0, 0, 0, &eq8);
+        assert!(p8.grants.iter().all(|g| g.par_helpers == 1));
+        assert_eq!(p8.reserved_total, 16);
+
+        // 9 small files, no large files on W = 16 -> 0 other_outer, 9 small_outer.
+        let ps = compute_launch_plan(16, pool, 0, true, 1, 0, 9, 9000, &[]);
+        assert_eq!(ps.other_outer, 0);
+        assert_eq!(ps.small_outer, 9);
+
+        // 5 stored large on W = 8 -> Step 3b single bounded pass grants overlap writers.
+        let st5 = vec![mk_inelig(200, 200); 5];
+        let pst = compute_launch_plan(8, pool, 0, false, 1, 0, 0, 0, &st5);
+        assert_eq!(pst.other_outer, 5);
+        assert!(pst.grants.iter().all(|g| g.overlap_writer));
+    }
 }

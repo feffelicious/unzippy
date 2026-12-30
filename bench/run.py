@@ -39,6 +39,25 @@ ALL_CORPORA = [
     "large-multi",
     "single-huge",
     "stored-large",
+    "single-huge-real",
+    "zstd-multi",
+]
+
+EXTENDED_CORPORA = [
+    "huge-plus-many",
+    "huge-plus-many-high-ratio",
+    "huge-plus-20k-small",
+    "three-large-plus-20k-small",
+    "equal-huge-plus-sidecars",
+    "multi-huge",
+    "workers-equal-huge",
+    "workers-half-equal-huge",
+    "single-medium-20m-100m",
+    "huge-incompressible",
+    "single-huge-100x",
+    "stored-huge",
+    "five-stored-large",
+    "zstd-multiframe-huge",
 ]
 
 
@@ -127,6 +146,32 @@ def discover_tools() -> dict[str, dict[str, object]]:
             "cmd": lambda exe, arc, dest: [exe, str(arc), "-d", str(dest)],
             "writes": True,
         }
+        tools["unzippy-base-j1"] = {
+            "exe": str(Path(base_exe)),
+            "cmd": lambda exe, arc, dest: [exe, str(arc), "-d", str(dest), "-j", "1"],
+            "writes": True,
+        }
+        tools["unzippy-base-t"] = {
+            "exe": str(Path(base_exe)),
+            "cmd": lambda exe, arc, dest: [exe, str(arc), "-t"],
+            "writes": False,
+        }
+        tools["unzippy-base-t-j1"] = {
+            "exe": str(Path(base_exe)),
+            "cmd": lambda exe, arc, dest: [exe, str(arc), "-t", "-j", "1"],
+            "writes": False,
+        }
+        tools["unzippy-base-f"] = {
+            "exe": str(Path(base_exe)),
+            "cmd": lambda exe, arc, dest: [exe, str(arc), "-d", str(dest), "-f"],
+            "writes": True,
+        }
+    if unzippy_exe:
+        tools["unzippy-f"] = {
+            "exe": unzippy_exe,
+            "cmd": lambda exe, arc, dest: [exe, str(arc), "-d", str(dest), "-f"],
+            "writes": True,
+        }
     return tools
 
 
@@ -167,9 +212,39 @@ def _run_once(cmd: list[str]) -> tuple[float, int, str, int | None]:
         stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL,
     )
-    _, err_b = proc.communicate()
+    peak_rss: int | None = None
+    err_b = b""
+    if os.name == "posix" and hasattr(os, "wait4"):
+        # Read stderr in parallel before wait4 to avoid pipe deadlock on large stderr output.
+        assert proc.stderr is not None
+        import threading
+
+        chunks: list[bytes] = []
+
+        def _drain() -> None:
+            while data := proc.stderr.read(65536):  # type: ignore[union-attr]
+                chunks.append(data)
+
+        th = threading.Thread(target=_drain, daemon=True)
+        th.start()
+        try:
+            _, status, rusage = os.wait4(proc.pid, 0)
+            elapsed = time.perf_counter() - t0
+            th.join()
+            err_b = b"".join(chunks)
+            code = os.waitstatus_to_exitcode(status)
+            proc.returncode = code
+            # macOS ru_maxrss is bytes; Linux ru_maxrss is KiB.
+            raw = int(rusage.ru_maxrss)
+            peak_rss = raw if sys.platform == "darwin" else raw * 1024
+            return elapsed, code, err_b.decode("utf-8", "replace").strip(), peak_rss
+        except Exception:
+            th.join(timeout=1.0)
+            err_b = b"".join(chunks)
+    _, rem_err = proc.communicate()
+    if rem_err:
+        err_b += rem_err
     elapsed = time.perf_counter() - t0
-    peak_rss = None
     if os.name == "nt" and hasattr(proc, "_handle"):
         try:
             peak_rss = _peak_rss_windows(int(proc._handle))
@@ -220,6 +295,13 @@ def _is_elevated() -> bool:
 
 def _drop_caches() -> tuple[bool, str]:
     if os.name == "posix":
+        if sys.platform == "darwin":
+            purge = shutil.which("purge")
+            if not _is_elevated() or not purge:
+                return False, "cold-cache eviction unavailable (requires elevated `purge` on macOS)"
+            subprocess.run(["sync"], check=True)
+            subprocess.run([purge], check=True)
+            return True, "sync && purge"
         if not _is_elevated():
             return False, "unprivileged Linux host: cannot write /proc/sys/vm/drop_caches"
         subprocess.run(["sync"], check=True)
@@ -314,6 +396,8 @@ def main() -> int:
     ap.add_argument("--corpora-dir", type=Path, default=CORPORA_DIR)
     ap.add_argument("--out-root", type=Path, default=OUT_ROOT)
     ap.add_argument("--corpora", help="Comma-separated corpora (default: all present).")
+    ap.add_argument("--archive", type=Path, help="Benchmark a single external archive without committing it.")
+    ap.add_argument("--require-all", action="store_true", help="Fail loudly if any default ALL_CORPORA entry is missing.")
     ap.add_argument("--tools", help="Comma-separated tools (default: all detected except expand-archive).")
     ap.add_argument("--runs", type=int, default=7, help="Timed runs (or starting A/B pairs).")
     ap.add_argument("--max-runs", type=int, default=25, help="Max A/B pairs for --compare.")
@@ -338,9 +422,19 @@ def main() -> int:
     else:
         tool_names = [t for t in all_tools if t != "expand-archive"]
 
-    if args.corpora:
+    if args.archive:
+        if not args.archive.is_file():
+            ap.error(f"archive not found: {args.archive}")
+        corpora = [args.archive.stem]
+    elif args.corpora:
         corpora = [c.strip() for c in args.corpora.split(",") if c.strip()]
+        missing = [c for c in corpora if not (args.corpora_dir / f"{c}.zip").exists()]
+        if missing:
+            ap.error(f"missing requested corpora in {args.corpora_dir}: {', '.join(missing)}")
     else:
+        missing = [c for c in ALL_CORPORA if not (args.corpora_dir / f"{c}.zip").exists()]
+        if args.require_all and missing:
+            ap.error(f"missing required gate corpora in {args.corpora_dir}: {', '.join(missing)}")
         corpora = [c for c in ALL_CORPORA if (args.corpora_dir / f"{c}.zip").exists()]
     if not corpora:
         ap.error(f"no corpora found in {args.corpora_dir}; run bench/generate.py first")
@@ -360,13 +454,19 @@ def main() -> int:
     env["cold_method"] = cold_method
 
     results: dict[str, dict[str, object]] = {}
+    return_code = 0
     print(f"Tools: {', '.join(tool_names)} | Cache: {env['cache_mode']} | Runs: {args.runs}")
 
     for cname in corpora:
-        arc = args.corpora_dir / f"{cname}.zip"
-        manifest = json.loads((args.corpora_dir / f"{cname}.manifest.json").read_text(encoding="utf-8"))
-        total_mib = manifest["total_bytes"] / (1 << 20)
-        file_count = manifest["file_count"]
+        if args.archive:
+            arc = args.archive
+            manifest: dict[str, object] = {"total_bytes": 0, "file_count": 0, "files": {}}
+            args.no_verify = True
+        else:
+            arc = args.corpora_dir / f"{cname}.zip"
+            manifest = json.loads((args.corpora_dir / f"{cname}.manifest.json").read_text(encoding="utf-8"))
+        total_mib = float(manifest["total_bytes"]) / (1 << 20)  # type: ignore[arg-type]
+        file_count = int(manifest["file_count"])  # type: ignore[arg-type]
         results[cname] = {}
 
         if args.compare:
@@ -400,8 +500,9 @@ def main() -> int:
                     _drain_io()
 
             if errors:
-                print(f"[{cname}] skipped compare due to errors: {errors}")
-                results[cname] = {"errors": errors}
+                print(f"[{cname}] FAILED (non-promotable): {errors}")
+                results[cname] = {"verdict": "FAIL", "errors": errors}
+                return_code = 1
                 continue
 
             for pair_idx in range(args.max_runs):
@@ -414,10 +515,19 @@ def main() -> int:
                     dest.mkdir(parents=True, exist_ok=True)
                     cmd = all_tools[t]["cmd"](all_tools[t]["exe"], arc, dest)  # type: ignore[operator]
                     dt, code, err, peak_rss = _run_once(cmd)
-                    _clean_dir(dest)
                     if code != 0:
+                        _clean_dir(dest)
                         errors[t] = f"exit {code}: {err}"
                         break
+                    # Even with --warmup 0, verify at least one output per writing tool.
+                    if not args.no_verify and all_tools[t]["writes"] and t not in verified:
+                        verr = _verify_dir(dest, manifest)
+                        if verr:
+                            _clean_dir(dest)
+                            errors[t] = f"verify failed: {verr}"
+                            break
+                        verified.add(t)
+                    _clean_dir(dest)
                     samples[t].append(dt)
                     if peak_rss is not None:
                         rss_vals[t].append(peak_rss)
@@ -428,6 +538,24 @@ def main() -> int:
                     sa, sb = _stats(samples[a_name]), _stats(samples[b_name])
                     if sa["noise"] < 0.01 and sb["noise"] < 0.01:
                         break
+
+            na, nb = len(samples[a_name]), len(samples[b_name])
+            missing_verify = [
+                t for t in (a_name, b_name)
+                if not args.no_verify and all_tools[t]["writes"] and t not in verified
+            ]
+            if errors or na != nb or na < args.runs or missing_verify:
+                reason = {
+                    "errors": errors,
+                    "n_a": na,
+                    "n_b": nb,
+                    "min_runs": args.runs,
+                    "missing_verify": missing_verify,
+                }
+                print(f"[{cname:13s}] FAILED (non-promotable): {reason}")
+                results[cname] = {"verdict": "FAIL", **reason}
+                return_code = 1
+                continue
 
             sa, sb = _stats(samples[a_name]), _stats(samples[b_name])
             combined_noise = math.sqrt(sa["noise"] ** 2 + sb["noise"] ** 2)
@@ -514,7 +642,7 @@ def main() -> int:
     save_path.parent.mkdir(parents=True, exist_ok=True)
     save_path.write_text(json.dumps({"env": env, "results": results}, indent=2), encoding="utf-8")
     print(f"\nSaved results to {save_path}")
-    return 0
+    return return_code
 
 
 if __name__ == "__main__":

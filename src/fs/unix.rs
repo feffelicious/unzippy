@@ -72,6 +72,10 @@ pub struct DestFs {
     root: DirHandle,
     archive_id: FileId,
     cache_cap: usize,
+    /// Process umask captured once per extraction before spawning workers.
+    /// Note: POSIX `umask()` is process-global, so concurrent library callers
+    /// must not mutate the process mask mid-capture.
+    umask: u32,
     dir_cache: Mutex<HashMap<u32, Arc<DirHandle>>>,
 }
 
@@ -83,6 +87,11 @@ impl DestFs {
                 dest_root.display()
             ))
         })?;
+        let umask = unsafe {
+            let m = libc::umask(0);
+            libc::umask(m);
+            m as u32
+        };
         let cpath = CString::new(dest_root.as_os_str().as_bytes())
             .map_err(|_| UnzippyError::runtime("destination path contains NUL byte"))?;
         let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -97,6 +106,7 @@ impl DestFs {
             root: DirHandle(fd),
             archive_id,
             cache_cap: max_cache_cap.max(1),
+            umask,
             dir_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -373,7 +383,7 @@ impl DestFs {
                 preallocate_keep_size(guard.fd(), expected_size);
             }
             write_fn(&mut guard)?;
-            apply_unix_meta(guard.fd(), meta, restore_times, entry_display)?;
+            apply_unix_meta(guard.fd(), meta, self.umask, restore_times, entry_display)?;
             guard.close_checked(entry_display)?;
             guard.commit();
             return Ok(());
@@ -425,7 +435,7 @@ impl DestFs {
             preallocate_keep_size(guard.fd(), expected_size);
         }
         write_fn(&mut guard)?;
-        apply_unix_meta(guard.fd(), meta, restore_times, entry_display)?;
+        apply_unix_meta(guard.fd(), meta, self.umask, restore_times, entry_display)?;
         // O33/O40: Close & error-check temp file BEFORE renameat.
         guard.close_checked(entry_display)?;
 
@@ -580,18 +590,14 @@ fn preallocate_keep_size(fd: libc::c_int, size: u64) {
 fn apply_unix_meta(
     fd: libc::c_int,
     meta: FileMeta,
+    umask: u32,
     restore_times: bool,
     entry_display: &str,
 ) -> Result<()> {
     if meta.creator_os == CREATOR_UNIX || meta.creator_os == CREATOR_MACOS {
         let raw_mode = (meta.external_attrs >> 16) & 0o777;
         if raw_mode != 0 {
-            let mask = unsafe {
-                let m = libc::umask(0);
-                libc::umask(m);
-                m as u32
-            };
-            let safe_mode = (raw_mode & !mask) as libc::mode_t;
+            let safe_mode = (raw_mode & !umask) as libc::mode_t;
             if unsafe { libc::fchmod(fd, safe_mode) } != 0 {
                 return Err(UnzippyError::runtime_entry(
                     entry_display,

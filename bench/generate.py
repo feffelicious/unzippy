@@ -329,6 +329,63 @@ def _corpus_specs(name: str) -> tuple[int, list[tuple[str, int, int, int]]]:
             specs.append((f"zstd_{i:02d}.bin", 32 << 20, i, 93))
         return 93, specs
 
+    if name == "huge-plus-many":
+        # 1 x 512 MiB realistic Deflate + 40 x 5 MiB realistic Deflate (~6.5x neighbors)
+        specs.append(("huge_512m.log", 512 << 20, 0, 8))
+        for i in range(40):
+            specs.append((f"nbr_{i:02d}.dat", 5 << 20, 1 + i, 8))
+        return 8, specs
+
+    if name == "huge-plus-20k-small":
+        specs.append(("huge_256m.log", 256 << 20, 0, 8))
+        for i in range(20_000):
+            specs.append((f"s/f_{i:05d}.txt", 1024, 1 + i, 8))
+        return 8, specs
+
+    if name == "three-large-plus-20k-small":
+        for i in range(3):
+            specs.append((f"med_{i}.dat", 5 << 20, i, 8))
+        for i in range(20_000):
+            specs.append((f"s/f_{i:05d}.txt", 1024, 10 + i, 8))
+        return 8, specs
+
+    if name == "equal-huge-plus-sidecars":
+        n = int(os.environ.get("UNZIPPY_CORPUS_N", "5"))
+        for i in range(n):
+            specs.append((f"tile_{i:02d}.tif", 64 << 20, i, 8))
+            specs.append((f"tile_{i:02d}.tfw", 100, 1000 + i, 8))
+        return 8, specs
+
+    if name == "multi-huge":
+        for i in range(4):
+            specs.append((f"huge_{i}.dat", 128 << 20, i, 8))
+        return 8, specs
+
+    if name == "workers-equal-huge":
+        n = max(2, os.cpu_count() or 8)
+        for i in range(n):
+            specs.append((f"w_{i:02d}.dat", 128 << 20, i, 8))
+        return 8, specs
+
+    if name == "workers-half-equal-huge":
+        n = max(2, (os.cpu_count() or 8) // 2)
+        for i in range(n):
+            specs.append((f"wh_{i:02d}.dat", 128 << 20, i, 8))
+        return 8, specs
+
+    if name == "single-medium-20m-100m":
+        for sz_mib in (20, 50, 100):
+            specs.append((f"m_{sz_mib}m.dat", sz_mib << 20, sz_mib, 8))
+        return 8, specs
+
+    if name == "stored-huge":
+        return 0, [("stored_1g.bin", 1 << 30, 0, 0)]
+
+    if name == "five-stored-large":
+        for i in range(5):
+            specs.append((f"stored_{i}.bin", 200 << 20, i, 0))
+        return 0, specs
+
     raise ValueError(f"unknown corpus: {name}")
 
 
@@ -386,7 +443,117 @@ def _generate_single_huge(zip_path: Path, manifest_path: Path) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
-OPTIONAL_CORPORA = ["single-huge-real", "zstd-multi"]
+OPTIONAL_CORPORA = [
+    "single-huge-real",
+    "zstd-multi",
+    "huge-plus-many",
+    "huge-plus-20k-small",
+    "three-large-plus-20k-small",
+    "equal-huge-plus-sidecars",
+    "multi-huge",
+    "workers-equal-huge",
+    "workers-half-equal-huge",
+    "single-medium-20m-100m",
+    "huge-incompressible",
+    "stored-huge",
+    "five-stored-large",
+    "zstd-multiframe-huge",
+]
+
+
+def _generate_huge_incompressible(zip_path: Path, manifest_path: Path) -> None:
+    """256 MiB ~2%-compressed Deflate corpus mirroring sksTradhojd04.tif."""
+    total_size = 256 << 20
+    chunk_size = 8 << 20
+    sha = hashlib.sha256()
+    crc = 0
+    co = zlib.compressobj(6, zlib.DEFLATED, -15)
+    comp_parts: list[bytes] = []
+    rng_state = SEED ^ 0x123456789ABCDEF0
+    written = 0
+    while written < total_size:
+        take = min(chunk_size, total_size - written)
+        # Deterministic pseudo-random block with 2% zeroed runs (mirroring GeoTIFF sparsity).
+        buf = bytearray(take)
+        # Fast deterministic fill using repeated 64 KiB hashed blocks.
+        pos = 0
+        while pos < take:
+            blk = min(65536, take - pos)
+            h = hashlib.blake2b(struct.pack("<QQ", rng_state, written + pos), digest_size=64).digest()
+            raw = (h * (blk // 64 + 1))[:blk]
+            # Make ~98% incompressible via counter-mixed sha256 blocks
+            part = bytearray(blk)
+            for off in range(0, blk, 64):
+                rng_state = (rng_state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+                end = min(blk, off + 64)
+                if off < 1312:
+                    part[off:end] = b"\x00" * (end - off)
+                else:
+                    d = hashlib.blake2b(struct.pack("<Q", rng_state), digest_size=end - off).digest()
+                    part[off:end] = d
+            buf[pos : pos + blk] = part
+            pos += blk
+            _ = raw
+        sha.update(buf)
+        crc = zlib.crc32(buf, crc) & 0xFFFFFFFF
+        comp_parts.append(co.compress(buf))
+        written += take
+    comp_parts.append(co.flush())
+    comp = b"".join(comp_parts)
+    del comp_parts
+
+    zw = _ZipWriter(zip_path)
+    zw.add_file("incomp_256m.tif", 8, comp, total_size, crc)
+    zip_bytes = zw.close()
+    manifest = {
+        "corpus": "huge-incompressible",
+        "seed": SEED,
+        "method": "deflate",
+        "file_count": 1,
+        "dir_count": 0,
+        "total_bytes": total_size,
+        "zip_bytes": zip_bytes,
+        "dirs": [],
+        "files": {"incomp_256m.tif": {"size": total_size, "sha256": sha.hexdigest()}},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _generate_zstd_multiframe_huge(zip_path: Path, manifest_path: Path) -> None:
+    """1 GiB concatenated multi-frame Zstd archive (16 x 64 MiB frames)."""
+    try:
+        from compression import zstd as _py_zstd
+    except ImportError as exc:
+        raise RuntimeError("zstd-multiframe-huge requires Python 3.14+ stdlib compression.zstd") from exc
+    frame_size = 64 << 20
+    num_frames = 16
+    total_size = frame_size * num_frames
+    sha = hashlib.sha256()
+    crc = 0
+    comp_parts: list[bytes] = []
+    for i in range(num_frames):
+        frame_raw = make_payload(frame_size, 500 + i)
+        sha.update(frame_raw)
+        crc = zlib.crc32(frame_raw, crc) & 0xFFFFFFFF
+        comp_parts.append(_py_zstd.compress(frame_raw, level=3))
+    comp = b"".join(comp_parts)
+    del comp_parts
+
+    zw = _ZipWriter(zip_path)
+    zw.add_file("multiframe_1g.zst", 93, comp, total_size, crc)
+    zip_bytes = zw.close()
+    manifest = {
+        "corpus": "zstd-multiframe-huge",
+        "seed": SEED,
+        "method": "zstd",
+        "file_count": 1,
+        "dir_count": 0,
+        "total_bytes": total_size,
+        "zip_bytes": zip_bytes,
+        "dirs": [],
+        "files": {"multiframe_1g.zst": {"size": total_size, "sha256": sha.hexdigest()}},
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def _generate_single_huge_real(zip_path: Path, manifest_path: Path) -> None:
@@ -456,11 +623,15 @@ def generate_corpus(name: str, out_dir: Path, force: bool, workers: int) -> None
         return
 
     t0 = time.perf_counter()
-    if name in ("single-huge", "single-huge-real"):
+    if name in ("single-huge", "single-huge-real", "huge-incompressible", "zstd-multiframe-huge"):
         if name == "single-huge":
             _generate_single_huge(zip_path, manifest_path)
-        else:
+        elif name == "single-huge-real":
             _generate_single_huge_real(zip_path, manifest_path)
+        elif name == "huge-incompressible":
+            _generate_huge_incompressible(zip_path, manifest_path)
+        else:
+            _generate_zstd_multiframe_huge(zip_path, manifest_path)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         dt = time.perf_counter() - t0
         ratio = manifest["total_bytes"] / max(1, manifest["zip_bytes"])
@@ -479,8 +650,23 @@ def generate_corpus(name: str, out_dir: Path, force: bool, workers: int) -> None
     total_bytes = 0
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        # Process in bounded batches to keep peak RSS low on large-multi / stored-large.
-        batch_size = 2048 if name not in ("large-multi", "stored-large", "zstd-multi") else 8
+        # Process in bounded batches to keep peak RSS low on large corpora.
+        large_names = {
+            "large-multi",
+            "stored-large",
+            "zstd-multi",
+            "huge-plus-many",
+            "huge-plus-20k-small",
+            "three-large-plus-20k-small",
+            "equal-huge-plus-sidecars",
+            "multi-huge",
+            "workers-equal-huge",
+            "workers-half-equal-huge",
+            "single-medium-20m-100m",
+            "stored-huge",
+            "five-stored-large",
+        }
+        batch_size = 2048 if name not in large_names else 4
         for start in range(0, len(specs), batch_size):
             batch = specs[start : start + batch_size]
             for rel_path, size, crc, comp, sha in pool.map(_compress_entry, batch):

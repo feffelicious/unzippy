@@ -142,6 +142,58 @@ impl LibdeflateDecoder {
             _ => RawDecompressStatus::BadData,
         }
     }
+
+    /// Decompress raw DEFLATE directly into `out`'s spare capacity, enforcing exact
+    /// input consumption and exact output length.
+    pub fn decompress_exact_into_vec(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        expected_out: usize,
+        entry_name: &str,
+    ) -> Result<()> {
+        match self.decompress_into_vec(input, out, expected_out) {
+            RawDecompressStatus::Ok {
+                actual_in,
+                actual_out,
+            } => {
+                if actual_in != input.len() {
+                    out.clear();
+                    return Err(UnzippyError::runtime_entry(
+                        entry_name,
+                        format!(
+                            "DEFLATE trailing or unconsumed input: consumed {actual_in}, expected {}",
+                            input.len()
+                        ),
+                    ));
+                }
+                if actual_out != expected_out {
+                    out.clear();
+                    return Err(UnzippyError::runtime_entry(
+                        entry_name,
+                        format!(
+                            "DEFLATE size mismatch: got {actual_out}, expected {expected_out}"
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            RawDecompressStatus::InsufficientSpace => {
+                out.clear();
+                Err(UnzippyError::runtime_entry(
+                    entry_name,
+                    "DEFLATE stream exceeds declared uncompressed size",
+                ))
+            }
+            RawDecompressStatus::BadData => {
+                out.clear();
+                Err(UnzippyError::runtime_entry(
+                    entry_name,
+                    "corrupt or truncated DEFLATE stream",
+                ))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,9 +445,74 @@ impl SharedBudgetPool {
         })
     }
 
+    fn evict_idle_for(&self, need: usize) {
+        let mut evicted = 0usize;
+        let mut to_drop = Vec::new();
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            while self
+                .retained
+                .load(Ordering::Relaxed)
+                .saturating_sub(evicted)
+                .saturating_add(need)
+                > self.cap
+            {
+                let Some((c, o)) = idle.pop_front() else {
+                    break;
+                };
+                evicted += c.capacity() + o.capacity();
+                to_drop.push((c, o));
+            }
+        }
+        drop(to_drop);
+        if evicted > 0 {
+            self.retained.fetch_sub(evicted, Ordering::AcqRel);
+        }
+    }
+
     pub fn try_acquire_permit(&self, bytes: usize) -> Option<BudgetPermit<'_>> {
         if self.try_reserve_capacity(bytes) {
+            return Some(BudgetPermit { pool: self, bytes });
+        }
+        self.evict_idle_for(bytes);
+        if self.try_reserve_capacity(bytes) {
             Some(BudgetPermit { pool: self, bytes })
+        } else {
+            None
+        }
+    }
+
+    /// Evicting, shrink-capable permit acquisition reserving between `min_bytes` and `max_bytes`.
+    pub fn try_acquire_permit_range(
+        &self,
+        min_bytes: usize,
+        max_bytes: usize,
+    ) -> Option<BudgetPermit<'_>> {
+        if min_bytes > max_bytes || min_bytes > self.cap {
+            return None;
+        }
+        if let Some(p) = self.try_acquire_permit(max_bytes) {
+            return Some(p);
+        }
+        // Retry with whatever capacity is currently available after eviction, down to `min_bytes`.
+        for _ in 0..8 {
+            let avail = self.cap.saturating_sub(self.retained.load(Ordering::Relaxed));
+            if avail < min_bytes {
+                return None;
+            }
+            let want = avail.min(max_bytes);
+            if self.try_reserve_capacity(want) {
+                return Some(BudgetPermit {
+                    pool: self,
+                    bytes: want,
+                });
+            }
+        }
+        if self.try_reserve_capacity(min_bytes) {
+            Some(BudgetPermit {
+                pool: self,
+                bytes: min_bytes,
+            })
         } else {
             None
         }
@@ -405,6 +522,13 @@ impl SharedBudgetPool {
 pub struct BudgetPermit<'a> {
     pool: &'a SharedBudgetPool,
     bytes: usize,
+}
+
+impl BudgetPermit<'_> {
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
 impl Drop for BudgetPermit<'_> {
