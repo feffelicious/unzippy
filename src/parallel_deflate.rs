@@ -1435,6 +1435,7 @@ unsafe fn narrow_u16_clean_avx2(src: &[u16], dst: *mut u8) {
 /// # Safety
 /// All elements must be `< 256`, and `dst` must be writable for `src.len()` bytes.
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
 unsafe fn narrow_u16_clean_neon(src: &[u16], dst: *mut u8) {
     use std::arch::aarch64::*;
 

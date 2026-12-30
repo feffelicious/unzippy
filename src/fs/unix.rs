@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use crate::error::{Result, UnzippyError};
-use crate::fs::{DirOpenGate, FileMeta, POSITIONED_MIN_BYTES, PREALLOC_MIN_BYTES};
+#[cfg(target_os = "linux")]
+use crate::fs::POSITIONED_MIN_BYTES;
+use crate::fs::{DirOpenGate, FileMeta, PREALLOC_MIN_BYTES};
 use crate::io::FileId;
 use crate::plan::DirNode;
 use crate::zip::{CREATOR_MACOS, CREATOR_UNIX};
