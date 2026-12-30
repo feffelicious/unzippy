@@ -2802,6 +2802,111 @@ enum WorkerJob {
 /// Barrier-free sliding-window parallel DEFLATE decoder with pipelined Stage A discovery,
 /// speculative direct cascade, Stored-start bypass (M2.2), opt-in verified seek-index hints
 /// (M4.2), fast `u32` Huffman tables, 64 KiB branchless LUT resolve, parallel CRC-32, and
+const MAX_RING_SLOTS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeflateRingPlan {
+    wave_workers: usize,
+    ring_size: usize,
+    writer_queue_cap: usize,
+    max_chunk_out_bytes: usize,
+}
+
+fn compute_deflate_ring_plan(
+    workers: usize,
+    num_chunks_est: usize,
+    shared_pool_cap: usize,
+    skip_write: bool,
+    has_hints: bool,
+    high_ratio_verify: bool,
+) -> DeflateRingPlan {
+    let num_chunks = num_chunks_est.max(1);
+    let max_ring = MAX_RING_SLOTS.min(num_chunks);
+    let mut wave_workers = workers.clamp(1, max_ring);
+
+    let (ring_size, writer_queue_cap, max_chunk_out_bytes) = if skip_write {
+        if has_hints {
+            // Hinted `-t` runs direct `libdeflate` into thread-local `work_out` only (zero
+            // `slot.prefix` or `slot.out` allocation), staying strictly within `shared_pool_cap`.
+            let min_ring = (wave_workers + 4).min(max_ring);
+            let ring = (wave_workers * 2).clamp(min_ring, max_ring);
+            let mut cap =
+                (shared_pool_cap / (wave_workers + 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+                wave_workers = (wave_workers / 2).max(2);
+                cap = (shared_pool_cap / (wave_workers + 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            }
+            (ring, 0usize, cap)
+        } else {
+            let mut ring = if high_ratio_verify {
+                // M2.3: Keep ring equal to wave_workers on high-ratio `-t` so granted_cap
+                // rises from 7.81 MiB to 10.42 MiB (500 MiB / 48), covering 34.35x streams.
+                wave_workers.min(max_ring)
+            } else {
+                let min_ring = (wave_workers + 4).min(max_ring);
+                (wave_workers * 2).clamp(min_ring, max_ring)
+            };
+            while ring > wave_workers
+                && shared_pool_cap / (ring * 2 + wave_workers) < 7 * 1024 * 1024
+            {
+                ring = (ring.saturating_sub(4)).max(wave_workers);
+            }
+            let mut cap =
+                (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+                wave_workers = (wave_workers / 2).max(2);
+                ring = ring.min(wave_workers);
+                cap = (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            }
+            (ring, 0usize, cap)
+        }
+    } else if has_hints {
+        // Hinted extract never allocates `slot.prefix` (`Vec<u16>`), only `slot.out` + writer queue.
+        let mut wq = wave_workers.clamp(2, 6);
+        let min_ring = (wave_workers + 2).min(max_ring);
+        let mut ring = (wave_workers * 2).clamp(min_ring, max_ring);
+        let mut denom = ring + wave_workers + wq;
+        while ring > wave_workers && shared_pool_cap / denom < 8 * 1024 * 1024 {
+            ring = (ring.saturating_sub(4)).max(wave_workers);
+            denom = ring + wave_workers + wq;
+        }
+        let mut cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
+        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+            wave_workers = (wave_workers / 2).max(2);
+            ring = ring.min(wave_workers);
+            wq = wave_workers.clamp(2, 4);
+            denom = ring + wave_workers + wq;
+            cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
+        }
+        (ring, wq, cap)
+    } else {
+        let mut wq = wave_workers.clamp(2, 6);
+        let min_ring = (wave_workers + 2).min(max_ring);
+        let mut ring = (wave_workers * 2).clamp(min_ring, max_ring);
+        let mut denom = ring * 2 + wave_workers + wq * 2;
+        while ring > wave_workers && shared_pool_cap / denom < 6 * 1024 * 1024 {
+            ring = (ring.saturating_sub(4)).max(wave_workers);
+            denom = ring * 2 + wave_workers + wq * 2;
+        }
+        let mut cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
+        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+            wave_workers = (wave_workers / 2).max(2);
+            ring = ring.min(wave_workers);
+            wq = wave_workers.clamp(2, 4);
+            denom = ring * 2 + wave_workers + wq * 2;
+            cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
+        }
+        (ring, wq, cap)
+    };
+
+    DeflateRingPlan {
+        wave_workers,
+        ring_size,
+        writer_queue_cap,
+        max_chunk_out_bytes,
+    }
+}
+
 /// per-chunk overlapped writer.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_deflate_parallel<F>(
@@ -2879,85 +2984,19 @@ where
 
     // Budget `wave_workers`, `ring_size`, `writer_queue_cap`, and `max_chunk_out_bytes`
     // strictly inside `shared_pool_cap`.
-    let mut wave_workers = workers.min(num_chunks_est);
-    let (ring_size, writer_queue_cap, max_chunk_out_bytes) = if skip_write {
-        if has_hints {
-            // Hinted `-t` runs direct `libdeflate` into thread-local `work_out` only (zero
-            // `slot.prefix` or `slot.out` allocation), staying strictly within `shared_pool_cap`.
-            let ring = (wave_workers * 2)
-                .clamp((wave_workers + 4).min(num_chunks_est), 32)
-                .min(num_chunks_est);
-            let mut cap =
-                (shared_pool_cap / (wave_workers + 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
-            while cap < 2 * 1024 * 1024 && wave_workers > 2 {
-                wave_workers = (wave_workers / 2).max(2);
-                cap = (shared_pool_cap / (wave_workers + 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
-            }
-            (ring.min(num_chunks_est), 0usize, cap)
-        } else {
-            let mut ring = if high_ratio_verify {
-                // M2.3: Keep ring equal to wave_workers on high-ratio `-t` so granted_cap
-                // rises from 7.81 MiB to 10.42 MiB (500 MiB / 48), covering 34.35x streams.
-                wave_workers.min(32).min(num_chunks_est)
-            } else {
-                (wave_workers * 2)
-                    .clamp((wave_workers + 4).min(num_chunks_est), 32)
-                    .min(num_chunks_est)
-            };
-            while ring > wave_workers
-                && shared_pool_cap / (ring * 2 + wave_workers) < 7 * 1024 * 1024
-            {
-                ring = (ring.saturating_sub(4)).max(wave_workers);
-            }
-            let mut cap =
-                (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
-            while cap < 2 * 1024 * 1024 && wave_workers > 2 {
-                wave_workers = (wave_workers / 2).max(2);
-                ring = ring.min(wave_workers);
-                cap = (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
-            }
-            (ring, 0usize, cap)
-        }
-    } else if has_hints {
-        // Hinted extract never allocates `slot.prefix` (`Vec<u16>`), only `slot.out` + writer queue.
-        let mut wq = wave_workers.clamp(2, 6);
-        let mut ring = (wave_workers * 2)
-            .clamp((wave_workers + 2).min(num_chunks_est), 32)
-            .min(num_chunks_est);
-        let mut denom = ring + wave_workers + wq;
-        while ring > wave_workers && shared_pool_cap / denom < 8 * 1024 * 1024 {
-            ring = (ring.saturating_sub(4)).max(wave_workers);
-            denom = ring + wave_workers + wq;
-        }
-        let mut cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
-        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
-            wave_workers = (wave_workers / 2).max(2);
-            ring = ring.min(wave_workers);
-            wq = wave_workers.clamp(2, 4);
-            denom = ring + wave_workers + wq;
-            cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
-        }
-        (ring, wq, cap)
-    } else {
-        let mut wq = wave_workers.clamp(2, 6);
-        let mut ring = (wave_workers * 2)
-            .clamp((wave_workers + 2).min(num_chunks_est), 32)
-            .min(num_chunks_est);
-        let mut denom = ring * 2 + wave_workers + wq * 2;
-        while ring > wave_workers && shared_pool_cap / denom < 6 * 1024 * 1024 {
-            ring = (ring.saturating_sub(4)).max(wave_workers);
-            denom = ring * 2 + wave_workers + wq * 2;
-        }
-        let mut cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
-        while cap < 2 * 1024 * 1024 && wave_workers > 2 {
-            wave_workers = (wave_workers / 2).max(2);
-            ring = ring.min(wave_workers);
-            wq = wave_workers.clamp(2, 4);
-            denom = ring * 2 + wave_workers + wq * 2;
-            cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
-        }
-        (ring, wq, cap)
-    };
+    let DeflateRingPlan {
+        wave_workers,
+        ring_size,
+        writer_queue_cap,
+        max_chunk_out_bytes,
+    } = compute_deflate_ring_plan(
+        workers,
+        num_chunks_est,
+        shared_pool_cap,
+        skip_write,
+        has_hints,
+        high_ratio_verify,
+    );
     if max_chunk_out_bytes < 512 * 1024 {
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
@@ -5317,6 +5356,69 @@ mod tests {
                 resolve_u16_scalar_raw(&src, expected.as_mut_ptr(), lut);
             }
             assert_eq!(got, expected, "single marker lane mismatch at pos={pos}");
+        }
+    }
+
+    #[test]
+    fn compute_deflate_ring_plan_exhaustive_never_panics() {
+        let pool_caps = [
+            12 * 1024 * 1024,
+            64 * 1024 * 1024,
+            192 * 1024 * 1024,
+            256 * 1024 * 1024,
+            512 * 1024 * 1024,
+        ];
+        for workers in 2..=256usize {
+            for num_chunks in [2usize, 3, 16, 31, 32, 33, 36, 64, 128, 256, 512] {
+                for &pool_cap in &pool_caps {
+                    for skip_write in [false, true] {
+                        for has_hints in [false, true] {
+                            for high_ratio in [false, true] {
+                                let plan = compute_deflate_ring_plan(
+                                    workers,
+                                    num_chunks,
+                                    pool_cap,
+                                    skip_write,
+                                    has_hints,
+                                    high_ratio,
+                                );
+                                assert!(plan.wave_workers >= 1);
+                                assert!(plan.wave_workers <= MAX_RING_SLOTS.min(num_chunks));
+                                assert!(plan.ring_size >= 1);
+                                assert!(plan.ring_size <= MAX_RING_SLOTS.min(num_chunks));
+                                assert!(plan.ring_size >= plan.wave_workers);
+                                if skip_write {
+                                    assert_eq!(plan.writer_queue_cap, 0);
+                                } else {
+                                    assert!(plan.writer_queue_cap >= 2);
+                                }
+                                assert!(plan.max_chunk_out_bytes <= MAX_CHUNK_OUT_CAP_BYTES);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Full dense sweep over all workers in 2..=256 x num_chunks in 2..=512 at boundary pool caps.
+        for workers in 2..=256usize {
+            for num_chunks in 2..=512usize {
+                for &pool_cap in &[12 * 1024 * 1024usize, 512 * 1024 * 1024usize] {
+                    for skip_write in [false, true] {
+                        for has_hints in [false, true] {
+                            let plan = compute_deflate_ring_plan(
+                                workers,
+                                num_chunks,
+                                pool_cap,
+                                skip_write,
+                                has_hints,
+                                false,
+                            );
+                            assert!(plan.ring_size >= 1 && plan.ring_size <= MAX_RING_SLOTS);
+                            assert!(plan.wave_workers >= 1 && plan.wave_workers <= plan.ring_size);
+                        }
+                    }
+                }
+            }
         }
     }
 }
