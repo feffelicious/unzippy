@@ -729,6 +729,8 @@ pub fn run(
         .count();
     let allow_pos_multi =
         cfg!(any(windows, target_os = "linux")) && !opts.verify_only && huge_entry_count < 4;
+    let allow_stored_verify =
+        opts.verify_only && !(cfg!(target_os = "linux") && huge_entry_count >= 4);
     let large_cands: Vec<LargeCandidate> = plan
         .large_queue
         .iter()
@@ -742,10 +744,10 @@ pub fn run(
                             && e.uncomp_size <= e.comp_size.saturating_mul(eff_par_max_ratio)
                     }
                     // M2.4 + M3.2: Parallel Stored and multi-frame Zstd accelerate `-t`, and
-                    // Windows extract >= 64 MiB via multi-handle async positioned writes when
-                    // fewer than 4 huge entries already run concurrently.
+                    // Windows/Linux extract >= 64 MiB via positioned writes when fewer than 4
+                    // huge entries already run concurrently.
                     METHOD_STORED => {
-                        (opts.verify_only
+                        (allow_stored_verify
                             || (allow_pos_multi && e.uncomp_size >= POSITIONED_MIN_BYTES))
                             && e.comp_size >= opts.parallel_deflate_min_comp
                     }

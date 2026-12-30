@@ -232,6 +232,81 @@ Local 125.6 MiB proxy mirroring the 2%-compressed Deflate layout of `sksTradhojd
 - **Wave 7b — Zero-Churn Contiguous Parallel Stored Verify (`e32576c`):** Sweep `16` caught a genuine `-20.85%` to `-33.02%` regression on `five-stored-large -t` caused by per-slice `std::thread::scope` spawns, `4 MiB` zero-fill/`shrink_to_fit` churn, and uncapped `500 MiB` pool claims. Switching `decode_stored_parallel` (`skip_write`) to one persistent `std::thread::scope` over `64 KiB`-aligned contiguous ranges with a single reusable `<= 1 MiB` buffer per worker (and capping `-t` permit max at `par_workers × 1 MiB`) dropped `pool_peak` from `500 MiB` to `16 MiB` and flipped `five-stored-large -t` to **`+22.53%`–`+24.80% GAIN`** and `stored-huge -t` to **`+61.83% GAIN`** (`21.3 GiB/s` `--stats` peak).
 - **M3.5 LLVM PGO A/B Experiment (Rejected):** Trained on 6 corpora (`-t` and extract; 7 `.profraw` files; binary shrank `907 KB → 839 KB`). All 7 `-t` workloads improved slightly (`small-flat -t`: **`+5.23% GAIN`**, `repro-2pct-128m -t`: `+2.75%`, `mixed-tree -t`: `+2.59%`, `small-nested -t`: `+2.21%`, `single-huge -t`: `+1.62%`, `single-huge-real -t`: `+1.23%`, `zstd-multiframe-huge -t`: `+0.89%`), while extract results were mixed (`single-huge` `-3.54%`, `small-flat` `-2.77%`, `zstd-multiframe-huge` `-10.04%` noise `4.92%`, others `+0.22%` to `+0.83%`). Default non-PGO release build was retained.
 
+- **Wave 8 — Branchless Register-Hoisted Marker Decoder & Clean-Chunk AVX2/NEON Resolve (`b9d128c`, `145b794`):** Replaced per-token `Vec::push`/`extend_from_within` in `decode_chunk_markers_fast` with a register-hoisted branchless 64-bit bitbuffer refill (`bits_in_buf |= 56`), 3-literal/literal+match speculation, branchless `leb`/`deb` extra-bit reads, and raw `u64`/`[u64; 2]` LZ77 match copies (`copy_match_u16_fast`), plus pure AVX2/NEON `u16 → u8` narrow on marker-free chunks (`max_win_dist == 0`). Cut `decode_cpu_ms` by 10–20%; interleaved Windows `-t` A/B vs `v0.2.2`: `single-huge-real` **`+14.77%`** (`-j 8`) / **`+12.47%`** (`-j 16`), `single-huge` `+4.22%` (`-j 8`) / `+3.74%` (`-j 4`). Per-vector AVX2 `vpgatherdd` and per-16-symbol marker branching were tested and **rejected** (regressed `resolve_cpu_ms` +21–36% due to microcoded gather latency and branch mispredictions on marker-heavy streams).
+
+## Linux `ext4` Benchmarks (`v0.1.2` → `v0.2.3`, WSL 2 Kernel 6.18)
+
+Measured on the same Ryzen 7 9800X3D host inside WSL 2 (`Ubuntu-26.04`, Linux `6.18.58.1-microsoft-standard-WSL2`, 16 threads, native `ext4` virtual disk, warm cache, zero Defender `OnAccess` scanning, 100% SHA-256 verified on all extracting runs).
+
+### Linux `ext4` Core 11 Corpora — Verify (`-t`) (`17-linux-ext4-v012-vs-v023-core-verify.json`)
+
+| Corpus | `n` | `v0.1.2 -t` | `v0.2.3 -t` | Delta | Speedup | Noise | RSS (`v0.1.2` → `v0.2.3`) | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `tiny-archive` | 25 | 0.0012s | 0.0012s | -2.77% | 0.97× | 5.56% | 24.3 → 24.3 MiB | FLAT |
+| `small-flat` | 6 | 0.0501s | 0.0493s | +1.56% | 1.02× | 1.23% | 35.3 → 35.3 MiB | FLAT |
+| `flat-medium` | 7 | 0.0243s | 0.0235s | +3.36% | 1.03× | 1.13% | 37.8 → 37.8 MiB | FLAT |
+| `small-nested` | 5 | 0.1008s | 0.0997s | +1.10% | 1.01× | 0.82% | 50.4 → 50.4 MiB | FLAT |
+| `many-dirs` | 6 | 0.0786s | 0.0768s | +2.27% | 1.02× | 1.01% | 61.7 → 61.7 MiB | FLAT |
+| `mixed-tree` | 10 | 0.0415s | **0.0378s** | **+8.99%** | **1.10×** | 1.13% | 173.7 → 174.0 MiB | **GAIN** |
+| `large-multi` | 25 | 0.0164s | 0.0159s | +3.11% | 1.03× | 2.47% | 61.7 → 61.7 MiB | FLAT |
+| `single-huge` | 21 | 0.2453s | **0.1982s** | **+19.18%** | **1.24×** | 0.95% | 61.7 → 229.4 MiB | **GAIN** |
+| `stored-large` | 7 | 0.0221s | 0.0219s | +0.96% | 1.01× | 1.06% | 61.7 → 61.7 MiB | FLAT |
+| `single-huge-real` | 12 | 0.2351s | **0.1387s** | **+40.98%** | **1.69×** | 1.35% | 213.9 → 235.7 MiB | **GAIN** |
+| `zstd-multi` | 9 | 0.0214s | 0.0216s | -0.87% | 0.99× | 0.91% | 61.7 → 61.7 MiB | FLAT |
+
+### Linux `ext4` Core 11 Corpora — Extract (`18-linux-ext4-v012-vs-v023-core-extract.json`)
+
+| Corpus | `n` | `v0.1.2` | `v0.2.3` | Delta | Speedup | Noise | RSS (`v0.1.2` → `v0.2.3`) | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `tiny-archive` | 25 | 0.0013s | 0.0013s | +0.03% | 1.00× | 4.74% | 24.3 → 24.3 MiB | FLAT |
+| `small-flat` | 5 | 0.5938s | 0.5815s | +2.06% | 1.02× | 0.66% | 35.9 → 35.9 MiB | FLAT |
+| `flat-medium` | 5 | 0.2419s | 0.2537s | -4.87% | 0.95× | 0.68% | 37.5 → 37.5 MiB | REGRESS* |
+| `small-nested` | 25 | 0.2563s | 0.2486s | +2.99% | 1.03× | 1.59% | 50.1 → 50.1 MiB | FLAT |
+| `many-dirs` | 25 | 0.4006s | 0.3818s | +4.68% | 1.05× | 2.12% | 61.5 → 61.5 MiB | FLAT |
+| `mixed-tree` | 25 | 0.1677s | 0.1616s | +3.60% | 1.04× | 2.80% | 174.4 → 174.2 MiB | FLAT |
+| `large-multi` | 25 | 0.1574s | 0.1671s | -6.12% | 0.94× | 10.17% | 61.5 → 61.5 MiB | FLAT |
+| `single-huge` | 25 | 1.2716s | 1.2501s | +1.70% | 1.02× | 5.58% | 61.5 → 61.5 MiB | FLAT |
+| `stored-large` | 25 | 0.1248s | 0.1349s | -8.14% | 0.93× | 8.61% | 61.5 → 61.5 MiB | FLAT |
+| `single-huge-real` | 25 | 0.5032s | 0.5239s | -4.11% | 0.96× | 6.59% | 278.5 → 336.9 MiB | FLAT |
+| `zstd-multi` | 25 | 0.1590s | 0.1494s | +6.07% | 1.06× | 7.64% | 61.5 → 61.5 MiB | FLAT |
+
+*\*Isolated `n=9` rerun on `flat-medium` measured `0.2459s → 0.2522s` (`-2.55%`, `+6.3 ms`, noise `1.22%`).*
+
+### Linux `ext4` Extended Corpora — Verify (`-t`) (`19-linux-ext4-v012-vs-v023-extended-verify.json`)
+
+| Corpus | `n` | `v0.1.2 -t` | `v0.2.3 -t` | Delta | Speedup | Noise | RSS (`v0.1.2` → `v0.2.3`) | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `stored-huge` | 11 | 0.0516s | **0.0269s** | **+47.95%** | **1.92×** | 1.03% | 24.2 → 24.2 MiB | **GAIN** |
+| `zstd-multiframe-huge` | 25 | 0.1608s | **0.0304s** | **+81.11%** | **5.29×** | 1.19% | 24.2 → 47.6 MiB | **GAIN** |
+| `huge-plus-many` | 5 | 0.0734s | 0.0737s | -0.41% | 1.00× | 0.59% | 118.0 → 118.2 MiB | FLAT |
+| `five-stored-large` | 12 | 0.0221s | 0.0222s | -0.56% | 0.99× | 1.06% | 24.2 → 24.2 MiB | FLAT |
+| `three-large-plus-20k-small` | 6 | 0.0515s | 0.0500s | +2.85% | 1.03× | 0.82% | 35.1 → 35.1 MiB | FLAT |
+| `single-medium-20m-100m` | 5 | 0.0142s | 0.0144s | -1.03% | 0.99× | 1.13% | 35.1 → 35.1 MiB | FLAT |
+
+### Linux `ext4` Extended Corpora — Extract (`20-linux-ext4-v012-vs-v023-extended-extract.json`)
+
+| Corpus | `n` | `v0.1.2` | `v0.2.3` | Delta | Speedup | Noise | RSS (`v0.1.2` → `v0.2.3`) | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `stored-huge` | 25 | 0.3350s | **0.2512s** | +25.03% | 1.33× | 10.56% | 26.3 → 26.3 MiB | FLAT |
+| `zstd-multiframe-huge` | 25 | 0.3514s | **0.2477s** | **+29.51%** | **1.42×** | 8.03% | 26.3 → 29.4 MiB | **GAIN** |
+| `huge-plus-many` | 25 | 0.2615s | **0.1514s** | **+42.09%** | **1.73×** | 13.88% | 123.3 → 131.3 MiB | **GAIN** |
+| `five-stored-large` | 25 | 0.2666s | 0.2081s | +21.93% | 1.28× | 10.82% | 43.8 → 43.6 MiB | FLAT |
+| `three-large-plus-20k-small` | 10 | 0.5934s | 0.5884s | +0.84% | 1.01× | 0.99% | 36.8 → 36.8 MiB | FLAT |
+| `single-medium-20m-100m` | 25 | 0.0203s | 0.0201s | +0.94% | 1.01× | 1.90% | 36.8 → 36.8 MiB | FLAT |
+
+### Linux `ext4` `repro-2pct-128m.zip` Proxy (`n=25`)
+
+| Mode | `v0.1.2` | `v0.2.3` | Delta | Speedup | Noise | Verdict |
+|---|---:|---:|---:|---:|---:|---|
+| Verify (`-t`) | 0.0542s | **0.0361s** | **+33.45%** | **1.50×** | 1.71% | **GAIN** |
+| Extract | 0.0685s | **0.0513s** | **+25.09%** | **1.34×** | 2.20% | **GAIN** |
+
+### Wave 9 Linux Engineering Findings
+
+- **M3.2 Linux `O_TMPFILE` + `pwrite` + Atomic `linkat` (`d857ba8`):** Standalone `ext4` 1 GiB probe cleared the `>= 1.5×` kill-gate (`seq_write` `0.4460s` vs `pwrite_4t_keep` `0.2761s`, **`1.62×`**, peak `5.18 GiB/s`). Creating huge (`>= 64 MiB`) files unlinked via `O_TMPFILE` guarantees hard-kill (`SIGKILL`) safety with zero visible partial/holey file on disk (verified by dedicated `fork`+`SIGKILL` unit test), atomic no-clobber publication via `linkat("/proc/self/fd/<fd>")`, and checked-close + `renameat` overwrite rollback, with automatic fallback when `O_TMPFILE` or `/proc/self/fd` is unavailable. A/B vs Wave 8 on `ext4`: `zstd-multiframe-huge` **`+42.25% GAIN`** (`0.4077s → 0.2354s`, `4.35 GiB/s`), `stored-huge` `+12.96%`, `single-huge-real` `+6.19%`, `five-stored-large` `+5.60%`, zero regressions.
+- **M3.4 Linux `io_uring` Kill-Gate Probe (Rejected):** Standalone Rust `io-uring 0.7` vs direct synchronous syscalls benchmark on real `ext4` (batch=32, 16 threads, 4 KiB files) showed `io_uring` **34%–117% slower** across every workload because `ext4` file creation/writes punt to `io-wq` kernel worker threads: `nested-256x150` (`mtime=on` `0.1704s` vs `0.2275s` `-33.6%`; `mtime=off` `0.0649s` vs `0.1077s` `-66.1%`), `flat-1x20000` (`mtime=on` `0.4332s` vs `0.9418s` `-117.4%`; `mtime=off` `0.4008s` vs `0.8061s` `-101.1%`). `--features io-uring` was rejected.
+- **M3.4 Linux `ext4` Scheduler Shootout & Unix Syscall Elimination (`2545278`):** `Unrestricted` beat `DirBatch` on `flat-medium` (`0.248s` vs `0.296s`, `+19.4%`) while `DirBatch` beat `Unrestricted` on `small-flat` (`0.566s` vs `0.639s`, `+11.4%`); kept `Unrestricted` default on Unix. Passed `desired_open_mode(meta)` directly into `openat` (eliminating per-file `fchmod` syscalls on Unix/macOS archives and removing process-global `umask(0)` completely) and skipped redundant `openat + close` on freshly `mkdirat`-created directories when the dir cache is full. Also gated Linux multi-file Stored `-t` (`huge_entry_count >= 4`) so 5+ concurrent Stored files stream at `45 GiB/s` without extra thread spawns.
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |
@@ -252,6 +327,10 @@ Local 125.6 MiB proxy mirroring the 2%-compressed Deflate layout of `sksTradhojd
 | [`14-ab-v012-vs-v022-core-verify.json`](./benchmarks/14-ab-v012-vs-v022-core-verify.json) | `2026-12-30` | Interleaved A/B `v0.1.2` (`29adeee`) vs `v0.2.2` core 11 corpora `-t` (`n>=7`) |
 | [`15-ab-v012-vs-v022-extended-extract.json`](./benchmarks/15-ab-v012-vs-v022-extended-extract.json) | `2026-12-30` | Interleaved A/B `v0.1.2` (`29adeee`) vs `v0.2.2` extended 6 corpora extract (`n>=5`) |
 | [`16-ab-v012-vs-v022-extended-verify.json`](./benchmarks/16-ab-v012-vs-v022-extended-verify.json) | `2026-12-30` | Interleaved A/B `v0.1.2` (`29adeee`) vs `v0.2.2` extended 6 corpora `-t` (`n>=5`) |
+| [`17-linux-ext4-v012-vs-v023-core-verify.json`](./benchmarks/17-linux-ext4-v012-vs-v023-core-verify.json) | `2026-12-30` | Linux `ext4` (WSL 2) interleaved A/B `v0.1.2` vs `v0.2.3` core 11 corpora `-t` (`n>=5`) |
+| [`18-linux-ext4-v012-vs-v023-core-extract.json`](./benchmarks/18-linux-ext4-v012-vs-v023-core-extract.json) | `2026-12-30` | Linux `ext4` (WSL 2) interleaved A/B `v0.1.2` vs `v0.2.3` core 11 corpora extract (`n>=5`) |
+| [`19-linux-ext4-v012-vs-v023-extended-verify.json`](./benchmarks/19-linux-ext4-v012-vs-v023-extended-verify.json) | `2026-12-30` | Linux `ext4` (WSL 2) interleaved A/B `v0.1.2` vs `v0.2.3` extended 6 corpora `-t` (`n>=5`) |
+| [`20-linux-ext4-v012-vs-v023-extended-extract.json`](./benchmarks/20-linux-ext4-v012-vs-v023-extended-extract.json) | `2026-12-30` | Linux `ext4` (WSL 2) interleaved A/B `v0.1.2` vs `v0.2.3` extended 6 corpora extract (`n>=5`) |
 
 ## Reproducing
 
