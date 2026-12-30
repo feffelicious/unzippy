@@ -24,6 +24,7 @@ const MAX_CHUNK_OUT_CAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WAVE_RECOVERIES: usize = 32;
 const MARKER_BIT: u16 = 0x8000;
 const MARKER_MASK: u16 = 0x7FFF;
+const LUT_LEN: usize = 65536;
 const STREAM_BUF_BYTES: usize = 1024 * 1024;
 const EARLY_HANDOFF_MIN_COMP_BITS: usize = 16 * 1024 * 8;
 
@@ -488,9 +489,10 @@ const FAST_LL_BITS: u32 = 10;
 const FAST_LL_SIZE: usize = 1 << FAST_LL_BITS;
 const FAST_DIST_BITS: u32 = 9;
 const FAST_DIST_SIZE: usize = 1 << FAST_DIST_BITS;
+const RESOLVE_TILE_BYTES: usize = 32 * 1024;
 
 /// Packed `u32` literal/length Huffman table (4 KiB L1-hot primary):
-/// - bits `0..4`: code length (`0` if `> 10` bits or invalid -> `decode_slow_buf`)
+/// - bits `0..4`: code length (`0` if `> 10` bits or invalid -> `decode_slow_reg`)
 /// - bit `31 == 0`: literal byte in bits `8..16`
 /// - bit `31 == 1 && bit 30 == 1`: EOB (symbol `256`)
 /// - bit `31 == 1 && bit 30 == 0`: length `base` in bits `16..26`, `extra_bits` in bits `8..12`
@@ -598,23 +600,29 @@ impl FastLLTable {
     }
 
     #[cold]
-    fn decode_slow_buf(&self, br: &mut FastBitReader<'_>) -> Option<u16> {
+    fn decode_slow_reg(&self, bitbuf: &mut u64, bits_in_buf: &mut u32) -> Option<u16> {
         if self.max_bits == 0 {
             return None;
         }
         let mut code = 0u32;
-        let mut bits_buf = br.bitbuf;
+        let mut bb = *bitbuf;
         for bits in 1..=(self.max_bits as usize) {
-            code = (code << 1) | ((bits_buf & 1) as u32);
-            bits_buf >>= 1;
+            code = (code << 1) | ((bb & 1) as u32);
+            bb >>= 1;
             let cnt = self.counts[bits] as u32;
             if cnt > 0 && code >= self.first_code[bits] && code - self.first_code[bits] < cnt {
-                br.drop_bits(bits as u32);
+                *bitbuf >>= bits as u32;
+                *bits_in_buf -= bits as u32;
                 let idx = self.first_sym[bits] + (code - self.first_code[bits]) as usize;
                 return Some(self.symbols[idx]);
             }
         }
         None
+    }
+
+    #[cold]
+    fn decode_slow_buf(&self, br: &mut FastBitReader<'_>) -> Option<u16> {
+        self.decode_slow_reg(&mut br.bitbuf, &mut br.bits_in_buf)
     }
 
     #[inline(always)]
@@ -625,32 +633,26 @@ impl FastLLTable {
         let entry = self.primary[(br.bitbuf & ((FAST_LL_SIZE - 1) as u64)) as usize];
         let len = entry & 0xF;
         if len > 0 {
-            if br.bits_left() < len as usize {
-                return None;
-            }
-            br.drop_bits(len);
-            if (entry as i32) >= 0 {
+            if (entry as i32) >= 0 && (entry & (1u32 << 30)) == 0 {
+                if br.bits_left() < len as usize {
+                    return None;
+                }
+                br.drop_bits(len);
                 return Some(((entry >> 8) & 0xFF) as u16);
             }
-            if (entry & (1u32 << 30)) != 0 {
+            if (entry as i32) < 0 && (entry & (1u32 << 30)) != 0 {
+                if br.bits_left() < len as usize {
+                    return None;
+                }
+                br.drop_bits(len);
                 return Some(256);
             }
         }
-        // Fallback to exact bit-by-bit decode for >10-bit or length symbols near EOF.
-        let mut code = 0u32;
-        let mut saved_pos = br.bit_pos();
-        let _ = &mut saved_pos;
-        if len > 0 {
-            // Length symbol already consumed; match LEN_BASE to recover symbol or decode from table.
-            let base = ((entry >> 16) & 0x3FF) as u16;
-            if let Some(li) = LEN_BASE.iter().position(|&b| b == base) {
-                return Some(257 + li as u16);
-            }
-            return None;
-        }
+        // Fallback to exact bit-by-bit decode for compound 2-literal, length, or >11-bit codes near EOF.
         if self.max_bits == 0 {
             return None;
         }
+        let mut code = 0u32;
         for bits in 1..=(self.max_bits as usize) {
             let bit = br.read_bits(1)?;
             code = (code << 1) | bit;
@@ -770,23 +772,29 @@ impl FastDistTable {
     }
 
     #[cold]
-    fn decode_slow_buf(&self, br: &mut FastBitReader<'_>) -> Option<u16> {
+    fn decode_slow_reg(&self, bitbuf: &mut u64, bits_in_buf: &mut u32) -> Option<u16> {
         if self.max_bits == 0 {
             return None;
         }
         let mut code = 0u32;
-        let mut bits_buf = br.bitbuf;
+        let mut bb = *bitbuf;
         for bits in 1..=(self.max_bits as usize) {
-            code = (code << 1) | ((bits_buf & 1) as u32);
-            bits_buf >>= 1;
+            code = (code << 1) | ((bb & 1) as u32);
+            bb >>= 1;
             let cnt = self.counts[bits] as u32;
             if cnt > 0 && code >= self.first_code[bits] && code - self.first_code[bits] < cnt {
-                br.drop_bits(bits as u32);
+                *bitbuf >>= bits as u32;
+                *bits_in_buf -= bits as u32;
                 let idx = self.first_sym[bits] + (code - self.first_code[bits]) as usize;
                 return Some(self.symbols[idx]);
             }
         }
         None
+    }
+
+    #[cold]
+    fn decode_slow_buf(&self, br: &mut FastBitReader<'_>) -> Option<u16> {
+        self.decode_slow_reg(&mut br.bitbuf, &mut br.bits_in_buf)
     }
 
     #[inline(always)]
@@ -876,8 +884,142 @@ fn push_match_u16(
     }
 }
 
-/// Fast dense `Vec<u16>` marker decoder using packed `u32` Huffman tables, single `refill_full`
-/// per LZ77 token, 2-literal unrolling, and doubling `extend_from_within` for overlapping copies.
+/// Grow `prefix` in bounded steps up to `max_symbols + 16` so the fast loop has >= 288 `u16`s
+/// of writable spare capacity without ever exceeding `max_symbols + 16`.
+#[inline]
+fn ensure_fast_prefix_cap(prefix: &mut Vec<u16>, max_symbols: usize) {
+    let cur = prefix.len();
+    if cur.saturating_add(288) > max_symbols {
+        return;
+    }
+    if prefix.capacity().saturating_sub(cur) >= 288 {
+        return;
+    }
+    let cap_limit = max_symbols.saturating_add(16);
+    let target = (prefix.capacity().max(64 * 1024).saturating_mul(2))
+        .max(cur.saturating_add(288))
+        .min(cap_limit);
+    if target > prefix.capacity() {
+        prefix.reserve_exact(target - cur);
+    }
+}
+
+/// Fast word-at-a-time (`u64` / `[u64; 2]`) LZ77 match copy into raw `prefix` buffer.
+///
+/// # Safety
+/// - `base` must point to a valid writable allocation of at least `out_len + length + 16` `u16`s.
+/// - `base[0..out_len]` must be initialized.
+/// - `1 <= distance <= WINDOW_SIZE` and `1 <= length <= 258`.
+#[inline(always)]
+unsafe fn copy_match_u16_fast(
+    base: *mut u16,
+    out_len: usize,
+    max_win_dist: &mut u16,
+    distance: usize,
+    length: usize,
+) {
+    if distance <= out_len {
+        let dst = unsafe { base.add(out_len) };
+        let src = unsafe { dst.sub(distance) };
+        let end = unsafe { dst.add(length) };
+        if distance >= 4 {
+            // SAFETY: `distance >= 4` implies `src[0..4]` is strictly `< dst`, and `+16` slop holds.
+            unsafe {
+                std::ptr::write_unaligned(
+                    dst as *mut u64,
+                    std::ptr::read_unaligned(src as *const u64),
+                );
+            }
+            if length > 4 {
+                if distance >= 8 {
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            dst.add(4) as *mut u64,
+                            std::ptr::read_unaligned(src.add(4) as *const u64),
+                        );
+                    }
+                    if length > 8 {
+                        let mut s = unsafe { src.add(8) };
+                        let mut d = unsafe { dst.add(8) };
+                        while d < end {
+                            unsafe {
+                                std::ptr::write_unaligned(
+                                    d as *mut [u64; 2],
+                                    std::ptr::read_unaligned(s as *const [u64; 2]),
+                                );
+                                s = s.add(8);
+                                d = d.add(8);
+                            }
+                        }
+                    }
+                } else {
+                    let mut s = unsafe { src.add(4) };
+                    let mut d = unsafe { dst.add(4) };
+                    while d < end {
+                        unsafe {
+                            std::ptr::write_unaligned(
+                                d as *mut u64,
+                                std::ptr::read_unaligned(s as *const u64),
+                            );
+                            s = s.add(4);
+                            d = d.add(4);
+                        }
+                    }
+                }
+            }
+        } else if distance == 1 {
+            let v = unsafe { *src } as u64;
+            let fill = v.wrapping_mul(0x0001_0001_0001_0001u64);
+            let mut d = dst;
+            while d < end {
+                unsafe {
+                    std::ptr::write_unaligned(d as *mut u64, fill);
+                    d = d.add(4);
+                }
+            }
+        } else if distance == 2 {
+            let pair = unsafe { std::ptr::read_unaligned(src as *const u32) } as u64;
+            let fill = pair | (pair << 32);
+            let mut d = dst;
+            while d < end {
+                unsafe {
+                    std::ptr::write_unaligned(d as *mut u64, fill);
+                    d = d.add(4);
+                }
+            }
+        } else {
+            // distance == 3
+            for i in 0..length {
+                unsafe {
+                    *dst.add(i) = *src.add(i);
+                }
+            }
+        }
+    } else {
+        let unresolved = (distance - out_len).min(length);
+        *max_win_dist = (*max_win_dist).max((distance - out_len) as u16);
+        let dst = unsafe { base.add(out_len) };
+        for j in 0..unresolved {
+            let win_dist = distance - out_len - j;
+            unsafe {
+                *dst.add(j) = MARKER_BIT | ((win_dist - 1) as u16);
+            }
+        }
+        let rem = length - unresolved;
+        if rem > 0 {
+            let dst2 = unsafe { dst.add(unresolved) };
+            for i in 0..rem {
+                unsafe {
+                    *dst2.add(i) = *base.add(i);
+                }
+            }
+        }
+    }
+}
+
+/// Fast dense `Vec<u16>` marker decoder using packed `u32` Huffman tables, register-hoisted
+/// branchless 64-bit bitbuffer refill, 3-literal / literal+match speculation, and raw `u64`/`u128`
+/// LZ77 copies with zero per-token bounds/capacity checks in the hot loop.
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk_markers_fast(
     data: &[u8],
@@ -893,6 +1035,7 @@ fn decode_chunk_markers_fast(
     *max_win_dist = 0;
     let safe_end_byte = stop_bit.min(data.len().saturating_mul(8)) >> 3;
     let mut br = FastBitReader::new(data, start_bit, stop_bit);
+    let data_ptr = data.as_ptr();
 
     loop {
         let bp = br.bit_pos();
@@ -942,118 +1085,244 @@ fn decode_chunk_markers_fast(
                     dyn_pair = pair;
                     (&dyn_pair.0, &dyn_pair.1)
                 };
-                loop {
-                    if br.bits_in_buf < 48 && br.byte_pos + 8 <= safe_end_byte {
-                        br.refill_full();
+                'block: loop {
+                    ensure_fast_prefix_cap(prefix, max_symbols);
+                    let fast_out_limit = prefix
+                        .capacity()
+                        .saturating_sub(288)
+                        .min(max_symbols.saturating_sub(288));
+
+                    if br.byte_pos + 8 <= safe_end_byte
+                        && prefix.len() <= fast_out_limit
+                        && br.bits_in_buf <= 63
+                    {
+                        let mut bitbuf = br.bitbuf;
+                        let mut bits_in_buf = br.bits_in_buf;
+                        let mut byte_pos = br.byte_pos;
+                        let mut out_len = prefix.len();
+                        let base_ptr = prefix.as_mut_ptr();
+                        let ll_pri = &ll.primary;
+                        let dist_pri = &dist.primary;
+                        let mut hit_eob = false;
+                        let mut failed = false;
+
+                        while byte_pos + 8 <= safe_end_byte && out_len <= fast_out_limit {
+                            // Branchless 64-bit refill: guarantees `bits_in_buf in 56..=63`.
+                            let word = unsafe {
+                                std::ptr::read_unaligned(data_ptr.add(byte_pos) as *const u64)
+                            }
+                            .to_le();
+                            bitbuf |= word << bits_in_buf;
+                            byte_pos += ((63 - bits_in_buf) >> 3) as usize;
+                            bits_in_buf |= 56;
+
+                            let mut entry = ll_pri[(bitbuf & ((FAST_LL_SIZE - 1) as u64)) as usize];
+                            let mut len = entry & 0xF;
+                            if len != 0 {
+                                if (entry as i32) >= 0 {
+                                    unsafe {
+                                        *base_ptr.add(out_len) = ((entry >> 8) & 0xFF) as u16;
+                                    }
+                                    out_len += 1;
+                                    bitbuf >>= len;
+                                    bits_in_buf -= len;
+
+                                    // Speculate 2nd token from the same >= 46-bit buffer.
+                                    let entry2 =
+                                        ll_pri[(bitbuf & ((FAST_LL_SIZE - 1) as u64)) as usize];
+                                    let len2 = entry2 & 0xF;
+                                    if len2 != 0 && (entry2 as i32) >= 0 {
+                                        unsafe {
+                                            *base_ptr.add(out_len) = ((entry2 >> 8) & 0xFF) as u16;
+                                        }
+                                        out_len += 1;
+                                        bitbuf >>= len2;
+                                        bits_in_buf -= len2;
+
+                                        // Speculate 3rd literal from the same >= 36-bit buffer.
+                                        let entry3 =
+                                            ll_pri[(bitbuf & ((FAST_LL_SIZE - 1) as u64)) as usize];
+                                        let len3 = entry3 & 0xF;
+                                        if len3 != 0 && (entry3 as i32) >= 0 {
+                                            unsafe {
+                                                *base_ptr.add(out_len) =
+                                                    ((entry3 >> 8) & 0xFF) as u16;
+                                            }
+                                            out_len += 1;
+                                            bitbuf >>= len3;
+                                            bits_in_buf -= len3;
+                                        }
+                                        continue;
+                                    } else if len2 != 0 && (entry2 & (1u32 << 30)) == 0 {
+                                        // 2nd token is a fast match; worst-case bits = 10+5+15+13 = 43 <= 46.
+                                        entry = entry2;
+                                        len = len2;
+                                    } else {
+                                        continue;
+                                    }
+                                } else if (entry & (1u32 << 30)) != 0 {
+                                    bitbuf >>= len;
+                                    bits_in_buf -= len;
+                                    hit_eob = true;
+                                    break;
+                                }
+
+                                // Fast-table length + distance match (branchless extra-bit reads).
+                                bitbuf >>= len;
+                                bits_in_buf -= len;
+                                let leb = (entry >> 8) & 0xF;
+                                let extra = (bitbuf & ((1u64 << leb) - 1)) as usize;
+                                bitbuf >>= leb;
+                                bits_in_buf -= leb;
+                                let length = ((entry >> 16) & 0x3FF) as usize + extra;
+
+                                let dentry =
+                                    dist_pri[(bitbuf & ((FAST_DIST_SIZE - 1) as u64)) as usize];
+                                let dlen = dentry & 0xF;
+                                let distance = if dlen != 0 {
+                                    bitbuf >>= dlen;
+                                    bits_in_buf -= dlen;
+                                    let deb_bits = (dentry >> 8) & 0xF;
+                                    let deb = (bitbuf & ((1u64 << deb_bits) - 1)) as usize;
+                                    bitbuf >>= deb_bits;
+                                    bits_in_buf -= deb_bits;
+                                    (dentry >> 16) as usize + deb
+                                } else {
+                                    let Some(dsym) = dist.decode_slow_reg(&mut bitbuf, &mut bits_in_buf)
+                                    else {
+                                        failed = true;
+                                        break;
+                                    };
+                                    if dsym >= 30 {
+                                        failed = true;
+                                        break;
+                                    }
+                                    let di = dsym as usize;
+                                    let deb_bits = DIST_EXTRA[di] as u32;
+                                    let deb = (bitbuf & ((1u64 << deb_bits) - 1)) as usize;
+                                    bitbuf >>= deb_bits;
+                                    bits_in_buf -= deb_bits;
+                                    DIST_BASE[di] as usize + deb
+                                };
+                                if distance == 0 || distance > WINDOW_SIZE {
+                                    failed = true;
+                                    break;
+                                }
+                                unsafe {
+                                    copy_match_u16_fast(
+                                        base_ptr,
+                                        out_len,
+                                        max_win_dist,
+                                        distance,
+                                        length,
+                                    );
+                                }
+                                out_len += length;
+                            } else {
+                                // Slow LL code (> 10 bits). `bits_in_buf >= 56` covers worst-case 48b match.
+                                let Some(sym) = ll.decode_slow_reg(&mut bitbuf, &mut bits_in_buf) else {
+                                    failed = true;
+                                    break;
+                                };
+                                if sym < 256 {
+                                    unsafe {
+                                        *base_ptr.add(out_len) = sym;
+                                    }
+                                    out_len += 1;
+                                } else if sym == 256 {
+                                    hit_eob = true;
+                                    break;
+                                } else if sym <= 285 {
+                                    let li = (sym - 257) as usize;
+                                    let leb = LEN_EXTRA[li] as u32;
+                                    let eb = (bitbuf & ((1u64 << leb) - 1)) as usize;
+                                    bitbuf >>= leb;
+                                    bits_in_buf -= leb;
+                                    let length = LEN_BASE[li] as usize + eb;
+                                    let Some(dsym) =
+                                        dist.decode_slow_reg(&mut bitbuf, &mut bits_in_buf)
+                                    else {
+                                        failed = true;
+                                        break;
+                                    };
+                                    if dsym >= 30 {
+                                        failed = true;
+                                        break;
+                                    }
+                                    let di = dsym as usize;
+                                    let deb_bits = DIST_EXTRA[di] as u32;
+                                    let deb = (bitbuf & ((1u64 << deb_bits) - 1)) as usize;
+                                    bitbuf >>= deb_bits;
+                                    bits_in_buf -= deb_bits;
+                                    let distance = DIST_BASE[di] as usize + deb;
+                                    if distance == 0 || distance > WINDOW_SIZE {
+                                        failed = true;
+                                        break;
+                                    }
+                                    unsafe {
+                                        copy_match_u16_fast(
+                                            base_ptr,
+                                            out_len,
+                                            max_win_dist,
+                                            distance,
+                                            length,
+                                        );
+                                    }
+                                    out_len += length;
+                                } else {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        br.bitbuf = bitbuf;
+                        br.bits_in_buf = bits_in_buf;
+                        br.byte_pos = byte_pos;
+                        unsafe {
+                            prefix.set_len(out_len);
+                        }
+                        if failed {
+                            return MarkerStep::Failed;
+                        }
+                        if hit_eob {
+                            break 'block;
+                        }
+                        if br.byte_pos + 8 <= safe_end_byte
+                            && prefix.len().saturating_add(288) <= max_symbols
+                        {
+                            continue 'block;
+                        }
                     }
-                    if br.bits_in_buf >= 48 && br.byte_pos <= safe_end_byte {
-                        let entry = ll.primary[(br.bitbuf & ((FAST_LL_SIZE - 1) as u64)) as usize];
-                        let len = entry & 0xF;
-                        let (length, distance) = if len != 0 {
-                            br.drop_bits(len);
-                            if (entry as i32) >= 0 {
-                                if prefix.len() >= max_symbols {
-                                    return MarkerStep::Failed;
-                                }
-                                prefix.push(((entry >> 8) & 0xFF) as u16);
-                                // Speculatively peek a second literal from the same 48-bit buffer.
-                                let entry2 =
-                                    ll.primary[(br.bitbuf & ((FAST_LL_SIZE - 1) as u64)) as usize];
-                                let len2 = entry2 & 0xF;
-                                if len2 != 0 && (entry2 as i32) >= 0 && prefix.len() < max_symbols {
-                                    br.drop_bits(len2);
-                                    prefix.push(((entry2 >> 8) & 0xFF) as u16);
-                                }
-                                continue;
-                            }
-                            if (entry & (1u32 << 30)) != 0 {
-                                break;
-                            }
-                            let leb = (entry >> 8) & 0xF;
-                            let extra = if leb == 0 {
-                                0
-                            } else {
-                                let v = (br.bitbuf & ((1u64 << leb) - 1)) as usize;
-                                br.drop_bits(leb);
-                                v
-                            };
-                            let l = ((entry >> 16) & 0x3FF) as usize + extra;
-                            let dentry =
-                                dist.primary[(br.bitbuf & ((FAST_DIST_SIZE - 1) as u64)) as usize];
-                            let dlen = dentry & 0xF;
-                            let d = if dlen != 0 {
-                                br.drop_bits(dlen);
-                                let deb_bits = (dentry >> 8) & 0xF;
-                                let deb = if deb_bits == 0 {
-                                    0
-                                } else {
-                                    let v = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
-                                    br.drop_bits(deb_bits);
-                                    v
-                                };
-                                (dentry >> 16) as usize + deb
-                            } else {
-                                let Some(dsym) = dist.decode_slow_buf(&mut br) else {
-                                    return MarkerStep::Failed;
-                                };
-                                if dsym >= 30 {
-                                    return MarkerStep::Failed;
-                                }
-                                let di = dsym as usize;
-                                let deb_bits = DIST_EXTRA[di] as u32;
-                                let deb = if deb_bits == 0 {
-                                    0
-                                } else {
-                                    let v = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
-                                    br.drop_bits(deb_bits);
-                                    v
-                                };
-                                DIST_BASE[di] as usize + deb
-                            };
-                            (l, d)
-                        } else {
-                            let Some(sym) = ll.decode_slow_buf(&mut br) else {
-                                return MarkerStep::Failed;
-                            };
-                            if sym < 256 {
-                                if prefix.len() >= max_symbols {
-                                    return MarkerStep::Failed;
-                                }
-                                prefix.push(sym);
-                                continue;
-                            } else if sym == 256 {
-                                break;
-                            } else if sym <= 285 {
-                                let li = (sym - 257) as usize;
-                                let leb = LEN_EXTRA[li] as u32;
-                                let eb = if leb == 0 {
-                                    0
-                                } else {
-                                    let v = (br.bitbuf & ((1u64 << leb) - 1)) as usize;
-                                    br.drop_bits(leb);
-                                    v
-                                };
-                                let l = LEN_BASE[li] as usize + eb;
-                                let Some(dsym) = dist.decode_slow_buf(&mut br) else {
-                                    return MarkerStep::Failed;
-                                };
-                                if dsym >= 30 {
-                                    return MarkerStep::Failed;
-                                }
-                                let di = dsym as usize;
-                                let deb_bits = DIST_EXTRA[di] as u32;
-                                let deb = if deb_bits == 0 {
-                                    0
-                                } else {
-                                    let v = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
-                                    br.drop_bits(deb_bits);
-                                    v
-                                };
-                                (l, DIST_BASE[di] as usize + deb)
-                            } else {
-                                return MarkerStep::Failed;
-                            }
+
+                    // Safe tail path for final <= 8 input bytes or final <= 288 output symbols.
+                    let Some(sym) = ll.decode_checked(&mut br) else {
+                        return MarkerStep::Failed;
+                    };
+                    if sym < 256 {
+                        if prefix.len() >= max_symbols {
+                            return MarkerStep::Failed;
+                        }
+                        prefix.push(sym);
+                    } else if sym == 256 {
+                        break 'block;
+                    } else if sym <= 285 {
+                        let li = (sym - 257) as usize;
+                        let Some(eb) = br.read_bits(LEN_EXTRA[li] as u32) else {
+                            return MarkerStep::Failed;
                         };
+                        let length = LEN_BASE[li] as usize + eb as usize;
+                        let Some(dsym) = dist.decode_checked(&mut br) else {
+                            return MarkerStep::Failed;
+                        };
+                        if dsym >= 30 {
+                            return MarkerStep::Failed;
+                        }
+                        let di = dsym as usize;
+                        let Some(deb) = br.read_bits(DIST_EXTRA[di] as u32) else {
+                            return MarkerStep::Failed;
+                        };
+                        let distance = DIST_BASE[di] as usize + deb as usize;
                         if distance == 0 || distance > WINDOW_SIZE {
                             return MarkerStep::Failed;
                         }
@@ -1062,43 +1331,7 @@ fn decode_chunk_markers_fast(
                         }
                         push_match_u16(prefix, max_win_dist, distance, length);
                     } else {
-                        let Some(sym) = ll.decode_checked(&mut br) else {
-                            return MarkerStep::Failed;
-                        };
-                        if sym < 256 {
-                            if prefix.len() >= max_symbols {
-                                return MarkerStep::Failed;
-                            }
-                            prefix.push(sym);
-                        } else if sym == 256 {
-                            break;
-                        } else if sym <= 285 {
-                            let li = (sym - 257) as usize;
-                            let Some(eb) = br.read_bits(LEN_EXTRA[li] as u32) else {
-                                return MarkerStep::Failed;
-                            };
-                            let length = LEN_BASE[li] as usize + eb as usize;
-                            let Some(dsym) = dist.decode_checked(&mut br) else {
-                                return MarkerStep::Failed;
-                            };
-                            if dsym >= 30 {
-                                return MarkerStep::Failed;
-                            }
-                            let di = dsym as usize;
-                            let Some(deb) = br.read_bits(DIST_EXTRA[di] as u32) else {
-                                return MarkerStep::Failed;
-                            };
-                            let distance = DIST_BASE[di] as usize + deb as usize;
-                            if distance == 0 || distance > WINDOW_SIZE {
-                                return MarkerStep::Failed;
-                            }
-                            if prefix.len() + length > max_symbols {
-                                return MarkerStep::Failed;
-                            }
-                            push_match_u16(prefix, max_win_dist, distance, length);
-                        } else {
-                            return MarkerStep::Failed;
-                        }
+                        return MarkerStep::Failed;
                     }
                 }
             }
@@ -1134,10 +1367,176 @@ fn decode_chunk_markers_fast(
     }
 }
 
+/// Scalar 8x-unrolled `u16 -> u8` resolve via a 64 KiB lookup table into raw `dst`.
+///
+/// # Safety
+/// `dst` must be writable for at least `src.len()` bytes.
+#[inline]
+unsafe fn resolve_u16_scalar_raw(src: &[u16], dst: *mut u8, lut: &[u8; LUT_LEN]) {
+    let (s_chunks, s_rem) = src.as_chunks::<8>();
+    let mut d = dst;
+    for sc in s_chunks {
+        let word = u64::from_ne_bytes([
+            lut[sc[0] as usize],
+            lut[sc[1] as usize],
+            lut[sc[2] as usize],
+            lut[sc[3] as usize],
+            lut[sc[4] as usize],
+            lut[sc[5] as usize],
+            lut[sc[6] as usize],
+            lut[sc[7] as usize],
+        ]);
+        unsafe {
+            std::ptr::write_unaligned(d as *mut u64, word);
+            d = d.add(8);
+        }
+    }
+    for &s in s_rem {
+        unsafe {
+            *d = lut[s as usize];
+            d = d.add(1);
+        }
+    }
+}
+
+/// Pure AVX2 narrow for marker-free `u16` slices (`max_win_dist == 0`): 32 bytes per iteration
+/// with zero branches and zero 64 KiB LUT traffic.
+///
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")`, all elements `< 256`, and `dst` writable.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn narrow_u16_clean_avx2(src: &[u16], dst: *mut u8) {
+    use std::arch::x86_64::*;
+
+    let mut i = 0usize;
+    let n = src.len();
+    let s_ptr = src.as_ptr();
+    while i + 32 <= n {
+        let v0 = unsafe { _mm256_loadu_si256(s_ptr.add(i) as *const __m256i) };
+        let v1 = unsafe { _mm256_loadu_si256(s_ptr.add(i + 16) as *const __m256i) };
+        let p = _mm256_packus_epi16(v0, v1);
+        let ordered = _mm256_permute4x64_epi64::<0xD8>(p);
+        unsafe {
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, ordered);
+        }
+        i += 32;
+    }
+    while i < n {
+        unsafe {
+            *dst.add(i) = *s_ptr.add(i) as u8;
+        }
+        i += 1;
+    }
+}
+
+/// Pure AArch64 NEON narrow for marker-free `u16` slices (`max_win_dist == 0`): 16 bytes per iteration.
+///
+/// # Safety
+/// All elements must be `< 256`, and `dst` must be writable for `src.len()` bytes.
+#[cfg(target_arch = "aarch64")]
+unsafe fn narrow_u16_clean_neon(src: &[u16], dst: *mut u8) {
+    use std::arch::aarch64::*;
+
+    let mut i = 0usize;
+    let n = src.len();
+    let s_ptr = src.as_ptr();
+    while i + 16 <= n {
+        let v0 = unsafe { vld1q_u16(s_ptr.add(i)) };
+        let v1 = unsafe { vld1q_u16(s_ptr.add(i + 8)) };
+        let packed = vcombine_u8(vmovn_u16(v0), vmovn_u16(v1));
+        unsafe {
+            vst1q_u8(dst.add(i), packed);
+        }
+        i += 16;
+    }
+    while i < n {
+        unsafe {
+            *dst.add(i) = *s_ptr.add(i) as u8;
+        }
+        i += 1;
+    }
+}
+
+/// Dispatch `u16 -> u8` resolve:
+/// - When `has_markers == false` (`max_win_dist == 0`): pure branchless AVX2 / NEON narrow.
+/// - When `has_markers == true`: 100% branchless 8x-unrolled scalar LUT (avoids per-vector
+///   mispredictions and microcoded gather penalties).
+///
+/// # Safety
+/// `dst` must be writable for at least `src.len()` bytes.
+#[inline]
+unsafe fn resolve_u16_raw(src: &[u16], dst: *mut u8, lut: &[u8; LUT_LEN], has_markers: bool) {
+    if !has_markers {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe {
+                    narrow_u16_clean_avx2(src, dst);
+                }
+                return;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe {
+                narrow_u16_clean_neon(src, dst);
+            }
+            return;
+        }
+    }
+    unsafe {
+        resolve_u16_scalar_raw(src, dst, lut);
+    }
+}
+
+/// Resolve `src` directly into `out`'s uninitialized spare capacity in L1d-resident 8 KiB tiles
+/// (`8 KiB` tile + `32.25 KiB` active LUT fits cleanly inside a 48 KiB L1d cache), fusing CRC-32
+/// on each tile while still hot in L1d.
+fn resolve_u16_lut_into_vec_crc(
+    src: &[u16],
+    out: &mut Vec<u8>,
+    lut: &[u8; LUT_LEN],
+    has_markers: bool,
+) -> u32 {
+    let plen = src.len();
+    out.clear();
+    out.reserve(plen);
+    let spare = &mut out.spare_capacity_mut()[..plen];
+    let mut crc = 0u32;
+    if !has_markers {
+        for (s_tile, d_tile) in src
+            .chunks(RESOLVE_TILE_BYTES)
+            .zip(spare.chunks_mut(RESOLVE_TILE_BYTES))
+        {
+            unsafe {
+                resolve_u16_raw(s_tile, d_tile.as_mut_ptr() as *mut u8, lut, false);
+            }
+            let init_tile =
+                unsafe { std::slice::from_raw_parts(d_tile.as_ptr() as *const u8, d_tile.len()) };
+            crc = crc32_update(crc, init_tile);
+        }
+    } else {
+        for (s_tile, d_tile) in src
+            .chunks(RESOLVE_TILE_BYTES)
+            .zip(spare.chunks_mut(RESOLVE_TILE_BYTES))
+        {
+            unsafe {
+                resolve_u16_scalar_raw(s_tile, d_tile.as_mut_ptr() as *mut u8, lut);
+            }
+            let init_tile =
+                unsafe { std::slice::from_raw_parts(d_tile.as_ptr() as *const u8, d_tile.len()) };
+            crc = crc32_update(crc, init_tile);
+        }
+    }
+    unsafe { out.set_len(plen) };
+    crc
+}
+
 /// Branchless 8x-unrolled `u16 -> u8` resolve via a 64 KiB lookup table:
 /// `lut[0..256]` is identity and `lut[0x8000..0x8000 + max_win_dist]` holds `win` reversed.
 #[inline]
-fn resolve_u16_lut(src: &[u16], dst: &mut [u8], lut: &[u8; 65536]) {
+fn resolve_u16_lut(src: &[u16], dst: &mut [u8], lut: &[u8; LUT_LEN]) {
     debug_assert_eq!(src.len(), dst.len());
     let (s_chunks, s_rem) = src.as_chunks::<8>();
     let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
@@ -1158,51 +1557,26 @@ fn resolve_u16_lut(src: &[u16], dst: &mut [u8], lut: &[u8; 65536]) {
     }
 }
 
-/// Resolve `src` directly into `out`'s uninitialized spare capacity in L1-hot 32 KiB tiles
-/// using packed 8-byte stores, fusing CRC-32 on each tile while it is still resident in L1d
-/// (eliminates zero-fill AND the second 4 MiB L3/DRAM read pass in extract mode).
-fn resolve_u16_lut_into_vec_crc(src: &[u16], out: &mut Vec<u8>, lut: &[u8; 65536]) -> u32 {
-    let plen = src.len();
-    out.clear();
-    out.reserve(plen);
-    let spare = &mut out.spare_capacity_mut()[..plen];
+/// Separate cold-path SIMD narrow + CRC-32 for marker-free chunks (`max_win_dist == 0`).
+#[inline(never)]
+fn resolve_u16_clean_crc_tiled(src: &[u16], lut: &[u8; LUT_LEN]) -> u32 {
+    let mut tile = [0u8; RESOLVE_TILE_BYTES];
     let mut crc = 0u32;
-    for (s_tile, d_tile) in src.chunks(32 * 1024).zip(spare.chunks_mut(32 * 1024)) {
-        let (s_chunks, s_rem) = s_tile.as_chunks::<8>();
-        let (d_chunks, d_rem) = d_tile.as_chunks_mut::<8>();
-        for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
-            let word = u64::from_ne_bytes([
-                lut[sc[0] as usize],
-                lut[sc[1] as usize],
-                lut[sc[2] as usize],
-                lut[sc[3] as usize],
-                lut[sc[4] as usize],
-                lut[sc[5] as usize],
-                lut[sc[6] as usize],
-                lut[sc[7] as usize],
-            ]);
-            // SAFETY: `dc` is 8 contiguous `MaybeUninit<u8>` bytes; unaligned 8-byte write initializes all 8.
-            unsafe {
-                std::ptr::write_unaligned(dc.as_mut_ptr() as *mut u64, word);
-            }
+    for chunk in src.chunks(RESOLVE_TILE_BYTES) {
+        let n = chunk.len();
+        unsafe {
+            resolve_u16_raw(chunk, tile.as_mut_ptr(), lut, false);
         }
-        for (&s, d) in s_rem.iter().zip(d_rem.iter_mut()) {
-            d.write(lut[s as usize]);
-        }
-        // SAFETY: Every byte in `d_tile` has just been initialized above.
-        let init_tile =
-            unsafe { std::slice::from_raw_parts(d_tile.as_ptr() as *const u8, d_tile.len()) };
-        crc = crc32_update(crc, init_tile);
+        crc = crc32_update(crc, &tile[..n]);
     }
-    unsafe { out.set_len(plen) };
     crc
 }
 
 /// L1-resident 32 KiB tiled resolve + CRC-32 for `-t` mode (zero heap write traffic).
-fn resolve_u16_lut_crc_tiled(src: &[u16], lut: &[u8; 65536]) -> u32 {
-    let mut tile = [0u8; 32 * 1024];
+fn resolve_u16_lut_crc_tiled(src: &[u16], lut: &[u8; LUT_LEN]) -> u32 {
+    let mut tile = [0u8; RESOLVE_TILE_BYTES];
     let mut crc = 0u32;
-    for chunk in src.chunks(32 * 1024) {
+    for chunk in src.chunks(RESOLVE_TILE_BYTES) {
         let n = chunk.len();
         resolve_u16_lut(chunk, &mut tile[..n], lut);
         crc = crc32_update(crc, &tile[..n]);
@@ -1381,26 +1755,16 @@ fn decode_huff_block_verify(
                     };
                 }
                 let leb = (entry >> 8) & 0xF;
-                let extra = if leb == 0 {
-                    0
-                } else {
-                    let v = (br.bitbuf & ((1u64 << leb) - 1)) as usize;
-                    br.drop_bits(leb);
-                    v
-                };
+                let extra = (br.bitbuf & ((1u64 << leb) - 1)) as usize;
+                br.drop_bits(leb);
                 let l = ((entry >> 16) & 0x3FF) as usize + extra;
                 let dentry = dist.primary[(br.bitbuf & ((FAST_DIST_SIZE - 1) as u64)) as usize];
                 let dlen = dentry & 0xF;
                 let d = if dlen != 0 {
                     br.drop_bits(dlen);
                     let deb_bits = (dentry >> 8) & 0xF;
-                    let deb = if deb_bits == 0 {
-                        0
-                    } else {
-                        let v = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
-                        br.drop_bits(deb_bits);
-                        v
-                    };
+                    let deb = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
+                    br.drop_bits(deb_bits);
                     (dentry >> 16) as usize + deb
                 } else {
                     let dsym = dist.decode_slow_buf(br)?;
@@ -1409,13 +1773,8 @@ fn decode_huff_block_verify(
                     }
                     let di = dsym as usize;
                     let deb_bits = DIST_EXTRA[di] as u32;
-                    let deb = if deb_bits == 0 {
-                        0
-                    } else {
-                        let v = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
-                        br.drop_bits(deb_bits);
-                        v
-                    };
+                    let deb = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
+                    br.drop_bits(deb_bits);
                     DIST_BASE[di] as usize + deb
                 };
                 (l, d)
@@ -2675,7 +3034,7 @@ where
                 let mut work_out = Vec::new();
                 let mut work_body = Vec::new();
                 let mut local_tail = Box::new([0u8; WINDOW_SIZE]);
-                let mut lut_box = vec![0u8; 65536].into_boxed_slice();
+                let mut lut_box = vec![0u8; LUT_LEN].into_boxed_slice();
                 for (i, slot) in lut_box[..256].iter_mut().enumerate() {
                     *slot = i as u8;
                 }
@@ -2838,7 +3197,7 @@ where
                                     if max_wd > wlen {
                                         slot.ok = false;
                                     } else {
-                                        let lut: &mut [u8; 65536] =
+                                        let lut: &mut [u8; LUT_LEN] =
                                             (&mut *lut_box).try_into().unwrap();
                                         if max_wd > 0 {
                                             let src_tail = &slot.win_before[wlen - max_wd..wlen];
@@ -2849,9 +3208,13 @@ where
                                                 *d = b;
                                             }
                                         }
+                                        let has_markers = slot.max_win_dist != 0;
                                         if skip_write {
-                                            slot.prefix_crc =
-                                                resolve_u16_lut_crc_tiled(&slot.prefix, lut);
+                                            slot.prefix_crc = if !has_markers {
+                                                resolve_u16_clean_crc_tiled(&slot.prefix, lut)
+                                            } else {
+                                                resolve_u16_lut_crc_tiled(&slot.prefix, lut)
+                                            };
                                             slot.out_offset = 0;
                                             slot.out_len = plen;
                                         } else {
@@ -2859,6 +3222,7 @@ where
                                                 &slot.prefix,
                                                 &mut slot.out,
                                                 lut,
+                                                has_markers,
                                             );
                                             slot.out_offset = 0;
                                             slot.out_len = plen;
@@ -4233,11 +4597,11 @@ mod tests {
         ));
         assert!(max_wd as usize <= dict.len());
 
-        let mut lut_box = vec![0u8; 65536].into_boxed_slice();
+        let mut lut_box = vec![0u8; LUT_LEN].into_boxed_slice();
         for (i, slot) in lut_box[..256].iter_mut().enumerate() {
             *slot = i as u8;
         }
-        let lut: &mut [u8; 65536] = (&mut *lut_box).try_into().unwrap();
+        let lut: &mut [u8; LUT_LEN] = (&mut *lut_box).try_into().unwrap();
         let mw = max_wd as usize;
         for (d, &b) in lut[0x8000..0x8000 + mw]
             .iter_mut()
@@ -4247,7 +4611,7 @@ mod tests {
         }
 
         let mut resolved = Vec::new();
-        let resolved_crc = resolve_u16_lut_into_vec_crc(&prefix, &mut resolved, lut);
+        let resolved_crc = resolve_u16_lut_into_vec_crc(&prefix, &mut resolved, lut, max_wd != 0);
         assert_eq!(resolved, expected);
         assert_eq!(resolved_crc, expected_crc);
         assert_eq!(crc32_whole(&resolved), expected_crc);
@@ -4607,5 +4971,117 @@ mod tests {
         drop(rdr_d);
         drop(arc_d);
         let _ = std::fs::remove_file(&dyn_path);
+    }
+
+    #[test]
+    fn copy_match_u16_fast_matches_reference_all_distances_and_lengths() {
+        let distances = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 33, 64, 128];
+        let lengths = [1usize, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 64, 129, 258];
+
+        // 1) Local matches (distance <= out_len)
+        for &dist in &distances {
+            for &len in &lengths {
+                let mut fast: Vec<u16> = (0..200u16)
+                    .map(|i| if i % 7 == 0 { MARKER_BIT | (i * 3) } else { i & 0xFF })
+                    .collect();
+                let mut ref_v = fast.clone();
+                let mut fast_wd = 0u16;
+                let mut ref_wd = 0u16;
+                fast.reserve_exact(len + 16);
+                let out_len = fast.len();
+                unsafe {
+                    copy_match_u16_fast(fast.as_mut_ptr(), out_len, &mut fast_wd, dist, len);
+                    fast.set_len(out_len + len);
+                }
+                push_match_u16(&mut ref_v, &mut ref_wd, dist, len);
+                assert_eq!(fast, ref_v, "local mismatch dist={dist} len={len}");
+                assert_eq!(fast_wd, ref_wd);
+            }
+        }
+
+        // 2) Cross-boundary matches (distance > out_len, both pure unresolved and partial wrap)
+        for &init_len in &[0usize, 1, 3, 7, 16] {
+            for &dist in &[1usize, 2, 4, 8, 20, 500, WINDOW_SIZE] {
+                if dist <= init_len {
+                    continue;
+                }
+                for &len in &[3usize, 5, 16, 40, 258] {
+                    let mut fast: Vec<u16> = (0..init_len as u16).map(|i| (i * 17) & 0xFF).collect();
+                    let mut ref_v = fast.clone();
+                    let mut fast_wd = 0u16;
+                    let mut ref_wd = 0u16;
+                    fast.reserve_exact(len + 16);
+                    let out_len = fast.len();
+                    unsafe {
+                        copy_match_u16_fast(fast.as_mut_ptr(), out_len, &mut fast_wd, dist, len);
+                        fast.set_len(out_len + len);
+                    }
+                    push_match_u16(&mut ref_v, &mut ref_wd, dist, len);
+                    assert_eq!(
+                        fast, ref_v,
+                        "cross mismatch init={init_len} dist={dist} len={len}"
+                    );
+                    assert_eq!(fast_wd, ref_wd);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_resolve_u16_matches_scalar_across_lengths_and_marker_positions() {
+        let mut lut_box = vec![0u8; LUT_LEN].into_boxed_slice();
+        for (i, slot) in lut_box[..256].iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        for i in 0..WINDOW_SIZE {
+            lut_box[(MARKER_BIT as usize) + i] = ((i * 131 + 17) & 0xFF) as u8;
+        }
+        let lut: &[u8; LUT_LEN] = (&*lut_box).try_into().unwrap();
+
+        // Test every length 0..=67 across pure-clean, pure-marker (including 0xFFFF), and mixed lanes.
+        for n in 0..=67usize {
+            let clean: Vec<u16> = (0..n).map(|i| ((i * 29 + 3) & 0xFF) as u16).collect();
+            let all_markers: Vec<u16> = (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        0xFFFF // boundary index 65535
+                    } else {
+                        MARKER_BIT | ((i * 997) & 0x7FFF) as u16
+                    }
+                })
+                .collect();
+            for (src, has_markers) in [(&clean, false), (&all_markers, true)] {
+                let mut got = vec![0u8; n];
+                let mut expected = vec![0u8; n];
+                unsafe {
+                    resolve_u16_raw(src, got.as_mut_ptr(), lut, has_markers);
+                    resolve_u16_scalar_raw(src, expected.as_mut_ptr(), lut);
+                }
+                assert_eq!(got, expected, "resolve mismatch for len={n}");
+                let mut out_vec = Vec::new();
+                let crc_vec = resolve_u16_lut_into_vec_crc(src, &mut out_vec, lut, has_markers);
+                let crc_tiled = if !has_markers {
+                    resolve_u16_clean_crc_tiled(src, lut)
+                } else {
+                    resolve_u16_lut_crc_tiled(src, lut)
+                };
+                assert_eq!(out_vec, expected);
+                assert_eq!(crc_vec, crc32_whole(&expected));
+                assert_eq!(crc_tiled, crc_vec);
+            }
+        }
+
+        // Single marker at every exact lane position 0..32 inside a 32-element buffer.
+        for pos in 0..32usize {
+            let mut src: Vec<u16> = (0..32u16).map(|i| (i * 7 + 1) & 0xFF).collect();
+            src[pos] = MARKER_BIT | ((pos as u16) * 111 + 5);
+            let mut got = vec![0u8; 32];
+            let mut expected = vec![0u8; 32];
+            unsafe {
+                resolve_u16_raw(&src, got.as_mut_ptr(), lut, true);
+                resolve_u16_scalar_raw(&src, expected.as_mut_ptr(), lut);
+            }
+            assert_eq!(got, expected, "single marker lane mismatch at pos={pos}");
+        }
     }
 }
