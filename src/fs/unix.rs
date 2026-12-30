@@ -86,10 +86,6 @@ pub struct DestFs {
     root: DirHandle,
     archive_id: FileId,
     cache_cap: usize,
-    /// Process umask captured once per extraction before spawning workers.
-    /// Note: POSIX `umask()` is process-global, so concurrent library callers
-    /// must not mutate the process mask mid-capture.
-    umask: u32,
     dir_cache: Mutex<HashMap<u32, Arc<DirHandle>>>,
 }
 
@@ -101,11 +97,6 @@ impl DestFs {
                 dest_root.display()
             ))
         })?;
-        let umask = unsafe {
-            let m = libc::umask(0);
-            libc::umask(m);
-            m as u32
-        };
         let cpath = CString::new(dest_root.as_os_str().as_bytes())
             .map_err(|_| UnzippyError::runtime("destination path contains NUL byte"))?;
         let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -120,7 +111,6 @@ impl DestFs {
             root: DirHandle(fd),
             archive_id,
             cache_cap: max_cache_cap.max(1),
-            umask,
             dir_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -218,7 +208,9 @@ impl DestFs {
             let cname = CString::new(name.as_bytes())
                 .map_err(|_| UnzippyError::runtime_entry(name, "directory name has NUL"))?;
             let rc = unsafe { libc::mkdirat(pfd, cname.as_ptr(), 0o777) };
-            if rc != 0 {
+            let created_fresh = if rc == 0 {
+                true
+            } else {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EEXIST) {
                     return Err(UnzippyError::runtime_entry(
@@ -226,6 +218,13 @@ impl DestFs {
                         format!("mkdirat failed: {err}"),
                     ));
                 }
+                false
+            };
+            let want_cache = need_cache && to_cache.len() < 16;
+            // If `mkdirat` just created this directory fresh and we don't need to cache its fd,
+            // it cannot be a pre-existing symlink — skip the redundant `openat` + `close`.
+            if created_fresh && !want_cache {
+                continue;
             }
             let dfd = unsafe {
                 libc::openat(
@@ -240,7 +239,7 @@ impl DestFs {
                     format!("openat dir failed (symlink?): {}", io::Error::last_os_error()),
                 ));
             }
-            if need_cache && to_cache.len() < 16 {
+            if want_cache {
                 to_cache.push((id, Arc::new(DirHandle(dfd))));
             } else {
                 unsafe { libc::close(dfd) };
@@ -276,7 +275,9 @@ impl DestFs {
             let cname = CString::new(node.name.as_bytes())
                 .map_err(|_| UnzippyError::runtime_entry(&node.name, "directory name has NUL"))?;
             let rc = unsafe { libc::mkdirat(pfd, cname.as_ptr(), 0o777) };
-            if rc != 0 {
+            let created_fresh = if rc == 0 {
+                true
+            } else {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EEXIST) {
                     return Err(UnzippyError::runtime_entry(
@@ -284,6 +285,11 @@ impl DestFs {
                         format!("mkdirat failed: {err}"),
                     ));
                 }
+                false
+            };
+            let want_cache = cache.len() < self.cache_cap;
+            if created_fresh && !want_cache {
+                continue;
             }
             let dfd = unsafe {
                 libc::openat(
@@ -298,7 +304,7 @@ impl DestFs {
                     format!("openat dir failed (symlink?): {}", io::Error::last_os_error()),
                 ));
             }
-            if cache.len() < self.cache_cap {
+            if want_cache {
                 cache.insert(i as u32, Arc::new(DirHandle(dfd)));
             } else {
                 unsafe { libc::close(dfd) };
@@ -416,6 +422,7 @@ impl DestFs {
     ) -> Result<()> {
         let cname = CString::new(file_name.as_bytes())
             .map_err(|_| UnzippyError::runtime_entry(entry_display, "filename has NUL"))?;
+        let open_mode = desired_open_mode(meta);
 
         #[cfg(target_os = "linux")]
         if expected_size >= POSITIONED_MIN_BYTES {
@@ -431,7 +438,7 @@ impl DestFs {
                     ));
                 }
             }
-            if let Some(tmp_fd) = open_otmpfile_in_dir(dir_fd) {
+            if let Some(tmp_fd) = open_otmpfile_in_dir(dir_fd, open_mode) {
                 return self.write_otmpfile_entry(
                     dir_fd,
                     cname,
@@ -454,7 +461,7 @@ impl DestFs {
                     dir_fd,
                     cname.as_ptr(),
                     libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    0o666,
+                    open_mode as libc::c_uint,
                 )
             }
         };
@@ -464,7 +471,7 @@ impl DestFs {
                 preallocate_keep_size(guard.fd(), expected_size);
             }
             write_fn(&mut guard)?;
-            apply_unix_meta(guard.fd(), meta, self.umask, restore_times, entry_display)?;
+            apply_unix_mtime(guard.fd(), meta, restore_times, entry_display)?;
             guard.close_checked(entry_display)?;
             guard.commit();
             return Ok(());
@@ -495,7 +502,7 @@ impl DestFs {
                         dir_fd,
                         tname.as_ptr(),
                         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                        0o666,
+                        open_mode as libc::c_uint,
                     )
                 }
             };
@@ -516,7 +523,7 @@ impl DestFs {
             preallocate_keep_size(guard.fd(), expected_size);
         }
         write_fn(&mut guard)?;
-        apply_unix_meta(guard.fd(), meta, self.umask, restore_times, entry_display)?;
+        apply_unix_mtime(guard.fd(), meta, restore_times, entry_display)?;
         // O33/O40: Close & error-check temp file BEFORE renameat.
         guard.close_checked(entry_display)?;
 
@@ -584,7 +591,7 @@ impl DestFs {
         let mut guard = FileGuard::new_otmpfile(dir_fd, tmp_fd);
         preallocate_keep_size(guard.fd(), expected_size);
         write_fn(&mut guard)?;
-        apply_unix_meta(guard.fd(), meta, self.umask, restore_times, entry_display)?;
+        apply_unix_mtime(guard.fd(), meta, restore_times, entry_display)?;
 
         // Try direct atomic no-clobber publication first (covers both `!overwrite` and fresh `-f`).
         let link_res = {
@@ -874,7 +881,7 @@ fn proc_self_fd_available() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn open_otmpfile_in_dir(dir_fd: libc::c_int) -> Option<libc::c_int> {
+fn open_otmpfile_in_dir(dir_fd: libc::c_int, open_mode: u32) -> Option<libc::c_int> {
     if !proc_self_fd_available() {
         return None;
     }
@@ -883,7 +890,7 @@ fn open_otmpfile_in_dir(dir_fd: libc::c_int) -> Option<libc::c_int> {
             dir_fd,
             c".".as_ptr(),
             libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
-            0o666,
+            open_mode as libc::c_uint,
         )
     };
     if fd >= 0 { Some(fd) } else { None }
@@ -941,25 +948,25 @@ fn preallocate_keep_size(fd: libc::c_int, size: u64) {
     let _ = (fd, size);
 }
 
-fn apply_unix_meta(
-    fd: libc::c_int,
-    meta: FileMeta,
-    umask: u32,
-    restore_times: bool,
-    entry_display: &str,
-) -> Result<()> {
+/// Compute the `openat(..., mode)` permission bits directly so the kernel applies
+/// `mode & !umask` atomically during inode creation, eliminating a separate `fchmod` syscall.
+#[inline]
+fn desired_open_mode(meta: FileMeta) -> u32 {
     if meta.creator_os == CREATOR_UNIX || meta.creator_os == CREATOR_MACOS {
         let raw_mode = (meta.external_attrs >> 16) & 0o777;
         if raw_mode != 0 {
-            let safe_mode = (raw_mode & !umask) as libc::mode_t;
-            if unsafe { libc::fchmod(fd, safe_mode) } != 0 {
-                return Err(UnzippyError::runtime_entry(
-                    entry_display,
-                    format!("fchmod failed: {}", io::Error::last_os_error()),
-                ));
-            }
+            return raw_mode;
         }
     }
+    0o666
+}
+
+fn apply_unix_mtime(
+    fd: libc::c_int,
+    meta: FileMeta,
+    restore_times: bool,
+    entry_display: &str,
+) -> Result<()> {
     if restore_times
         && let Some(mtime) = meta.mtime
         && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
