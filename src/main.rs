@@ -4,7 +4,9 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use unzippy::error::{ExitCode, Result, UnzippyError};
-use unzippy::extract::{ExtractOptions, ProgressMode, SchedMode, run};
+use unzippy::extract::{
+    ExtractOptions, ProgressMode, SchedMode, format_list_table, list_archive, run,
+};
 use unzippy::plan::validate_default_dest_stem;
 
 static GLOBAL_CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -44,6 +46,7 @@ fn install_ctrl_c_handler() {
 struct CliArgs {
     archive: PathBuf,
     dest: Option<PathBuf>,
+    list_only: bool,
     opts: ExtractOptions,
     stats: bool,
 }
@@ -119,13 +122,46 @@ fn parse_args() -> Result<Option<CliArgs>> {
         opts.parallel_deflate_verify_max_ratio = ratio;
     }
     let mut stats = false;
+    let mut list_only = false;
+    let mut positional_only = false;
 
     while let Some(arg) = args.next() {
+        if positional_only {
+            if archive.is_none() {
+                archive = Some(PathBuf::from(arg));
+            } else {
+                opts.patterns.push(arg.to_string_lossy().into_owned());
+            }
+            continue;
+        }
         let s = arg.to_string_lossy();
         match s.as_ref() {
+            "--" => positional_only = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: unzippy <ARCHIVE> [-d <DIR>] [-f] [-j <N>] [-t] [-q] [--progress] [-V] [--no-times] [--max-mem <SIZE>] [--max-index-mem <SIZE>] [--max-depth <N>] [--max-dirs <N>] [--max-output <SIZE>] [--stats]"
+                    "Usage: unzippy <ARCHIVE> [PATTERN]... [OPTIONS]\n\
+                     \n\
+                     Options:\n\
+                     \x20 -d <DIR>              Extract into <DIR> (default: <archive_stem>/)\n\
+                     \x20 -l, --list            List archive contents without extracting\n\
+                     \x20 -t, --test            Verify integrity (CRC-32 + stream end) without writing\n\
+                     \x20 -f, --overwrite       Overwrite existing regular files atomically\n\
+                     \x20 -j <N>                Worker thread count (0 = auto, 1 = strictly single-threaded)\n\
+                     \x20 -q, --quiet           Suppress progress output\n\
+                     \x20 --progress            Force progress output even when stderr is not a TTY\n\
+                     \x20 --no-times            Skip restoring file modification times\n\
+                     \x20 --max-mem <SIZE>      Total worker/buffer RAM cap (e.g. 256M, 1G)\n\
+                     \x20 --max-index-mem <SZ>  Central Directory + plan memory cap\n\
+                     \x20 --max-depth <N>       Maximum directory nesting depth\n\
+                     \x20 --max-dirs <N>        Maximum unique directories\n\
+                     \x20 --max-output <SIZE>   Maximum total uncompressed output bytes\n\
+                     \x20 --seek-index <PATH>   Opt-in verified DEFLATE seek-index sidecar (read/write)\n\
+                     \x20 --stats               Print throughput and worker stats to stderr\n\
+                     \x20 -V, --version         Print version\n\
+                     \x20 -h, --help            Print this help\n\
+                     \n\
+                     Patterns:\n\
+                     \x20 Optional glob patterns (* matches across '/', ? matches 1 char, 'dir/' matches a subtree)."
                 );
                 return Ok(None);
             }
@@ -133,6 +169,7 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 println!("unzippy {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
+            "-l" | "--list" => list_only = true,
             "-d" => {
                 let v = args.next().ok_or_else(|| UnzippyError::usage("-d requires a directory"))?;
                 dest = Some(PathBuf::from(v));
@@ -177,22 +214,40 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 let v = args.next().ok_or_else(|| UnzippyError::usage("--max-output requires a size"))?;
                 opts.max_output = Some(parse_size(&v.to_string_lossy())? as u64);
             }
+            "--seek-index" => {
+                let v = args.next().ok_or_else(|| UnzippyError::usage("--seek-index requires a file path"))?;
+                opts.seek_index = Some(PathBuf::from(v));
+            }
             other if other.starts_with('-') && other != "-" => {
                 return Err(UnzippyError::usage(format!("unknown option '{other}'")));
             }
             _ => {
-                if archive.is_some() {
-                    return Err(UnzippyError::usage("only one archive argument is allowed"));
+                if archive.is_none() {
+                    archive = Some(PathBuf::from(arg));
+                } else {
+                    opts.patterns.push(arg.to_string_lossy().into_owned());
                 }
-                archive = Some(PathBuf::from(arg));
             }
         }
+    }
+
+    if list_only && opts.verify_only {
+        return Err(UnzippyError::usage("-l/--list cannot be combined with -t/--test"));
+    }
+    if list_only && dest.is_some() {
+        return Err(UnzippyError::usage("-l/--list cannot be combined with -d"));
+    }
+    if list_only && opts.seek_index.is_some() {
+        return Err(UnzippyError::usage(
+            "-l/--list cannot be combined with --seek-index",
+        ));
     }
 
     let archive = archive.ok_or_else(|| UnzippyError::usage("missing <ARCHIVE> argument"))?;
     Ok(Some(CliArgs {
         archive,
         dest,
+        list_only,
         opts,
         stats,
     }))
@@ -202,6 +257,13 @@ fn main_inner() -> Result<()> {
     let Some(cli) = parse_args()? else {
         return Ok(());
     };
+    if cli.list_only {
+        let summary = list_archive(&cli.archive, &cli.opts)?;
+        let mut stdout = std::io::stdout().lock();
+        format_list_table(&summary, &mut stdout)
+            .map_err(|e| UnzippyError::runtime(format!("failed writing listing: {e}")))?;
+        return Ok(());
+    }
     let dest = if cli.opts.verify_only {
         PathBuf::new()
     } else if let Some(d) = cli.dest {

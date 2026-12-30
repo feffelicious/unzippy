@@ -472,6 +472,8 @@ impl DestFs {
             if expected_size >= PREALLOC_MIN_BYTES {
                 preallocate_keep_size(guard.fd(), expected_size);
             }
+            #[cfg(target_os = "macos")]
+            apply_macos_write_nocache(guard.fd(), expected_size);
             write_fn(&mut guard)?;
             apply_unix_mtime(guard.fd(), meta, restore_times, entry_display)?;
             guard.close_checked(entry_display)?;
@@ -524,6 +526,8 @@ impl DestFs {
         if expected_size >= PREALLOC_MIN_BYTES {
             preallocate_keep_size(guard.fd(), expected_size);
         }
+        #[cfg(target_os = "macos")]
+        apply_macos_write_nocache(guard.fd(), expected_size);
         write_fn(&mut guard)?;
         apply_unix_mtime(guard.fd(), meta, restore_times, entry_display)?;
         // O33/O40: Close & error-check temp file BEFORE renameat.
@@ -948,6 +952,23 @@ fn preallocate_keep_size(fd: libc::c_int, size: u64) {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (fd, size);
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_write_nocache(fd: libc::c_int, expected_size: u64) {
+    const MACOS_NOCACHE_MIN_BYTES: u64 = 64 * 1024 * 1024;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if expected_size < MACOS_NOCACHE_MIN_BYTES {
+        return;
+    }
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("UNZIPPY_MACOS_NOCACHE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        })
+    });
+    if enabled {
+        let _ = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
+    }
 }
 
 /// Compute the `openat(..., mode)` permission bits directly so the kernel applies

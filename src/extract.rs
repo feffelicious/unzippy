@@ -1,8 +1,8 @@
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::codec::{
     DEFAULT_WHOLE_BUFFER_CAP, LibdeflateDecoder, SharedBudgetPool, ZstdDecoder,
@@ -21,10 +21,15 @@ use crate::parallel_codecs::{
     decode_zstd_multiframe_parallel, decode_zstd_multiframe_parallel_positioned,
 };
 use crate::parallel_deflate::{ParallelDeflateOutcome, decode_deflate_parallel};
-use crate::plan::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan};
+use crate::plan::{
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan,
+    entry_matches_any, filter_plan, normalize_match_path,
+};
+use crate::seek_index::{EntryKey, EntrySeekHints, SeekIndexStore};
 use crate::zip::{
-    METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, parse_index, read_and_verify_lfh,
-    verify_lfh_in_slice,
+    CREATOR_MACOS, CREATOR_UNIX, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED, FLAG_STRONG_ENCRYPT,
+    METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, decode_entry_name, parse_index,
+    read_and_verify_lfh, verify_lfh_in_slice,
 };
 
 pub const TINY_MAX_FILES: usize = 8;
@@ -352,6 +357,8 @@ pub struct ExtractOptions {
     pub parallel_deflate_max_ratio: u64,
     pub parallel_deflate_verify_max_ratio: u64,
     pub progress: ProgressMode,
+    pub patterns: Vec<String>,
+    pub seek_index: Option<PathBuf>,
 }
 
 impl Default for ExtractOptions {
@@ -378,8 +385,192 @@ impl Default for ExtractOptions {
             parallel_deflate_max_ratio: DEFAULT_PARALLEL_DEFLATE_MAX_RATIO,
             parallel_deflate_verify_max_ratio: DEFAULT_PARALLEL_DEFLATE_VERIFY_MAX_RATIO,
             progress: ProgressMode::Auto,
+            patterns: Vec::new(),
+            seek_index: None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ListedEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub method: u16,
+    pub encrypted: bool,
+    pub crc32: u32,
+    pub comp_size: u64,
+    pub uncomp_size: u64,
+    pub mtime: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListSummary {
+    pub entries: Vec<ListedEntry>,
+    pub total_files: usize,
+    pub total_dirs: usize,
+    pub total_comp_bytes: u64,
+    pub total_uncomp_bytes: u64,
+}
+
+/// Zero-decompression Central Directory listing (`-l` / `--list`), respecting
+/// `--max-index-mem` and optional glob filter patterns.
+pub fn list_archive(archive_path: &Path, opts: &ExtractOptions) -> Result<ListSummary> {
+    let archive = ArchiveFile::open(archive_path)?;
+    let index = parse_index(&archive, opts.max_index_mem)?;
+    let mut entries = Vec::with_capacity(index.entries.len());
+    let mut total_files = 0usize;
+    let mut total_dirs = 0usize;
+    let mut total_comp_bytes = 0u64;
+    let mut total_uncomp_bytes = 0u64;
+
+    for raw in &index.entries {
+        let name = decode_entry_name(index.name_bytes(raw), raw.flags)?;
+        let norm = normalize_match_path(&name);
+        if !opts.patterns.is_empty() && !entry_matches_any(&norm, &opts.patterns) {
+            continue;
+        }
+        let is_unix_creator = raw.creator_os == CREATOR_UNIX || raw.creator_os == CREATOR_MACOS;
+        let unix_ftype = if is_unix_creator {
+            ((raw.external_attrs >> 16) as u16) & 0o170000
+        } else {
+            0
+        };
+        let is_dir = name.ends_with('/')
+            || name.ends_with('\\')
+            || (raw.uncomp_size == 0
+                && ((is_unix_creator && unix_ftype == 0o040000)
+                    || ((raw.external_attrs & 0x10) != 0)));
+        let encrypted =
+            (raw.flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPT | FLAG_CD_ENCRYPTED)) != 0;
+        if is_dir {
+            total_dirs += 1;
+        } else {
+            total_files += 1;
+            total_comp_bytes = total_comp_bytes.saturating_add(raw.comp_size);
+            total_uncomp_bytes = total_uncomp_bytes.saturating_add(raw.uncomp_size);
+        }
+        entries.push(ListedEntry {
+            name,
+            is_dir,
+            method: raw.method,
+            encrypted,
+            crc32: raw.crc32,
+            comp_size: raw.comp_size,
+            uncomp_size: raw.uncomp_size,
+            mtime: raw.mtime,
+        });
+    }
+
+    Ok(ListSummary {
+        entries,
+        total_files,
+        total_dirs,
+        total_comp_bytes,
+        total_uncomp_bytes,
+    })
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil-from-days algorithm (exact Gregorian calendar, UTC).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+fn format_utc_mtime(mtime: Option<SystemTime>) -> String {
+    let Some(t) = mtime else {
+        return "---------- -----".to_owned();
+    };
+    let secs = match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(_) => return "---------- -----".to_owned(),
+    };
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}")
+}
+
+fn format_ratio(uncomp: u64, comp: u64) -> String {
+    if uncomp == 0 {
+        return "  0%".to_owned();
+    }
+    if comp <= uncomp {
+        let saved = uncomp - comp;
+        let pct = ((saved as u128 * 100 + (uncomp as u128 / 2)) / uncomp as u128) as u64;
+        format!("{pct:3}%")
+    } else {
+        let extra = comp - uncomp;
+        let pct = ((extra as u128 * 100 + (uncomp as u128 / 2)) / uncomp as u128)
+            .min(999) as u64;
+        format!("-{pct:2}%")
+    }
+}
+
+fn format_method(method: u16, encrypted: bool) -> String {
+    let base = match method {
+        METHOD_STORED => "Stored".to_owned(),
+        METHOD_DEFLATE => "Defl".to_owned(),
+        METHOD_ZSTD => "Zstd".to_owned(),
+        12 => "BZip2".to_owned(),
+        14 => "LZMA".to_owned(),
+        other => format!("M{other}"),
+    };
+    if encrypted {
+        format!("{base}*")
+    } else {
+        base
+    }
+}
+
+pub fn format_list_table(summary: &ListSummary, out: &mut impl Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{:>11}  {:<6} {:>11} {:>4} {:<16} {:<8}  Name",
+        "Length", "Method", "Size", "Cmpr", "Date (UTC)", "CRC-32"
+    )?;
+    writeln!(
+        out,
+        "-----------  ------ ----------- ---- ---------------- --------  ----"
+    )?;
+    for e in &summary.entries {
+        let method = format_method(e.method, e.encrypted);
+        let ratio = format_ratio(e.uncomp_size, e.comp_size);
+        let mtime = format_utc_mtime(e.mtime);
+        writeln!(
+            out,
+            "{:>11}  {:<6} {:>11} {:>4} {} {:08x}  {}",
+            e.uncomp_size, method, e.comp_size, ratio, mtime, e.crc32, e.name
+        )?;
+    }
+    writeln!(
+        out,
+        "-----------         ----------- ----                            ----"
+    )?;
+    let total_ratio = format_ratio(summary.total_uncomp_bytes, summary.total_comp_bytes);
+    let count_str = match (summary.total_files, summary.total_dirs) {
+        (1, 0) => "1 file".to_owned(),
+        (f, 0) => format!("{f} files"),
+        (1, 1) => "1 file, 1 dir".to_owned(),
+        (1, d) => format!("1 file, {d} dirs"),
+        (f, 1) => format!("{f} files, 1 dir"),
+        (f, d) => format!("{f} files, {d} dirs"),
+    };
+    writeln!(
+        out,
+        "{:>11}         {:>11} {:>4}                            {}",
+        summary.total_uncomp_bytes, summary.total_comp_bytes, total_ratio, count_str
+    )
 }
 
 fn format_bytes_human(bytes: u64) -> String {
@@ -529,6 +720,8 @@ pub struct ExtractStats {
     pub streaming_entries: usize,
     pub peak_pool_retained: usize,
     pub workers_used: usize,
+    pub seek_hint_chunks_verified: usize,
+    pub seek_hint_rejected: bool,
     pub elapsed: Duration,
 }
 
@@ -573,6 +766,8 @@ pub(crate) struct WorkerState {
     dirs_done: usize,
     bytes_done: u64,
     par_workers_used: usize,
+    seek_hint_chunks_verified: usize,
+    seek_hint_rejected: bool,
 }
 
 impl WorkerState {
@@ -600,6 +795,8 @@ impl WorkerState {
             dirs_done: 0,
             bytes_done: 0,
             par_workers_used: 0,
+            seek_hint_chunks_verified: 0,
+            seek_hint_rejected: false,
         })
     }
 
@@ -640,6 +837,15 @@ pub fn run(
     };
     let plan = build_plan(&index, &limits)?;
     drop(index);
+    let plan = filter_plan(plan, &opts.patterns);
+
+    if plan.entries.is_empty() && !opts.patterns.is_empty() {
+        return Ok(ExtractStats {
+            workers_used: 0,
+            elapsed: t0.elapsed(),
+            ..ExtractStats::default()
+        });
+    }
 
     // Determine effective worker count (Milestone 2 keeps `-j 1` strictly single-threaded).
     let is_tiny = plan.total_files <= TINY_MAX_FILES && plan.total_uncomp_bytes <= TINY_MAX_BYTES;
@@ -694,6 +900,12 @@ pub fn run(
     };
 
     let pool = SharedBudgetPool::new(mem_plan.shared_pool_cap);
+    let loaded_seek_index = opts
+        .seek_index
+        .as_deref()
+        .map(SeekIndexStore::load_untrusted);
+    let recorded_seek_entries: Mutex<Vec<EntrySeekHints>> = Mutex::new(Vec::new());
+    let seek_recorder_opt = opts.seek_index.as_ref().map(|_| &recorded_seek_entries);
     let mut stats = ExtractStats {
         workers_used: workers,
         ..ExtractStats::default()
@@ -736,12 +948,20 @@ pub fn run(
         .iter()
         .map(|&i| {
             let e = &plan.entries[i];
+            let has_seek_cand = loaded_seek_index.as_ref().is_some_and(|s| {
+                s.has_candidate(e.comp_size, e.uncomp_size, e.crc32, &e.display_name)
+            });
+            let entry_max_ratio = if has_seek_cand {
+                opts.parallel_deflate_verify_max_ratio
+            } else {
+                eff_par_max_ratio
+            };
             let par_eligible = opts.threads != Some(1)
                 && match e.method {
                     METHOD_DEFLATE => {
                         opts.parallel_deflate
                             && e.comp_size >= opts.parallel_deflate_min_comp
-                            && e.uncomp_size <= e.comp_size.saturating_mul(eff_par_max_ratio)
+                            && e.uncomp_size <= e.comp_size.saturating_mul(entry_max_ratio)
                     }
                     // M2.4 + M3.2: Parallel Stored and multi-frame Zstd accelerate `-t`, and
                     // Windows/Linux extract >= 64 MiB via positioned writes when fewer than 4
@@ -851,6 +1071,8 @@ pub fn run(
                 entry_allow_overlap,
                 entry_par_workers,
                 grant.max_pool_bytes,
+                loaded_seek_index.as_ref(),
+                seek_recorder_opt,
                 opts,
                 &pool,
                 &cancel,
@@ -908,6 +1130,8 @@ pub fn run(
                     base_allow_overlap,
                     0,
                     0,
+                    None,
+                    None,
                     opts,
                     &pool,
                     &cancel,
@@ -937,6 +1161,8 @@ pub fn run(
         stats.bytes = ws.bytes_done;
         stats.whole_buffer_entries = ws.whole_count;
         stats.streaming_entries = ws.stream_count;
+        stats.seek_hint_chunks_verified = ws.seek_hint_chunks_verified;
+        stats.seek_hint_rejected = ws.seek_hint_rejected;
         if ws.par_workers_used > stats.workers_used {
             stats.workers_used = ws.par_workers_used;
         }
@@ -969,76 +1195,93 @@ pub fn run(
             cancel.store(true, Ordering::Relaxed);
         };
 
-        let worker_results: Vec<(usize, usize, u64, usize, usize, usize)> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers);
-            for worker_id in 0..workers {
-                let archive_ref = &archive;
-                let plan_ref = &plan;
-                let dest_ref = dest_fs.as_ref();
-                let pool_ref = &pool;
-                let cancel_ref = &cancel;
-                let progress_ref = live_progress.as_deref();
-                let large_cur_ref = &large_cursor;
-                let next_dir_ref = &next_unclaimed_dir;
-                let dir_curs_ref = &dir_cursors;
-                let dir_gates_ref = &dir_gates;
-                let err_cb = &record_err;
-                let small_each = mem_plan.small_scratch_each;
-                let sin_each = mem_plan.stream_in_each;
-                let sout_each = mem_plan.stream_out_each;
-                let eff_sched_mode = sched_mode;
-                let grants_ref = &grant_for_entry;
+        #[derive(Default)]
+        struct WorkerOutcome {
+            files: usize,
+            dirs: usize,
+            bytes: u64,
+            whole: usize,
+            stream: usize,
+            par_workers: usize,
+            hint_verified: usize,
+            hint_rejected: bool,
+        }
 
-                handles.push(s.spawn(move || {
-                    let mut ws = match WorkerState::new(archive_ref, small_each, sin_each, sout_each)
-                    {
-                        Ok(w) => w,
-                        Err(e) => {
-                            err_cb(e);
-                            return (0, 0, 0, 0, 0, 0);
-                        }
-                    };
+        let worker_results: Vec<WorkerOutcome> =
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for worker_id in 0..workers {
+                    let archive_ref = &archive;
+                    let plan_ref = &plan;
+                    let dest_ref = dest_fs.as_ref();
+                    let pool_ref = &pool;
+                    let cancel_ref = &cancel;
+                    let progress_ref = live_progress.as_deref();
+                    let large_cur_ref = &large_cursor;
+                    let next_dir_ref = &next_unclaimed_dir;
+                    let dir_curs_ref = &dir_cursors;
+                    let dir_gates_ref = &dir_gates;
+                    let err_cb = &record_err;
+                    let small_each = mem_plan.small_scratch_each;
+                    let sin_each = mem_plan.stream_in_each;
+                    let sout_each = mem_plan.stream_out_each;
+                    let eff_sched_mode = sched_mode;
+                    let grants_ref = &grant_for_entry;
+                    let seek_store_ref = loaded_seek_index.as_ref();
+                    let seek_rec_ref = seek_recorder_opt;
 
-                    // Phase A: Drain LPT large_queue descending by uncompressed size.
-                    loop {
-                        if cancel_ref.load(Ordering::Relaxed) {
-                            break;
+                    handles.push(s.spawn(move || {
+                        let mut ws =
+                            match WorkerState::new(archive_ref, small_each, sin_each, sout_each) {
+                                Ok(w) => w,
+                                Err(e) => {
+                                    err_cb(e);
+                                    return WorkerOutcome::default();
+                                }
+                            };
+
+                        // Phase A: Drain LPT large_queue descending by uncompressed size.
+                        loop {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let pos = large_cur_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some(&idx) = plan_ref.large_queue.get(pos) else {
+                                break;
+                            };
+                            let entry = &plan_ref.entries[idx];
+                            let grant = grants_ref.get(&idx).copied().unwrap_or_default();
+                            let entry_par_workers = if grant.par_helpers >= 1 {
+                                1 + grant.par_helpers
+                            } else {
+                                0
+                            };
+                            let entry_allow_overlap =
+                                base_allow_overlap || (dest_ref.is_some() && grant.overlap_writer);
+                            let gate = dir_gates_ref.get(entry.parent_dir as usize);
+                            if let Err(e) = process_entry(
+                                archive_ref,
+                                plan_ref,
+                                entry,
+                                dest_ref,
+                                None,
+                                gate,
+                                entry_allow_overlap,
+                                entry_par_workers,
+                                grant.max_pool_bytes,
+                                seek_store_ref,
+                                seek_rec_ref,
+                                opts,
+                                pool_ref,
+                                cancel_ref,
+                                progress_ref,
+                                None,
+                                &mut ws,
+                            ) {
+                                err_cb(e);
+                                break;
+                            }
                         }
-                        let pos = large_cur_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(&idx) = plan_ref.large_queue.get(pos) else {
-                            break;
-                        };
-                        let entry = &plan_ref.entries[idx];
-                        let grant = grants_ref.get(&idx).copied().unwrap_or_default();
-                        let entry_par_workers = if grant.par_helpers >= 1 {
-                            1 + grant.par_helpers
-                        } else {
-                            0
-                        };
-                        let entry_allow_overlap =
-                            base_allow_overlap || (dest_ref.is_some() && grant.overlap_writer);
-                        let gate = dir_gates_ref.get(entry.parent_dir as usize);
-                        if let Err(e) = process_entry(
-                            archive_ref,
-                            plan_ref,
-                            entry,
-                            dest_ref,
-                            None,
-                            gate,
-                            entry_allow_overlap,
-                            entry_par_workers,
-                            grant.max_pool_bytes,
-                            opts,
-                            pool_ref,
-                            cancel_ref,
-                            progress_ref,
-                            None,
-                            &mut ws,
-                        ) {
-                            err_cb(e);
-                            break;
-                        }
-                    }
 
                     // Phase B: Claim unclaimed directories first (high locality, low contention).
                     // Hold one anchored parent directory handle across the directory batch and
@@ -1095,6 +1338,8 @@ pub fn run(
                                     base_allow_overlap,
                                     0,
                                     0,
+                                    None,
+                                    None,
                                     opts,
                                     pool_ref,
                                     cancel_ref,
@@ -1166,6 +1411,8 @@ pub fn run(
                                         base_allow_overlap,
                                         0,
                                         0,
+                                        None,
+                                        None,
                                         opts,
                                         pool_ref,
                                         cancel_ref,
@@ -1188,34 +1435,51 @@ pub fn run(
                         }
                     }
 
-                    (
-                        ws.files_done,
-                        ws.dirs_done,
-                        ws.bytes_done,
-                        ws.whole_count,
-                        ws.stream_count,
-                        ws.par_workers_used,
-                    )
+                    WorkerOutcome {
+                        files: ws.files_done,
+                        dirs: ws.dirs_done,
+                        bytes: ws.bytes_done,
+                        whole: ws.whole_count,
+                        stream: ws.stream_count,
+                        par_workers: ws.par_workers_used,
+                        hint_verified: ws.seek_hint_chunks_verified,
+                        hint_rejected: ws.seek_hint_rejected,
+                    }
                 }));
             }
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or((0, 0, 0, 0, 0, 0)))
+                .map(|h| h.join().unwrap_or_default())
                 .collect()
         });
 
         if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
         }
-        for (f, d, b, w, st, pw) in worker_results {
-            stats.files += f;
-            stats.dirs_validated += d;
-            stats.bytes += b;
-            stats.whole_buffer_entries += w;
-            stats.streaming_entries += st;
-            if pw > stats.workers_used {
-                stats.workers_used = pw;
+        for w in worker_results {
+            stats.files += w.files;
+            stats.dirs_validated += w.dirs;
+            stats.bytes += w.bytes;
+            stats.whole_buffer_entries += w.whole;
+            stats.streaming_entries += w.stream;
+            stats.seek_hint_chunks_verified += w.hint_verified;
+            stats.seek_hint_rejected |= w.hint_rejected;
+            if w.par_workers > stats.workers_used {
+                stats.workers_used = w.par_workers;
             }
+        }
+    }
+
+    if let Some(seek_path) = opts.seek_index.as_deref() {
+        let new_entries = recorded_seek_entries
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        if !new_entries.is_empty() {
+            let mut store = loaded_seek_index.unwrap_or_default();
+            for e in new_entries {
+                store.upsert(e);
+            }
+            store.save_atomic(seek_path)?;
         }
     }
 
@@ -1289,6 +1553,8 @@ pub(crate) fn process_entry(
     allow_overlap: bool,
     par_workers: usize,
     max_par_pool_bytes: usize,
+    seek_store: Option<&SeekIndexStore>,
+    seek_recorder: Option<&Mutex<Vec<EntrySeekHints>>>,
     opts: &ExtractOptions,
     pool: &SharedBudgetPool,
     cancel: &AtomicBool,
@@ -1621,7 +1887,22 @@ pub(crate) fn process_entry(
     }
 
     // Streaming bounded-memory fallback (always used above whole_buffer_cap or when pool is full).
-    let eff_par_max_ratio = if opts.verify_only {
+    let entry_key_for_par = if seek_store.is_some() || seek_recorder.is_some() {
+        Some(EntryKey {
+            data_offset: lfh.data_offset,
+            comp_size: entry.comp_size,
+            uncomp_size: entry.uncomp_size,
+            crc32: entry.crc32,
+            name: entry.display_name.clone(),
+        })
+    } else {
+        None
+    };
+    let entry_seek_hints_for_par = entry_key_for_par
+        .as_ref()
+        .and_then(|k| seek_store.and_then(|s| s.find(k)))
+        .map(|h| h.splits.as_slice());
+    let eff_par_max_ratio = if opts.verify_only || entry_seek_hints_for_par.is_some() {
         opts.parallel_deflate_verify_max_ratio
     } else {
         opts.parallel_deflate_max_ratio
@@ -1647,6 +1928,12 @@ pub(crate) fn process_entry(
             external_attrs: entry.external_attrs,
         };
         let mut par_used = 0usize;
+        let mut entry_hint_verified = 0usize;
+        let mut entry_hint_rejected = false;
+        let mut entry_recorded_splits = None;
+        let entry_key = entry_key_for_par;
+        let entry_seek_hints = entry_seek_hints_for_par;
+        let record_seek = seek_recorder.is_some() && entry_seek_hints.is_none();
         fs.write_entry_file(
             &plan.dirs,
             entry.parent_dir,
@@ -1674,6 +1961,8 @@ pub(crate) fn process_entry(
                             par_workers,
                             permit.bytes(),
                             false,
+                            entry_seek_hints,
+                            record_seek,
                             &entry.display_name,
                             cancel,
                             live_progress,
@@ -1684,13 +1973,24 @@ pub(crate) fn process_entry(
                         )?;
                         drop(permit);
                         match res {
-                            ParallelDeflateOutcome::Completed { workers_used } => {
+                            ParallelDeflateOutcome::Completed {
+                                workers_used,
+                                recorded_splits,
+                                hint_chunks_verified,
+                                hint_rejected,
+                            } => {
                                 par_used = workers_used;
+                                entry_hint_verified = hint_chunks_verified;
+                                entry_hint_rejected = hint_rejected;
+                                entry_recorded_splits = recorded_splits;
                                 return Ok(());
                             }
                             ParallelDeflateOutcome::FallbackToSerial
                                 if !wrote_any.load(Ordering::Relaxed) =>
                             {
+                                if entry_seek_hints.is_some() {
+                                    entry_hint_rejected = true;
+                                }
                                 eff_allow_overlap = opts.threads != Some(1);
                             }
                             ParallelDeflateOutcome::FallbackToSerial => {
@@ -1932,6 +2232,15 @@ pub(crate) fn process_entry(
         if par_used > ws.par_workers_used {
             ws.par_workers_used = par_used;
         }
+        ws.seek_hint_chunks_verified += entry_hint_verified;
+        ws.seek_hint_rejected |= entry_hint_rejected;
+        if let (Some(rec), Some(key), Some(splits)) =
+            (seek_recorder, entry_key, entry_recorded_splits)
+        {
+            rec.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(EntrySeekHints { key, splits });
+        }
     } else {
         let mut par_done = false;
         if try_par_deflate {
@@ -1939,6 +2248,9 @@ pub(crate) fn process_entry(
             if let Some(permit) =
                 pool.try_acquire_permit_range(MIN_PAR_DEFLATE_POOL_BYTES, par_max)
             {
+                let entry_key = entry_key_for_par;
+                let entry_seek_hints = entry_seek_hints_for_par;
+                let record_seek = seek_recorder.is_some() && entry_seek_hints.is_none();
                 let res = decode_deflate_parallel(
                     archive,
                     lfh.data_offset,
@@ -1948,17 +2260,40 @@ pub(crate) fn process_entry(
                     par_workers,
                     permit.bytes(),
                     true,
+                    entry_seek_hints,
+                    record_seek,
                     &entry.display_name,
                     cancel,
                     live_progress,
                     |_| Ok(()),
                 )?;
                 drop(permit);
-                if let ParallelDeflateOutcome::Completed { workers_used } = res {
-                    if workers_used > ws.par_workers_used {
-                        ws.par_workers_used = workers_used;
+                match res {
+                    ParallelDeflateOutcome::Completed {
+                        workers_used,
+                        recorded_splits,
+                        hint_chunks_verified,
+                        hint_rejected,
+                    } => {
+                        if workers_used > ws.par_workers_used {
+                            ws.par_workers_used = workers_used;
+                        }
+                        ws.seek_hint_chunks_verified += hint_chunks_verified;
+                        ws.seek_hint_rejected |= hint_rejected;
+                        if let (Some(rec), Some(key), Some(splits)) =
+                            (seek_recorder, entry_key, recorded_splits)
+                        {
+                            rec.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(EntrySeekHints { key, splits });
+                        }
+                        par_done = true;
                     }
-                    par_done = true;
+                    ParallelDeflateOutcome::FallbackToSerial => {
+                        if entry_seek_hints.is_some() {
+                            ws.seek_hint_rejected = true;
+                        }
+                    }
                 }
             }
         }

@@ -36,6 +36,8 @@ impl ArchiveFile {
             )));
         }
         let len = meta.len();
+        #[cfg(target_os = "macos")]
+        apply_macos_read_hints(&file, len);
         let id = file_id(&file).map_err(|e| {
             UnzippyError::runtime(format!(
                 "cannot query file identity for '{}': {e}",
@@ -72,7 +74,13 @@ impl ArchiveFile {
 
     pub fn open_worker_handle(&self) -> Result<ArchiveReader> {
         let f = open_archive_readonly(&self.path)?;
-        Ok(ArchiveReader { file: f })
+        #[cfg(target_os = "macos")]
+        apply_macos_read_hints(&f, self.len);
+        Ok(ArchiveReader {
+            file: f,
+            #[cfg(target_os = "macos")]
+            archive_len: self.len,
+        })
     }
 
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -82,15 +90,85 @@ impl ArchiveFile {
 
 pub struct ArchiveReader {
     file: File,
+    #[cfg(target_os = "macos")]
+    archive_len: u64,
 }
 
 impl ArchiveReader {
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        maybe_macos_rdadvise_next(&self.file, self.archive_len, offset, buf.len());
         pread_exact(&self.file, offset, buf)
     }
 
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         pread(&self.file, offset, buf)
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_LARGE_IO_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_nocache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("UNZIPPY_MACOS_NOCACHE"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_rdadvise_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("UNZIPPY_MACOS_RDADVISE"))
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_read_hints(file: &File, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    if len < MACOS_LARGE_IO_MIN_BYTES {
+        return;
+    }
+    let fd = file.as_raw_fd();
+    if macos_nocache_enabled() {
+        let _ = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
+    }
+    if macos_rdadvise_enabled() {
+        let _ = unsafe { libc::fcntl(fd, libc::F_RDAHEAD, 1) };
+        let initial = len.min(16 * 1024 * 1024) as libc::c_int;
+        let radv = libc::radvisory {
+            ra_offset: 0,
+            ra_count: initial,
+        };
+        let _ = unsafe { libc::fcntl(fd, libc::F_RDADVISE, &radv) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn maybe_macos_rdadvise_next(file: &File, archive_len: u64, offset: u64, read_len: usize) {
+    use std::os::unix::io::AsRawFd;
+    if archive_len < MACOS_LARGE_IO_MIN_BYTES
+        || read_len < 512 * 1024
+        || !macos_rdadvise_enabled()
+    {
+        return;
+    }
+    let next_off = offset.saturating_add(read_len as u64);
+    if next_off >= archive_len {
+        return;
+    }
+    let advise_len = (archive_len - next_off)
+        .min((read_len as u64).min(4 * 1024 * 1024)) as libc::c_int;
+    if advise_len > 0 {
+        let radv = libc::radvisory {
+            ra_offset: next_off as libc::off_t,
+            ra_count: advise_len,
+        };
+        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &radv) };
     }
 }
 

@@ -8,6 +8,7 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 use crate::codec::{LibdeflateDecoder, RawDecompressStatus, crc32_update, crc32_whole};
 use crate::error::{Result, UnzippyError};
 use crate::io::{ArchiveFile, ArchiveReader};
+use crate::seek_index::{MAX_SPLITS_PER_ENTRY, SeekSplit};
 
 const WINDOW_SIZE: usize = 32 * 1024;
 const INPLACE_HEADROOM: usize = WINDOW_SIZE + 64; // 5-byte Stored dict header + 32 KiB dict + align prefix
@@ -48,9 +49,14 @@ const DIST_EXTRA: [u8; 30] = [
     13,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParallelDeflateOutcome {
-    Completed { workers_used: usize },
+    Completed {
+        workers_used: usize,
+        recorded_splits: Option<Vec<SeekSplit>>,
+        hint_chunks_verified: usize,
+        hint_rejected: bool,
+    },
     FallbackToSerial,
 }
 
@@ -2349,6 +2355,7 @@ struct WaveSlot {
     used_direct: bool,
     used_stored_bypass: bool,
     used_cascade_direct: bool,
+    used_hint_idx: Option<usize>,
     tried_with_known_tail: bool,
     overflow: bool,
 }
@@ -2377,6 +2384,7 @@ impl WaveSlot {
             used_direct: false,
             used_stored_bypass: false,
             used_cascade_direct: false,
+            used_hint_idx: None,
             tried_with_known_tail: false,
             overflow: false,
         }
@@ -2401,6 +2409,7 @@ impl WaveSlot {
         self.used_direct = false;
         self.used_stored_bypass = false;
         self.used_cascade_direct = false;
+        self.used_hint_idx = None;
         self.tried_with_known_tail = false;
         self.overflow = false;
     }
@@ -2719,6 +2728,7 @@ struct Sched {
     retry_direct_k: Option<usize>,
     recovery_at: Option<usize>,
     bfinal_at_k: Option<usize>,
+    hints_active: bool,
     stop_after_tail: bool,
     done: bool,
     aborted: bool,
@@ -2785,12 +2795,14 @@ enum WorkerJob {
         is_last: bool,
         has_known_tail: bool,
         tail_len: usize,
+        hint_idx: Option<usize>,
     },
 }
 
 /// Barrier-free sliding-window parallel DEFLATE decoder with pipelined Stage A discovery,
-/// speculative direct cascade, Stored-start bypass (M2.2), fast `u32` Huffman tables,
-/// 64 KiB branchless LUT resolve, parallel CRC-32, and per-chunk overlapped writer.
+/// speculative direct cascade, Stored-start bypass (M2.2), opt-in verified seek-index hints
+/// (M4.2), fast `u32` Huffman tables, 64 KiB branchless LUT resolve, parallel CRC-32, and
+/// per-chunk overlapped writer.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_deflate_parallel<F>(
     archive: &ArchiveFile,
@@ -2801,6 +2813,8 @@ pub fn decode_deflate_parallel<F>(
     workers: usize,
     shared_pool_cap: usize,
     skip_write: bool,
+    seek_hints: Option<&[SeekSplit]>,
+    record_seek_splits: bool,
     entry_name: &str,
     cancel: &AtomicBool,
     progress: Option<&AtomicU64>,
@@ -2822,6 +2836,22 @@ where
         .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
     let high_ratio_verify = skip_write && uncomp_size > comp_size.saturating_mul(16);
 
+    let hint_splits: &[SeekSplit] = match seek_hints {
+        Some(hs)
+            if !hs.is_empty()
+                && hs.len() <= MAX_SPLITS_PER_ENTRY
+                && hs[0].start_bit > 0
+                && hs.windows(2).all(|w| w[0].start_bit < w[1].start_bit)
+                && usize::try_from(hs[hs.len() - 1].start_bit)
+                    .is_ok_and(|b| b < total_comp_bits)
+                && hs.iter().all(|s| s.tail.len() <= WINDOW_SIZE) =>
+        {
+            hs
+        }
+        _ => &[],
+    };
+    let has_hints = !hint_splits.is_empty();
+
     let target_comp = if uncomp_size > 0 {
         TARGET_CHUNK_UNCOMP_BYTES
             .saturating_mul(comp_size)
@@ -2831,48 +2861,88 @@ where
         MIN_CHUNK_COMP_BYTES
     };
     let chunk_comp_bytes = target_comp.clamp(MIN_CHUNK_COMP_BYTES, MAX_CHUNK_COMP_BYTES);
-    let num_targets = (comp_size / chunk_comp_bytes) as usize;
-    if num_targets < 2 {
-        return Ok(ParallelDeflateOutcome::FallbackToSerial);
-    }
-    let targets: Vec<u64> = (1..num_targets)
-        .map(|i| (i as u64) * chunk_comp_bytes)
-        .collect();
+    let (targets, num_chunks_est) = if has_hints {
+        (Vec::new(), hint_splits.len() + 1)
+    } else {
+        let num_targets = (comp_size / chunk_comp_bytes) as usize;
+        if num_targets < 2 {
+            return Ok(ParallelDeflateOutcome::FallbackToSerial);
+        }
+        let t: Vec<u64> = (1..num_targets)
+            .map(|i| (i as u64) * chunk_comp_bytes)
+            .collect();
+        (t, num_targets)
+    };
     let num_targets_total = targets.len();
     let max_scan_bytes = chunk_comp_bytes as usize;
     let min_gap_bits = 32 * 1024 * 8;
 
     // Budget `wave_workers`, `ring_size`, `writer_queue_cap`, and `max_chunk_out_bytes`
     // strictly inside `shared_pool_cap`.
-    let mut wave_workers = workers.min(num_targets);
+    let mut wave_workers = workers.min(num_chunks_est);
     let (ring_size, writer_queue_cap, max_chunk_out_bytes) = if skip_write {
-        let mut ring = if high_ratio_verify {
-            // M2.3: Keep ring equal to wave_workers on high-ratio `-t` so granted_cap
-            // rises from 7.81 MiB to 10.42 MiB (500 MiB / 48), covering 34.35x streams.
-            wave_workers.min(32).min(num_targets)
+        if has_hints {
+            // Hinted `-t` runs direct `libdeflate` into thread-local `work_out` only (zero
+            // `slot.prefix` or `slot.out` allocation), staying strictly within `shared_pool_cap`.
+            let ring = (wave_workers * 2)
+                .clamp((wave_workers + 4).min(num_chunks_est), 32)
+                .min(num_chunks_est);
+            let mut cap =
+                (shared_pool_cap / (wave_workers + 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+                wave_workers = (wave_workers / 2).max(2);
+                cap = (shared_pool_cap / (wave_workers + 2)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            }
+            (ring.min(num_chunks_est), 0usize, cap)
         } else {
-            (wave_workers * 2)
-                .clamp((wave_workers + 4).min(num_targets), 32)
-                .min(num_targets)
-        };
-        while ring > wave_workers
-            && shared_pool_cap / (ring * 2 + wave_workers) < 7 * 1024 * 1024
-        {
-            ring = (ring.saturating_sub(4)).max(wave_workers);
+            let mut ring = if high_ratio_verify {
+                // M2.3: Keep ring equal to wave_workers on high-ratio `-t` so granted_cap
+                // rises from 7.81 MiB to 10.42 MiB (500 MiB / 48), covering 34.35x streams.
+                wave_workers.min(32).min(num_chunks_est)
+            } else {
+                (wave_workers * 2)
+                    .clamp((wave_workers + 4).min(num_chunks_est), 32)
+                    .min(num_chunks_est)
+            };
+            while ring > wave_workers
+                && shared_pool_cap / (ring * 2 + wave_workers) < 7 * 1024 * 1024
+            {
+                ring = (ring.saturating_sub(4)).max(wave_workers);
+            }
+            let mut cap =
+                (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            while cap < 2 * 1024 * 1024 && wave_workers > 2 {
+                wave_workers = (wave_workers / 2).max(2);
+                ring = ring.min(wave_workers);
+                cap = (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            }
+            (ring, 0usize, cap)
         }
-        let mut cap =
-            (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+    } else if has_hints {
+        // Hinted extract never allocates `slot.prefix` (`Vec<u16>`), only `slot.out` + writer queue.
+        let mut wq = wave_workers.clamp(2, 6);
+        let mut ring = (wave_workers * 2)
+            .clamp((wave_workers + 2).min(num_chunks_est), 32)
+            .min(num_chunks_est);
+        let mut denom = ring + wave_workers + wq;
+        while ring > wave_workers && shared_pool_cap / denom < 8 * 1024 * 1024 {
+            ring = (ring.saturating_sub(4)).max(wave_workers);
+            denom = ring + wave_workers + wq;
+        }
+        let mut cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
         while cap < 2 * 1024 * 1024 && wave_workers > 2 {
             wave_workers = (wave_workers / 2).max(2);
             ring = ring.min(wave_workers);
-            cap = (shared_pool_cap / (ring * 2 + wave_workers)).min(MAX_CHUNK_OUT_CAP_BYTES);
+            wq = wave_workers.clamp(2, 4);
+            denom = ring + wave_workers + wq;
+            cap = (shared_pool_cap / denom).min(MAX_CHUNK_OUT_CAP_BYTES);
         }
-        (ring, 0usize, cap)
+        (ring, wq, cap)
     } else {
         let mut wq = wave_workers.clamp(2, 6);
         let mut ring = (wave_workers * 2)
-            .clamp((wave_workers + 2).min(num_targets), 32)
-            .min(num_targets);
+            .clamp((wave_workers + 2).min(num_chunks_est), 32)
+            .min(num_chunks_est);
         let mut denom = ring * 2 + wave_workers + wq * 2;
         while ring > wave_workers && shared_pool_cap / denom < 6 * 1024 * 1024 {
             ring = (ring.saturating_sub(4)).max(wave_workers);
@@ -2891,7 +2961,9 @@ where
     if max_chunk_out_bytes < 512 * 1024 {
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
-    if high_ratio_verify && !high_ratio_fits_granted_cap(comp_size, uncomp_size, max_chunk_out_bytes)
+    if !has_hints
+        && high_ratio_verify
+        && !high_ratio_fits_granted_cap(comp_size, uncomp_size, max_chunk_out_bytes)
     {
         if debug_enabled {
             let ratio = uncomp_size as f64 / comp_size.max(1) as f64;
@@ -2920,22 +2992,38 @@ where
         readers.push(archive.open_worker_handle()?);
     }
     let ordered_reader = archive.open_worker_handle()?;
-    let stream_profile = probe_stream_profile(
-        &ordered_reader,
-        data_offset,
-        comp_size,
-        uncomp_size,
-        &fixed_fast,
-    );
+    let stream_profile = if has_hints {
+        StreamProfile::DynamicOnly
+    } else {
+        probe_stream_profile(
+            &ordered_reader,
+            data_offset,
+            comp_size,
+            uncomp_size,
+            &fixed_fast,
+        )
+    };
     let skip_stored_pass = stream_profile.skip_stored_pass();
+
+    let initial_splits = if has_hints {
+        let mut sp = Vec::with_capacity(hint_splits.len() + 2);
+        sp.push(0usize);
+        for h in hint_splits {
+            sp.push(h.start_bit as usize);
+        }
+        sp.push(total_comp_bits);
+        sp
+    } else {
+        vec![0usize]
+    };
 
     let sched_state = (
         Mutex::new(Sched {
             target_results: vec![TargetState::Pending; targets.len()],
             next_find_idx: 0,
             next_split_publish_idx: 0,
-            splits: vec![0usize],
-            all_splits_discovered: false,
+            splits: initial_splits,
+            all_splits_discovered: has_hints,
             slot_states: vec![SlotState::Empty; ring_size],
             k_commit: 0,
             k_tail: 0,
@@ -2947,6 +3035,7 @@ where
             retry_direct_k: None,
             recovery_at: None,
             bfinal_at_k: None,
+            hints_active: has_hints,
             stop_after_tail: false,
             done: false,
             aborted: false,
@@ -2963,6 +3052,9 @@ where
     let mut direct_bytes = 0u64;
     let mut cascade_chunks = 0usize;
     let mut stored_bypass_chunks = 0usize;
+    let mut hint_chunks_verified = 0usize;
+    let mut hint_rejected = false;
+    let mut recorded_splits: Vec<SeekSplit> = Vec::new();
 
     let mut tail_window = [0u8; WINDOW_SIZE];
     let mut tail_len = 0usize;
@@ -3031,14 +3123,23 @@ where
                 };
                 let mut comp_buf = Vec::new();
                 let mut tiny_scratch = Vec::new();
-                let mut scan_win = vec![0u8; SCAN_WINDOW_BYTES as usize];
+                let mut scan_win = if has_hints {
+                    Vec::new()
+                } else {
+                    vec![0u8; SCAN_WINDOW_BYTES as usize]
+                };
                 let mut work_out = Vec::new();
                 let mut work_body = Vec::new();
                 let mut local_tail = Box::new([0u8; WINDOW_SIZE]);
-                let mut lut_box = vec![0u8; LUT_LEN].into_boxed_slice();
-                for (i, slot) in lut_box[..256].iter_mut().enumerate() {
-                    *slot = i as u8;
-                }
+                let mut lut_box = if has_hints {
+                    Vec::new().into_boxed_slice()
+                } else {
+                    let mut b = vec![0u8; LUT_LEN].into_boxed_slice();
+                    for (i, slot) in b[..256].iter_mut().enumerate() {
+                        *slot = i as u8;
+                    }
+                    b
+                };
 
                 loop {
                     let job = {
@@ -3092,6 +3193,7 @@ where
                                         is_last,
                                         has_known_tail: true,
                                         tail_len,
+                                        hint_idx: None,
                                     };
                                 } else {
                                     sched.retry_direct_k = Some(k);
@@ -3130,15 +3232,27 @@ where
                             {
                                 let k = sched.next_decode_k;
                                 sched.next_decode_k += 1;
-                                let has_known_tail = k == sched.known_tail_k;
-                                let tail_len = if has_known_tail {
-                                    let tl = sched.known_tail_len;
-                                    if tl > 0 {
-                                        local_tail[..tl].copy_from_slice(&sched.known_tail[..tl]);
+                                let (has_known_tail, tail_len, hint_idx) = if sched.hints_active {
+                                    if k == 0 {
+                                        (true, 0, None)
+                                    } else if k - 1 < hint_splits.len() {
+                                        (true, hint_splits[k - 1].tail.len(), Some(k - 1))
+                                    } else {
+                                        (false, 0, None)
                                     }
-                                    tl
                                 } else {
-                                    0
+                                    let known = k == sched.known_tail_k;
+                                    let tl = if known {
+                                        let tl = sched.known_tail_len;
+                                        if tl > 0 {
+                                            local_tail[..tl]
+                                                .copy_from_slice(&sched.known_tail[..tl]);
+                                        }
+                                        tl
+                                    } else {
+                                        0
+                                    };
+                                    (known, tl, None)
                                 };
                                 let start_bit = sched.splits[k];
                                 let end_bit = sched.splits[k + 1];
@@ -3154,6 +3268,7 @@ where
                                     is_last,
                                     has_known_tail,
                                     tail_len,
+                                    hint_idx,
                                 };
                             }
 
@@ -3198,6 +3313,13 @@ where
                                     if max_wd > wlen {
                                         slot.ok = false;
                                     } else {
+                                        if lut_box.is_empty() {
+                                            let mut b = vec![0u8; LUT_LEN].into_boxed_slice();
+                                            for (i, s) in b[..256].iter_mut().enumerate() {
+                                                *s = i as u8;
+                                            }
+                                            lut_box = b;
+                                        }
                                         let lut: &mut [u8; LUT_LEN] =
                                             (&mut *lut_box).try_into().unwrap();
                                         if max_wd > 0 {
@@ -3257,6 +3379,9 @@ where
                             } else {
                                 None
                             };
+                            if scan_win.is_empty() {
+                                scan_win.resize(SCAN_WINDOW_BYTES as usize, 0);
+                            }
                             let found = find_target_split(
                                 &reader,
                                 data_offset,
@@ -3289,6 +3414,7 @@ where
                             is_last,
                             has_known_tail,
                             tail_len: local_tail_len,
+                            hint_idx,
                         } => {
                             let t0 = if debug_enabled {
                                 Some(Instant::now())
@@ -3350,7 +3476,10 @@ where
                                                 is_last,
                                             );
                                         if has_known_tail || stored_indep {
-                                            let dict = if has_known_tail && local_tail_len > 0 {
+                                            let dict = if let Some(hi) = hint_idx {
+                                                let t = &hint_splits[hi].tail;
+                                                if t.is_empty() { None } else { Some(t.as_slice()) }
+                                            } else if has_known_tail && local_tail_len > 0 {
                                                 Some(&local_tail[..local_tail_len])
                                             } else {
                                                 None
@@ -3392,7 +3521,8 @@ where
                                                     slot.used_direct = true;
                                                     slot.used_stored_bypass = stored_indep;
                                                     slot.used_cascade_direct =
-                                                        has_known_tail && k > 0;
+                                                        has_known_tail && k > 0 && hint_idx.is_none();
+                                                    slot.used_hint_idx = hint_idx;
                                                     slot.tried_with_known_tail = true;
                                                     slot.ok = true;
                                                     (true, true, false, true)
@@ -3566,7 +3696,15 @@ where
                 let cur_gen = sched.decode_gen;
                 match sched.slot_states[kt % ring_size] {
                     SlotState::DecodedDirect { k, epoch } if k == kt && epoch == cur_gen => {
-                        let (ok, start_bit, end_bit, saw_bfinal, tried_known, tail_copy) = {
+                        let (
+                            ok,
+                            start_bit,
+                            end_bit,
+                            saw_bfinal,
+                            tried_known,
+                            used_hint_idx,
+                            tail_copy,
+                        ) = {
                             let slot =
                                 slots[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
                             let ok = slot.ok && slot.start_bit == verified_bit;
@@ -3585,11 +3723,24 @@ where
                                 slot.end_bit,
                                 slot.saw_bfinal,
                                 slot.tried_with_known_tail,
+                                slot.used_hint_idx,
                                 tc,
                             )
                         };
                         let _ = start_bit;
-                        if ok {
+                        // M4.2: Every speculative hinted chunk MUST match the independently
+                        // established predecessor sliding window byte-for-byte before commit.
+                        let hint_tail_valid = match used_hint_idx {
+                            None => true,
+                            Some(hi) => {
+                                hi < hint_splits.len()
+                                    && hint_splits[hi].tail.as_slice() == &tail_window[..tail_len]
+                            }
+                        };
+                        if ok && hint_tail_valid {
+                            if used_hint_idx.is_some() {
+                                hint_chunks_verified += 1;
+                            }
                             if tail_copy > 0 {
                                 update_tail_window(
                                     &mut tail_window,
@@ -3598,6 +3749,21 @@ where
                                 );
                             }
                             verified_bit = end_bit;
+                            if record_seek_splits
+                                && !has_hints
+                                && !saw_bfinal
+                                && verified_bit > 0
+                                && verified_bit < total_comp_bits
+                                && recorded_splits.len() < MAX_SPLITS_PER_ENTRY
+                                && recorded_splits
+                                    .last()
+                                    .is_none_or(|p| p.start_bit < verified_bit as u64)
+                            {
+                                recorded_splits.push(SeekSplit {
+                                    start_bit: verified_bit as u64,
+                                    tail: tail_window[..tail_len].to_vec(),
+                                });
+                            }
                             sched.slot_states[k % ring_size] =
                                 SlotState::ReadyToCommit { k, epoch };
                             if saw_bfinal {
@@ -3611,6 +3777,27 @@ where
                                     .copy_from_slice(&tail_window[..tail_len]);
                             }
                             made_progress = true;
+                        } else if sched.hints_active {
+                            // Untrusted sidecar hint mismatch/tampering: quarantine all remaining
+                            // speculative chunks and stream cleanly from verified_bit to EOF.
+                            hint_rejected = true;
+                            sched.hints_active = false;
+                            sched.decode_gen += 1;
+                            sched.stop_after_tail = true;
+                            for st in &mut sched.slot_states {
+                                match *st {
+                                    SlotState::DecodedDirect { k: sk, .. }
+                                    | SlotState::DecodedMarkers { k: sk, .. }
+                                    | SlotState::Failed { k: sk, .. }
+                                        if sk >= kt =>
+                                    {
+                                        *st = SlotState::Empty;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            made_progress = true;
+                            break;
                         } else if !tried_known {
                             sched.slot_states[k % ring_size] = SlotState::Empty;
                             sched.retry_direct_k = Some(k);
@@ -3681,6 +3868,21 @@ where
                         };
                         if ok {
                             verified_bit = end_bit;
+                            if record_seek_splits
+                                && !has_hints
+                                && !saw_bfinal
+                                && verified_bit > 0
+                                && verified_bit < total_comp_bits
+                                && recorded_splits.len() < MAX_SPLITS_PER_ENTRY
+                                && recorded_splits
+                                    .last()
+                                    .is_none_or(|p| p.start_bit < verified_bit as u64)
+                            {
+                                recorded_splits.push(SeekSplit {
+                                    start_bit: verified_bit as u64,
+                                    tail: tail_window[..tail_len].to_vec(),
+                                });
+                            }
                             sched.slot_states[k % ring_size] = if prefix_empty {
                                 SlotState::ReadyToCommit { k, epoch }
                             } else {
@@ -3710,7 +3912,26 @@ where
                         overflow,
                         tried_with_known_tail,
                     } if k == kt && epoch == cur_gen => {
-                        if !tried_with_known_tail {
+                        if sched.hints_active {
+                            hint_rejected = true;
+                            sched.hints_active = false;
+                            sched.decode_gen += 1;
+                            sched.stop_after_tail = true;
+                            for st in &mut sched.slot_states {
+                                match *st {
+                                    SlotState::DecodedDirect { k: sk, .. }
+                                    | SlotState::DecodedMarkers { k: sk, .. }
+                                    | SlotState::Failed { k: sk, .. }
+                                        if sk >= kt =>
+                                    {
+                                        *st = SlotState::Empty;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            made_progress = true;
+                            break;
+                        } else if !tried_with_known_tail {
                             sched.slot_states[k % ring_size] = SlotState::Empty;
                             sched.retry_direct_k = Some(k);
                             made_progress = true;
@@ -4090,7 +4311,7 @@ where
         let wall_ms = entry_t0.elapsed().as_secs_f64() * 1000.0;
         eprint!("\r\x1b[K");
         eprintln!(
-            "par_deflate: profile={} targets={} splits={} ring={} recoveries={} cascade={} stored_bypass={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
+            "par_deflate: profile={} targets={} splits={} ring={} recoveries={} cascade={} stored_bypass={} hints_ok={} hint_rejected={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
             stream_profile.as_str(),
             num_targets_total,
             final_splits,
@@ -4098,6 +4319,8 @@ where
             recoveries,
             cascade_chunks,
             stored_bypass_chunks,
+            hint_chunks_verified,
+            hint_rejected,
             parallel_bytes as f64 / mib,
             seq_bytes as f64 / mib,
             max_chunk_out_bytes as f64 / mib,
@@ -4129,6 +4352,13 @@ where
         } else {
             1
         },
+        recorded_splits: if record_seek_splits && !has_hints && !recorded_splits.is_empty() {
+            Some(recorded_splits)
+        } else {
+            None
+        },
+        hint_chunks_verified,
+        hint_rejected,
     })
 }
 
@@ -4721,6 +4951,8 @@ mod tests {
                     4,
                     96 * 1024 * 1024,
                     skip_write,
+                    None,
+                    false,
                     "mixed.bin",
                     &cancel,
                     None,
@@ -4782,6 +5014,8 @@ mod tests {
             4,
             96 * 1024 * 1024,
             true,
+            None,
+            false,
             "cancel.bin",
             &cancel,
             None,

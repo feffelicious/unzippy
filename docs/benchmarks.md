@@ -307,6 +307,32 @@ Measured on the same Ryzen 7 9800X3D host inside WSL 2 (`Ubuntu-26.04`, Linux `6
 - **M3.4 Linux `io_uring` Kill-Gate Probe (Rejected):** Standalone Rust `io-uring 0.7` vs direct synchronous syscalls benchmark on real `ext4` (batch=32, 16 threads, 4 KiB files) showed `io_uring` **34%–117% slower** across every workload because `ext4` file creation/writes punt to `io-wq` kernel worker threads: `nested-256x150` (`mtime=on` `0.1704s` vs `0.2275s` `-33.6%`; `mtime=off` `0.0649s` vs `0.1077s` `-66.1%`), `flat-1x20000` (`mtime=on` `0.4332s` vs `0.9418s` `-117.4%`; `mtime=off` `0.4008s` vs `0.8061s` `-101.1%`). `--features io-uring` was rejected.
 - **M3.4 Linux `ext4` Scheduler Shootout & Unix Syscall Elimination (`2545278`):** `Unrestricted` beat `DirBatch` on `flat-medium` (`0.248s` vs `0.296s`, `+19.4%`) while `DirBatch` beat `Unrestricted` on `small-flat` (`0.566s` vs `0.639s`, `+11.4%`); kept `Unrestricted` default on Unix. Passed `desired_open_mode(meta)` directly into `openat` (eliminating per-file `fchmod` syscalls on Unix/macOS archives and removing process-global `umask(0)` completely) and skipped redundant `openat + close` on freshly `mkdirat`-created directories when the dir cache is full. Also gated Linux multi-file Stored `-t` (`huge_entry_count >= 4`) so 5+ concurrent Stored files stream at `45 GiB/s` without extra thread spawns.
 
+## M4.2 Opt-In Verified Seek-Index Sidecar (`--seek-index`, `v0.3.0`)
+
+Measured on Ryzen 7 9800X3D (16T) comparing normal `unzippy` vs `unzippy --seek-index <PATH>` (pass 2 reusing the pass-1 verified sidecar; every hinted chunk's 32 KiB predecessor dictionary is verified byte-for-byte against independently decoded predecessors before commit, plus full CRC-32 and exact byte-count checks).
+
+### Windows 11 (`ReFS` Dev Drive, 16T)
+
+| Corpus | Sidecar Size | Mode | Normal | `--seek-index` | Speedup | Peak `--stats` |
+|---|---:|---|---:|---:|---:|---:|
+| `single-huge-real` (1 GiB, 3.3×) | 7.97 MiB | `-t` (5r) | 0.1501s | **0.0653s** | **2.30× (+56.5%)** | **18.0 GiB/s** |
+| `single-huge-real` (1 GiB, 3.3×) | 7.97 MiB | extract (3r) | 0.4468s | **0.3428s** | **1.30× (+23.3%)** | — |
+| `single-huge` (2 GiB, 34×) | 14.88 MiB | `-t` (5r) | 0.1881s | **0.0502s** | **3.75× (+73.3%)** | **48.1 GiB/s** |
+| `repro-2pct-128m` (128 MiB, 2%) | 0.97 MiB | extract (3r) | 0.0670s | **0.0638s** | **1.05× (+4.8%)** | — |
+
+### Linux `ext4` (WSL 2 Kernel 6.18, 16T, sidecar mode `0600`)
+
+| Corpus | Sidecar Size | Mode | Normal | `--seek-index` | Speedup |
+|---|---:|---|---:|---:|---:|
+| `single-huge-real` (1 GiB, 3.3×) | 7.97 MiB | `-t` (5r) | 0.1424s | **0.0601s** | **2.37× (+57.8%)** |
+| `single-huge-real` (1 GiB, 3.3×) | 7.97 MiB | extract (3r) | 0.4158s | **0.3179s** | **1.31× (+23.6%)** |
+| `single-huge` (2 GiB, 34×) | 14.88 MiB | `-t` (5r) | 0.1940s | **0.0509s** | **3.81× (+73.7%)** |
+| `single-huge` (2 GiB, 34×) | 14.88 MiB | extract (3r) | 1.5443s | **1.0175s** | **1.52× (+34.1%)** |
+| `repro-2pct-128m` (128 MiB, 2%) | 0.97 MiB | `-t` (5r) | 0.0338s | **0.0259s** | **1.31× (+23.5%)** |
+| `repro-2pct-128m` (128 MiB, 2%) | 0.97 MiB | extract (3r) | 0.0485s | **0.0453s** | **1.07× (+6.5%)** |
+
+*On Dynamic-Huffman archives (`single-huge-real`, `single-huge`), `--seek-index` eliminates Stage A boundary scanning (`find_cpu_ms = 0`), custom marker decoding (`marker_mib = 0`), and LUT resolution (`resolve_cpu_ms = 0`), running pure parallel `libdeflate` + hardware CRC-32 across all cores from millisecond 0 while preserving 100% untrusted-hint verification.*
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |

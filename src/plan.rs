@@ -425,6 +425,194 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
     })
 }
 
+/// Reconstruct the normalized forward-slash path of a planned entry (with trailing `/` for dirs).
+pub fn normalized_entry_path(dirs: &[DirNode], entry: &PlannedEntry) -> String {
+    if entry.is_root_marker {
+        return String::new();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur = entry.parent_dir;
+    while cur != 0 && cur != u32::MAX {
+        let node = &dirs[cur as usize];
+        parts.push(node.name.as_str());
+        cur = node.parent;
+    }
+    parts.reverse();
+    let mut out = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(p);
+    }
+    if entry.is_dir {
+        if !out.is_empty() {
+            out.push('/');
+        }
+    } else {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&entry.file_name);
+    }
+    out
+}
+
+/// Normalize a raw ZIP path string for glob matching (`\` -> `/`, strip leading `./` or `/`).
+pub fn normalize_match_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.to_owned()
+}
+
+/// Iterative two-pointer wildcard matcher (`*` matches 0+ chars including `/`; `?` matches 1 char).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Match a normalized archive path against a single user glob pattern:
+/// - `*` matches any characters (including `/`), so `*.tif` matches files in any subdirectory.
+/// - `?` matches any single character.
+/// - A trailing `/` pattern (e.g. `docs/`) matches that directory and all entries beneath it.
+pub fn entry_matches_pattern(normalized_path: &str, raw_pattern: &str) -> bool {
+    let pat = normalize_match_path(raw_pattern);
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.ends_with('/') {
+        if pat.contains('*') || pat.contains('?') {
+            let with_star = format!("{pat}*");
+            glob_match(&pat, normalized_path) || glob_match(&with_star, normalized_path)
+        } else {
+            normalized_path == pat || normalized_path.starts_with(&pat)
+        }
+    } else {
+        glob_match(&pat, normalized_path)
+            || (normalized_path.ends_with('/')
+                && glob_match(&pat, normalized_path.trim_end_matches('/')))
+    }
+}
+
+pub fn entry_matches_any(normalized_path: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    patterns
+        .iter()
+        .any(|p| entry_matches_pattern(normalized_path, p))
+}
+
+/// Filter a validated `ExtractionPlan` down to entries matching `patterns` and prune
+/// unneeded directories so selective extraction only creates ancestor directories of matches.
+pub fn filter_plan(plan: ExtractionPlan, patterns: &[String]) -> ExtractionPlan {
+    if patterns.is_empty() {
+        return plan;
+    }
+    let mut kept_entries = Vec::new();
+    let mut used_dir = vec![false; plan.dirs.len()];
+    used_dir[0] = true;
+
+    for entry in plan.entries {
+        let norm = normalized_entry_path(&plan.dirs, &entry);
+        if !norm.is_empty() && entry_matches_any(&norm, patterns) {
+            let mut cur = entry.parent_dir;
+            while cur != 0 && cur != u32::MAX && !used_dir[cur as usize] {
+                used_dir[cur as usize] = true;
+                cur = plan.dirs[cur as usize].parent;
+            }
+            kept_entries.push(entry);
+        }
+    }
+
+    let mut new_dirs = Vec::new();
+    let mut old_to_new = vec![0u32; plan.dirs.len()];
+    for (old_id, node) in plan.dirs.into_iter().enumerate() {
+        if !used_dir[old_id] {
+            continue;
+        }
+        let new_id = new_dirs.len() as u32;
+        old_to_new[old_id] = new_id;
+        let new_parent = if node.parent == u32::MAX {
+            u32::MAX
+        } else {
+            old_to_new[node.parent as usize]
+        };
+        new_dirs.push(DirNode {
+            parent: new_parent,
+            name: node.name,
+            depth: node.depth,
+        });
+    }
+
+    let mut total_files = 0usize;
+    let mut total_uncomp_bytes = 0u64;
+    let mut large_queue = Vec::new();
+    let mut dir_queues = vec![Vec::new(); new_dirs.len()];
+
+    for (idx, entry) in kept_entries.iter_mut().enumerate() {
+        entry.parent_dir = old_to_new[entry.parent_dir as usize];
+        if !entry.is_dir {
+            total_files += 1;
+            total_uncomp_bytes = total_uncomp_bytes.saturating_add(entry.uncomp_size);
+        }
+        if !entry.is_dir && entry.uncomp_size > LARGE_ENTRY_THRESHOLD {
+            large_queue.push(idx);
+        } else {
+            dir_queues[entry.parent_dir as usize].push(idx);
+        }
+    }
+    large_queue.sort_unstable_by(|&a, &b| {
+        kept_entries[b].uncomp_size.cmp(&kept_entries[a].uncomp_size)
+    });
+    for q in &mut dir_queues {
+        q.sort_unstable_by_key(|&i| kept_entries[i].lfh_offset);
+    }
+
+    ExtractionPlan {
+        dirs: new_dirs,
+        entries: kept_entries,
+        large_queue,
+        dir_queues,
+        total_files,
+        total_uncomp_bytes,
+        planner_bytes: plan.planner_bytes,
+    }
+}
+
 #[inline]
 fn order_offset(entries: &[PlannedEntry], idx: usize) -> u64 {
     entries[idx].lfh_offset

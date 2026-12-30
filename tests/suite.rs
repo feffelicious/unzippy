@@ -1373,3 +1373,241 @@ fn phase2_parallel_deflate_incompressible_stored_blocks_scales() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn cli_list_mode_and_glob_entry_filtering() {
+    let td = temp_dir("list-filter");
+    let mut d_docs = ZipEntrySpec::stored("docs/", &[]);
+    d_docs.ext_attrs = 0o040755 << 16;
+    let mut d_unused = ZipEntrySpec::stored("unused/nested/", &[]);
+    d_unused.ext_attrs = 0o040755 << 16;
+
+    let z = td.join("bundle.zip");
+    fs::write(
+        &z,
+        build_zip(
+            &[
+                d_docs,
+                d_unused,
+                ZipEntrySpec::deflated("docs/readme.md", b"hello docs"),
+                ZipEntrySpec::zstd("docs/guide.md", b"hello zstd guide"),
+                ZipEntrySpec::stored("images/map.tif", b"TIFFDATA"),
+                ZipEntrySpec::deflated("unused/nested/skip.txt", b"do not extract"),
+            ],
+            b"",
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_unzippy");
+
+    // 1. Full `-l` listing (zero extraction, shows Stored/Defl/Zstd + footer).
+    let list_all = Command::new(bin).args(["-l", z.to_str().unwrap()]).output().unwrap();
+    assert!(list_all.status.success(), "list failed: {:?}", list_all);
+    let stdout_all = String::from_utf8_lossy(&list_all.stdout);
+    assert!(stdout_all.contains("docs/readme.md"), "{stdout_all}");
+    assert!(stdout_all.contains("docs/guide.md"), "{stdout_all}");
+    assert!(stdout_all.contains("Zstd"), "{stdout_all}");
+    assert!(stdout_all.contains("images/map.tif"), "{stdout_all}");
+    assert!(stdout_all.contains("4 files, 2 dirs"), "{stdout_all}");
+
+    // 2. Filtered `-l` with `*.md`.
+    let list_md = Command::new(bin)
+        .args([z.to_str().unwrap(), "-l", "*.md"])
+        .output()
+        .unwrap();
+    assert!(list_md.status.success());
+    let stdout_md = String::from_utf8_lossy(&list_md.stdout);
+    assert!(stdout_md.contains("docs/readme.md"), "{stdout_md}");
+    assert!(stdout_md.contains("docs/guide.md"), "{stdout_md}");
+    assert!(!stdout_md.contains("images/map.tif"), "{stdout_md}");
+    assert!(!stdout_md.contains("skip.txt"), "{stdout_md}");
+    assert!(stdout_md.contains("2 files"), "{stdout_md}");
+
+    // 3. Selective extraction (`*.tif` and `docs/*.md`) must ONLY create matched dirs/files!
+    let out_sel = td.join("sel");
+    let ext = Command::new(bin)
+        .args([
+            z.to_str().unwrap(),
+            "-d",
+            out_sel.to_str().unwrap(),
+            "*.tif",
+            "docs/readme.md",
+        ])
+        .output()
+        .unwrap();
+    assert!(ext.status.success(), "selective extract failed: {:?}", ext);
+    assert_eq!(fs::read(out_sel.join("images/map.tif")).unwrap(), b"TIFFDATA");
+    assert_eq!(fs::read(out_sel.join("docs/readme.md")).unwrap(), b"hello docs");
+    assert!(!out_sel.join("docs/guide.md").exists());
+    assert!(!out_sel.join("unused").exists(), "unneeded dirs must be pruned!");
+
+    // 4. Selective `-t` verification with directory prefix `docs/`.
+    let test_sel = Command::new(bin)
+        .args([z.to_str().unwrap(), "-t", "docs/", "--stats"])
+        .output()
+        .unwrap();
+    assert!(test_sel.status.success());
+    let stderr_t = String::from_utf8_lossy(&test_sel.stderr);
+    assert!(stderr_t.contains("files=2"), "{stderr_t}");
+
+    // 5. Non-matching pattern exits cleanly with 0 files and does not create dest dir.
+    let out_none = td.join("none");
+    let ext_none = Command::new(bin)
+        .args([z.to_str().unwrap(), "-d", out_none.to_str().unwrap(), "*.nope"])
+        .output()
+        .unwrap();
+    assert!(ext_none.status.success());
+    assert!(!out_none.exists());
+
+    // 6. Conflicting `-l -t` returns ExitCode::Usage (2).
+    let conflict = Command::new(bin)
+        .args([z.to_str().unwrap(), "-l", "-t"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(ExitCode::Usage as i32));
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn m42_seek_index_round_trip_and_tamper_resistance() {
+    use unzippy::seek_index::SeekIndexStore;
+
+    let td = temp_dir("m42-seek-index");
+    let data = make_realistic_entropy_payload(20 * 1024 * 1024);
+    let comp = deflate_default(&data);
+    let valid_crc = crc32(&data);
+    let spec = ZipEntrySpec {
+        name: b"real_huge.txt",
+        flags: 0x0800,
+        method: 8,
+        crc: valid_crc,
+        comp: comp.clone(),
+        uncomp_size: data.len() as u64,
+        lfh_extra: Vec::new(),
+        cd_extra: Vec::new(),
+        creator_os: 3,
+        ext_attrs: 0o100644 << 16,
+        disk_start: 0,
+        lfh_sig: 0x0403_4B50,
+        cd_sig: 0x0201_4B50,
+        lfh_method_override: None,
+        lfh_flags_override: None,
+    };
+    let z = td.join("real.zip");
+    fs::write(&z, build_zip(std::slice::from_ref(&spec), b"")).unwrap();
+    let idx_path = td.join("real.uzpx");
+
+    let base_opts = ExtractOptions {
+        threads: Some(4),
+        whole_buffer_cap: 0,
+        parallel_deflate: true,
+        parallel_deflate_min_comp: 64 * 1024,
+        seek_index: Some(idx_path.clone()),
+        ..Default::default()
+    };
+
+    // 1. Pass 1 (`-t`): builds and atomically publishes verified sidecar.
+    let o_pass1 = ExtractOptions {
+        verify_only: true,
+        ..base_opts.clone()
+    };
+    let st1 = run(&z, &td.join("unused"), &o_pass1, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st1.files, 1);
+    assert_eq!(st1.seek_hint_chunks_verified, 0);
+    assert!(!st1.seek_hint_rejected);
+    assert!(idx_path.is_file(), "sidecar should be written on pass 1");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&idx_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "sidecar must be created with 0600 permissions");
+    }
+
+    let loaded = SeekIndexStore::load_untrusted(&idx_path);
+    assert_eq!(loaded.entries.len(), 1);
+    assert!(
+        loaded.entries[0].splits.len() >= 2,
+        "expected >= 2 recorded splits, got {}",
+        loaded.entries[0].splits.len()
+    );
+
+    // 2. Pass 2 (extract AND `-t`): consumes verified hints directly via libdeflate.
+    let d_pass2 = td.join("out_pass2");
+    let st2 = run(&z, &d_pass2, &base_opts, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st2.files, 1);
+    assert!(
+        st2.seek_hint_chunks_verified >= 2,
+        "expected >= 2 verified hint chunks, got {}",
+        st2.seek_hint_chunks_verified
+    );
+    assert!(!st2.seek_hint_rejected);
+    assert_eq!(fs::read(d_pass2.join("real_huge.txt")).unwrap(), data);
+
+    let st2_t = run(&z, &td.join("unused"), &o_pass1, Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(st2_t.seek_hint_chunks_verified >= 2);
+    assert!(!st2_t.seek_hint_rejected);
+
+    // 3. Adversarial Tamper A: flip 1 bit in dictionary of split 0 -> MUST detect, reject, and recover!
+    let mut tampered_dict = loaded.clone();
+    assert!(!tampered_dict.entries[0].splits[0].tail.is_empty());
+    tampered_dict.entries[0].splits[0].tail[0] ^= 0x01;
+    let tamper_dict_path = td.join("tamper_dict.uzpx");
+    tampered_dict.save_atomic(&tamper_dict_path).unwrap();
+
+    let o_tdict = ExtractOptions {
+        seek_index: Some(tamper_dict_path),
+        ..base_opts.clone()
+    };
+    let d_tdict = td.join("out_tdict");
+    let st_td = run(&z, &d_tdict, &o_tdict, Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(
+        st_td.seek_hint_rejected,
+        "1-bit dictionary tamper must trigger hint rejection"
+    );
+    assert_eq!(fs::read(d_tdict.join("real_huge.txt")).unwrap(), data);
+
+    // 4. Adversarial Tamper B: shift split 0 bit offset -> MUST detect, reject, and recover!
+    let mut tampered_off = loaded.clone();
+    tampered_off.entries[0].splits[0].start_bit += 7;
+    let tamper_off_path = td.join("tamper_off.uzpx");
+    tampered_off.save_atomic(&tamper_off_path).unwrap();
+
+    let o_toff = ExtractOptions {
+        seek_index: Some(tamper_off_path),
+        ..base_opts.clone()
+    };
+    let d_toff = td.join("out_toff");
+    let st_to = run(&z, &d_toff, &o_toff, Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(
+        st_to.seek_hint_rejected,
+        "shifted split bit offset must trigger hint rejection"
+    );
+    assert_eq!(fs::read(d_toff.join("real_huge.txt")).unwrap(), data);
+
+    // 5. Corrupt garbage sidecar is ignored safely and replaced with valid verified index.
+    let corrupt_path = td.join("corrupt.uzpx");
+    fs::write(&corrupt_path, b"NOT_A_VALID_SEEK_INDEX").unwrap();
+    let o_corrupt = ExtractOptions {
+        seek_index: Some(corrupt_path.clone()),
+        ..base_opts.clone()
+    };
+    let d_corrupt = td.join("out_corrupt");
+    run(&z, &d_corrupt, &o_corrupt, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(fs::read(d_corrupt.join("real_huge.txt")).unwrap(), data);
+    assert_eq!(SeekIndexStore::load_untrusted(&corrupt_path).entries.len(), 1);
+
+    // 6. Bad archive CRC must STILL fail (exit 1) even when a sidecar file is passed.
+    let mut bad_spec = spec;
+    bad_spec.crc ^= 0xDEAD_BEEF;
+    let z_bad = td.join("bad_crc.zip");
+    fs::write(&z_bad, build_zip(&[bad_spec], b"")).unwrap();
+    let d_bad = td.join("out_bad");
+    let err = run(&z_bad, &d_bad, &base_opts, Arc::new(AtomicBool::new(false))).unwrap_err();
+    assert_eq!(err.code, ExitCode::Runtime);
+    assert!(!d_bad.join("real_huge.txt").exists());
+
+    let _ = fs::remove_dir_all(&td);
+}

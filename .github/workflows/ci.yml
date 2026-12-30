@@ -72,6 +72,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      - name: Compile-check M4.5 Metal probe
+        run: swiftc -O -lz -framework Metal -framework Foundation proto/metal_deflate_probe/main.swift -o /tmp/metal_deflate_probe
 
   fuzz-smoke:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
