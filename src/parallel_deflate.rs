@@ -1666,6 +1666,13 @@ where
     let mut verified_bit = 0usize;
     let mut saw_real_stream_end = false;
     let mut outcome: Result<()> = Ok(());
+    let debug_enabled = std::env::var("UNZIPPY_PAR_DEFLATE_DEBUG")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
+    let mut decode_ms = 0.0f64;
+    let mut resolve_ms = 0.0f64;
+    let mut writer_wait_ms = 0.0f64;
+    let mut marker_bytes = 0u64;
+    let mut direct_bytes = 0u64;
 
     // Dedicated writer thread (active only when `!skip_write`) overlaps Wave m disk I/O
     // with Wave m+1 parallel decode & resolve using 1 recycled wave vector.
@@ -1978,8 +1985,12 @@ where
                 w,
                 slot0_tail_len: tail_len,
             };
+            let dec_t0 = if debug_enabled { Some(Instant::now()) } else { None };
             barrier.wait(); // start Decode
             barrier.wait(); // wait for Decode completion
+            if let Some(t) = dec_t0 {
+                decode_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
 
             // Phase 2: Main thread propagates only the <= 32 KiB tail windows across `0..w`.
             let mut good_count = 0usize;
@@ -2047,8 +2058,12 @@ where
             if good_count > 1 {
                 resolve_cursor.store(1, Ordering::Relaxed);
                 *cmd_mu.lock().unwrap_or_else(|e| e.into_inner()) = WaveCmd::Resolve { good_count };
+                let res_t0 = if debug_enabled { Some(Instant::now()) } else { None };
                 barrier.wait(); // start Resolve
                 barrier.wait(); // wait for Resolve completion
+                if let Some(t) = res_t0 {
+                    resolve_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
             }
 
             // Phase 4: O(1) crc32_combine, size checks, and overlapped wave send.
@@ -2081,10 +2096,20 @@ where
                 total_written = next_total;
                 wave_bytes += chunk_bytes;
                 if slot.out_len > 0 {
+                    if debug_enabled {
+                        if slot.used_direct {
+                            direct_bytes += slot.out_len as u64;
+                        } else {
+                            marker_bytes += slot.out_len as u64;
+                        }
+                    }
                     running_crc =
                         crc32_combine(running_crc, slot.prefix_crc, slot.out_len as u64);
                 }
                 if slot.body_len > 0 {
+                    if debug_enabled {
+                        direct_bytes += slot.body_len as u64;
+                    }
                     running_crc = crc32_combine(running_crc, slot.body_crc, slot.body_len as u64);
                 }
             }
@@ -2101,9 +2126,13 @@ where
             }
 
             if !skip_write && good_count > 0 {
+                let ww_t0 = if debug_enabled { Some(Instant::now()) } else { None };
                 let Ok(mut wave_bufs) = recycled_rx.recv() else {
                     break;
                 };
+                if let Some(t) = ww_t0 {
+                    writer_wait_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
                 for (i, slot_mu) in slots[..good_count].iter().enumerate() {
                     let mut slot = slot_mu.lock().unwrap_or_else(|e| e.into_inner());
                     std::mem::swap(&mut wave_bufs[i * 2].0, &mut slot.out);
@@ -2251,13 +2280,11 @@ where
     }
     let seq_bytes = total_written.saturating_sub(seq_before);
 
-    if std::env::var("UNZIPPY_PAR_DEFLATE_DEBUG")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
-    {
+    if debug_enabled {
         let mib = 1024.0 * 1024.0;
         eprint!("\r\x1b[K");
         eprintln!(
-            "par_deflate: targets={} splits={} waves={} batch={} recoveries={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} stage_a_ms={:.1}",
+            "par_deflate: targets={} splits={} waves={} batch={} recoveries={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} stage_a_ms={:.1} decode_ms={:.1} resolve_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
             num_targets_total,
             num_chunks,
             waves_run,
@@ -2267,6 +2294,11 @@ where
             seq_bytes as f64 / mib,
             max_chunk_out_bytes as f64 / mib,
             stage_a_ms,
+            decode_ms,
+            resolve_ms,
+            writer_wait_ms,
+            marker_bytes as f64 / mib,
+            direct_bytes as f64 / mib,
         );
     }
 

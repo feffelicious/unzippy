@@ -16,6 +16,9 @@ use crate::fs::{
     open_and_prepare_dirs,
 };
 use crate::io::{ArchiveFile, ArchiveReader};
+use crate::parallel_codecs::{
+    ParallelCodecOutcome, decode_stored_parallel, decode_zstd_multiframe_parallel,
+};
 use crate::parallel_deflate::{ParallelDeflateOutcome, decode_deflate_parallel};
 use crate::plan::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan};
 use crate::zip::{METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, parse_index, read_and_verify_lfh};
@@ -629,11 +632,41 @@ pub fn run(
 
     // Determine effective worker count (Milestone 2 keeps `-j 1` strictly single-threaded).
     let is_tiny = plan.total_files <= TINY_MAX_FILES && plan.total_uncomp_bytes <= TINY_MAX_BYTES;
+    let has_zstd = plan.entries.iter().any(|e| e.method == METHOD_ZSTD);
+    let mut mem_plan = mem_plan;
     let workers = if opts.threads == Some(1) || (!opts.force_parallel && is_tiny) {
         1
     } else {
         mem_plan.workers.min(plan.entries.len().max(1))
     };
+    // M2.4 zero-pool safeguard for Zstd archives (e.g., 8 MiB --max-mem on 16 CPUs):
+    // - Automatic concurrency or clamped tiny archives reclaim unused worker baselines so
+    //   at least a minimal serial Zstd DCtx + frame buffer fits in the shared pool.
+    // - Explicit `-j` that leaves zero pool capacity fails cleanly (exit 2) before creating files.
+    const MIN_ZSTD_POOL_BYTES: usize = 256 * 1024;
+    if has_zstd && mem_plan.shared_pool_cap < MIN_ZSTD_POOL_BYTES {
+        let is_explicit_j = matches!(opts.threads, Some(n) if n >= 1);
+        let reclaimed_cap = opts.max_mem.saturating_sub(workers.saturating_mul(512 * 1024));
+        if reclaimed_cap >= MIN_ZSTD_POOL_BYTES {
+            mem_plan.shared_pool_cap = reclaimed_cap;
+        } else if is_explicit_j {
+            return Err(UnzippyError::usage(format!(
+                "-j {workers} with --max-mem {} leaves insufficient pool capacity for Zstd entries (need at least {MIN_ZSTD_POOL_BYTES} bytes)",
+                opts.max_mem
+            )));
+        } else {
+            let max_zstd_workers = opts
+                .max_mem
+                .saturating_sub(MIN_ZSTD_POOL_BYTES)
+                .checked_div(512 * 1024)
+                .unwrap_or(1)
+                .max(1);
+            mem_plan.workers = mem_plan.workers.min(max_zstd_workers);
+            mem_plan.shared_pool_cap = opts
+                .max_mem
+                .saturating_sub(mem_plan.workers.saturating_mul(512 * 1024));
+        }
+    }
 
     // Stage 3: Prepare destination root & upfront directories (skip in `-t` mode).
     let dest_fs = if opts.verify_only {
@@ -679,10 +712,19 @@ pub fn run(
         .map(|&i| {
             let e = &plan.entries[i];
             let par_eligible = opts.threads != Some(1)
-                && opts.parallel_deflate
-                && e.method == METHOD_DEFLATE
-                && e.comp_size >= opts.parallel_deflate_min_comp
-                && e.uncomp_size <= e.comp_size.saturating_mul(opts.parallel_deflate_max_ratio);
+                && match e.method {
+                    METHOD_DEFLATE => {
+                        opts.parallel_deflate
+                            && e.comp_size >= opts.parallel_deflate_min_comp
+                            && e.uncomp_size
+                                <= e.comp_size.saturating_mul(opts.parallel_deflate_max_ratio)
+                    }
+                    // M2.4: Parallel Stored and multi-frame Zstd accelerate `-t` (1.44x / 6.56x);
+                    // extract stays on overlapped 4x2 MiB streaming until positioned writes land.
+                    METHOD_STORED => opts.verify_only && e.comp_size >= opts.parallel_deflate_min_comp,
+                    METHOD_ZSTD => opts.verify_only && e.comp_size >= 8 * 1024 * 1024,
+                    _ => false,
+                };
             let streaming_eligible = e.uncomp_size > opts.whole_buffer_cap as u64;
             LargeCandidate {
                 comp_size: e.comp_size,
@@ -1306,6 +1348,14 @@ pub(crate) fn process_entry(
         && entry.method == METHOD_DEFLATE
         && entry.comp_size >= opts.parallel_deflate_min_comp
         && entry.uncomp_size <= entry.comp_size.saturating_mul(opts.parallel_deflate_max_ratio);
+    let try_par_stored = opts.verify_only
+        && par_workers >= 2
+        && entry.method == METHOD_STORED
+        && entry.comp_size >= opts.parallel_deflate_min_comp;
+    let try_par_zstd = opts.verify_only
+        && par_workers >= 2
+        && entry.method == METHOD_ZSTD
+        && entry.comp_size >= 8 * 1024 * 1024;
     if let Some(fs) = dest_fs {
         let meta = FileMeta {
             mtime: entry.mtime,
@@ -1551,6 +1601,68 @@ pub(crate) fn process_entry(
                     }
                     par_done = true;
                 }
+            }
+        }
+        if !par_done
+            && try_par_stored
+            && let Some(permit) = pool.try_acquire_permit_range(
+                2 * 1024 * 1024,
+                max_par_pool_bytes.max(2 * 1024 * 1024),
+            )
+        {
+            let res = decode_stored_parallel(
+                archive,
+                lfh.data_offset,
+                entry.comp_size,
+                entry.crc32,
+                par_workers,
+                permit.bytes(),
+                true,
+                &entry.display_name,
+                cancel,
+                None,
+                |_| Ok(()),
+            )?;
+            drop(permit);
+            if let ParallelCodecOutcome::Completed { workers_used } = res {
+                if workers_used > ws.par_workers_used {
+                    ws.par_workers_used = workers_used;
+                }
+                if let Some(p) = live_progress {
+                    p.fetch_add(entry.uncomp_size, Ordering::Relaxed);
+                }
+                par_done = true;
+            }
+        }
+        if !par_done
+            && try_par_zstd
+            && let Some(permit) = pool.try_acquire_permit_range(
+                8 * 1024 * 1024,
+                max_par_pool_bytes.max(8 * 1024 * 1024),
+            )
+        {
+            let res = decode_zstd_multiframe_parallel(
+                archive,
+                lfh.data_offset,
+                entry.comp_size,
+                entry.uncomp_size,
+                entry.crc32,
+                par_workers,
+                permit.bytes(),
+                true,
+                &entry.display_name,
+                cancel,
+                |_| Ok(()),
+            )?;
+            drop(permit);
+            if let ParallelCodecOutcome::Completed { workers_used } = res {
+                if workers_used > ws.par_workers_used {
+                    ws.par_workers_used = workers_used;
+                }
+                if let Some(p) = live_progress {
+                    p.fetch_add(entry.uncomp_size, Ordering::Relaxed);
+                }
+                par_done = true;
             }
         }
         if !par_done {

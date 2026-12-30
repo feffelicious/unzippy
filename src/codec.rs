@@ -224,6 +224,40 @@ impl ZstdDecoder {
     }
 
     #[inline]
+    pub fn set_window_log_max(&mut self, max_log: u32, entry_name: &str) -> Result<()> {
+        self.dctx
+            .set_parameter(zstd_safe::DParameter::WindowLogMax(max_log))
+            .map(|_| ())
+            .map_err(|code| {
+                UnzippyError::runtime_entry(
+                    entry_name,
+                    format!(
+                        "Zstd WindowLogMax({max_log}) error: {}",
+                        zstd_safe::get_error_name(code)
+                    ),
+                )
+            })
+    }
+
+    #[inline]
+    pub fn stream_step(
+        &mut self,
+        input: &[u8],
+        out_buf: &mut [u8],
+        entry_name: &str,
+    ) -> Result<(usize, usize, usize)> {
+        let mut ib = zstd_safe::InBuffer::around(input);
+        let mut ob = zstd_safe::OutBuffer::around(out_buf);
+        let hint = self.dctx.decompress_stream(&mut ob, &mut ib).map_err(|code| {
+            UnzippyError::runtime_entry(
+                entry_name,
+                format!("Zstd decode error: {}", zstd_safe::get_error_name(code)),
+            )
+        })?;
+        Ok((ib.pos(), ob.pos(), hint))
+    }
+
+    #[inline]
     fn reset_session(&mut self, entry_name: &str) -> Result<()> {
         self.dctx
             .reset(zstd_safe::ResetDirective::SessionOnly)
