@@ -727,7 +727,8 @@ pub fn run(
         .iter()
         .filter(|&&i| plan.entries[i].uncomp_size >= POSITIONED_MIN_BYTES)
         .count();
-    let allow_pos_multi = cfg!(windows) && !opts.verify_only && huge_entry_count < 4;
+    let allow_pos_multi =
+        cfg!(any(windows, target_os = "linux")) && !opts.verify_only && huge_entry_count < 4;
     let large_cands: Vec<LargeCandidate> = plan
         .large_queue
         .iter()
@@ -1628,12 +1629,12 @@ pub(crate) fn process_entry(
         && entry.comp_size >= opts.parallel_deflate_min_comp
         && entry.uncomp_size <= entry.comp_size.saturating_mul(eff_par_max_ratio);
     let try_par_stored = (opts.verify_only
-        || (cfg!(windows) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
+        || (cfg!(any(windows, target_os = "linux")) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
         && par_workers >= 2
         && entry.method == METHOD_STORED
         && entry.comp_size >= opts.parallel_deflate_min_comp;
     let try_par_zstd = (opts.verify_only
-        || (cfg!(windows) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
+        || (cfg!(any(windows, target_os = "linux")) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
         && par_workers >= 2
         && entry.method == METHOD_ZSTD
         && entry.comp_size >= 8 * 1024 * 1024;

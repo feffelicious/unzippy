@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use crate::error::{Result, UnzippyError};
-use crate::fs::{DirOpenGate, FileMeta, PREALLOC_MIN_BYTES};
+use crate::fs::{DirOpenGate, FileMeta, POSITIONED_MIN_BYTES, PREALLOC_MIN_BYTES};
 use crate::io::FileId;
 use crate::plan::DirNode;
 use crate::zip::{CREATOR_MACOS, CREATOR_UNIX};
@@ -417,6 +417,36 @@ impl DestFs {
         let cname = CString::new(file_name.as_bytes())
             .map_err(|_| UnzippyError::runtime_entry(entry_display, "filename has NUL"))?;
 
+        #[cfg(target_os = "linux")]
+        if expected_size >= POSITIONED_MIN_BYTES {
+            if !overwrite {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                } == 0
+                {
+                    return Err(UnzippyError::runtime_entry(
+                        entry_display,
+                        "destination file already exists (use -f to overwrite)",
+                    ));
+                }
+            }
+            if let Some(tmp_fd) = open_otmpfile_in_dir(dir_fd) {
+                return self.write_otmpfile_entry(
+                    dir_fd,
+                    cname,
+                    tmp_fd,
+                    expected_size,
+                    meta,
+                    overwrite,
+                    restore_times,
+                    open_gate,
+                    entry_display,
+                    write_fn,
+                );
+            }
+        }
+
         let fd = {
             let _permit = open_gate.map(|g| g.acquire());
             unsafe {
@@ -491,6 +521,24 @@ impl DestFs {
         guard.close_checked(entry_display)?;
 
         // Inspect existing target without following symlinks.
+        self.verify_overwrite_target(dir_fd, &cname, entry_display)?;
+
+        if unsafe { libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, cname.as_ptr()) } != 0 {
+            return Err(UnzippyError::runtime_entry(
+                entry_display,
+                format!("renameat failed: {}", io::Error::last_os_error()),
+            ));
+        }
+        guard.commit();
+        Ok(())
+    }
+
+    fn verify_overwrite_target(
+        &self,
+        dir_fd: RawDirHandle,
+        cname: &CString,
+        entry_display: &str,
+    ) -> Result<()> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
         {
@@ -515,7 +563,82 @@ impl DestFs {
                 "refusing to overwrite the input archive itself",
             ));
         }
+        Ok(())
+    }
 
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn write_otmpfile_entry(
+        &self,
+        dir_fd: RawDirHandle,
+        cname: CString,
+        tmp_fd: libc::c_int,
+        expected_size: u64,
+        meta: FileMeta,
+        overwrite: bool,
+        restore_times: bool,
+        open_gate: Option<&DirOpenGate>,
+        entry_display: &str,
+        write_fn: impl FnOnce(&mut FileGuard) -> Result<()>,
+    ) -> Result<()> {
+        let mut guard = FileGuard::new_otmpfile(dir_fd, tmp_fd);
+        preallocate_keep_size(guard.fd(), expected_size);
+        write_fn(&mut guard)?;
+        apply_unix_meta(guard.fd(), meta, self.umask, restore_times, entry_display)?;
+
+        // Try direct atomic no-clobber publication first (covers both `!overwrite` and fresh `-f`).
+        let link_res = {
+            let _permit = open_gate.map(|g| g.acquire());
+            link_fd_into_dir(guard.fd(), dir_fd, &cname)
+        };
+        match link_res {
+            Ok(()) => {
+                // Attach published name before checked close so close failure unlinks it cleanly.
+                guard.attach_name(cname);
+                guard.close_checked(entry_display)?;
+                guard.commit();
+                return Ok(());
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                if !overwrite {
+                    return Err(UnzippyError::runtime_entry(
+                        entry_display,
+                        "destination file already exists (use -f to overwrite)",
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(UnzippyError::runtime_entry(
+                    entry_display,
+                    format!("linkat publish failed: {e}"),
+                ));
+            }
+        }
+
+        // Overwrite path (`-f` and target already exists): link to sibling temp name, close &
+        // error-check BEFORE renameat (O33/O40), verify target, and rename atomically.
+        let pid = std::process::id();
+        let tmp_c = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tname = CString::new(format!(".unzippy.{pid}.{seq}.tmp")).unwrap();
+            let res = {
+                let _permit = open_gate.map(|g| g.acquire());
+                link_fd_into_dir(guard.fd(), dir_fd, &tname)
+            };
+            match res {
+                Ok(()) => break tname,
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+                Err(e) => {
+                    return Err(UnzippyError::runtime_entry(
+                        entry_display,
+                        format!("linkat temp sibling failed: {e}"),
+                    ));
+                }
+            }
+        };
+        guard.attach_name(tmp_c.clone());
+        guard.close_checked(entry_display)?;
+        self.verify_overwrite_target(dir_fd, &cname, entry_display)?;
         if unsafe { libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, cname.as_ptr()) } != 0 {
             return Err(UnzippyError::runtime_entry(
                 entry_display,
@@ -529,8 +652,10 @@ impl DestFs {
 
 pub struct FileGuard {
     parent_fd: libc::c_int,
-    name: CString,
+    name: Option<CString>,
     fd: libc::c_int,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    otmpfile: bool,
     committed: bool,
 }
 
@@ -538,10 +663,27 @@ impl FileGuard {
     fn new(parent_fd: libc::c_int, name: CString, fd: libc::c_int) -> Self {
         Self {
             parent_fd,
-            name,
+            name: Some(name),
             fd,
+            otmpfile: false,
             committed: false,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_otmpfile(parent_fd: libc::c_int, fd: libc::c_int) -> Self {
+        Self {
+            parent_fd,
+            name: None,
+            fd,
+            otmpfile: true,
+            committed: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_name(&mut self, name: CString) {
+        self.name = Some(name);
     }
 
     pub fn fd(&self) -> libc::c_int {
@@ -596,13 +738,73 @@ impl FileGuard {
         self.committed = true;
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn try_begin_positioned(&mut self, handle_count: usize) -> Option<PositionedWriteSession<'_>> {
+        if !self.otmpfile || self.fd < 0 || handle_count == 0 {
+            return None;
+        }
+        let handles = vec![AsyncPositionedHandle { fd: self.fd }; handle_count];
+        Some(PositionedWriteSession {
+            _guard: self,
+            handles,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn try_begin_positioned(&mut self, _handle_count: usize) -> Option<PositionedWriteSession<'_>> {
         None
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct AsyncPositionedHandle {
+    fd: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl AsyncPositionedHandle {
+    pub fn write_all_at(&mut self, mut offset: u64, mut data: &[u8], entry_display: &str) -> Result<()> {
+        while !data.is_empty() {
+            let off = libc::off_t::try_from(offset).map_err(|_| {
+                UnzippyError::runtime_entry(entry_display, "pwrite offset overflow")
+            })?;
+            let n = unsafe {
+                libc::pwrite(
+                    self.fd,
+                    data.as_ptr() as *const libc::c_void,
+                    data.len(),
+                    off,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(UnzippyError::runtime_entry(
+                    entry_display,
+                    format!("pwrite failed: {err}"),
+                ));
+            }
+            if n == 0 {
+                return Err(UnzippyError::runtime_entry(
+                    entry_display,
+                    "pwrite returned 0 bytes",
+                ));
+            }
+            let written = n as usize;
+            data = &data[written..];
+            offset += written as u64;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub struct AsyncPositionedHandle;
 
+#[cfg(not(target_os = "linux"))]
 impl AsyncPositionedHandle {
     pub fn write_all_at(&mut self, _offset: u64, _data: &[u8], entry_display: &str) -> Result<()> {
         Err(UnzippyError::runtime_entry(
@@ -612,8 +814,31 @@ impl AsyncPositionedHandle {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub struct PositionedWriteSession<'a> {
+    _guard: &'a mut FileGuard,
+    handles: Vec<AsyncPositionedHandle>,
+}
+
+#[cfg(target_os = "linux")]
+impl PositionedWriteSession<'_> {
+    pub fn handles_mut(&mut self) -> &mut [AsyncPositionedHandle] {
+        &mut self.handles
+    }
+
+    pub fn finish_and_commit(self, _entry_display: &str) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn cancel_and_restore_sync(self, _entry_display: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub struct PositionedWriteSession<'a>(std::marker::PhantomData<&'a mut FileGuard>);
 
+#[cfg(not(target_os = "linux"))]
 impl PositionedWriteSession<'_> {
     pub fn handles_mut(&mut self) -> &mut [AsyncPositionedHandle] {
         &mut []
@@ -634,9 +859,56 @@ impl Drop for FileGuard {
             unsafe { libc::close(self.fd) };
             self.fd = -1;
         }
-        if !self.committed {
-            unsafe { libc::unlinkat(self.parent_fd, self.name.as_ptr(), 0) };
+        if !self.committed
+            && let Some(ref name) = self.name
+        {
+            unsafe { libc::unlinkat(self.parent_fd, name.as_ptr(), 0) };
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_self_fd_available() -> bool {
+    static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAIL.get_or_init(|| unsafe { libc::access(c"/proc/self/fd".as_ptr(), libc::F_OK) == 0 })
+}
+
+#[cfg(target_os = "linux")]
+fn open_otmpfile_in_dir(dir_fd: libc::c_int) -> Option<libc::c_int> {
+    if !proc_self_fd_available() {
+        return None;
+    }
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+            0o666,
+        )
+    };
+    if fd >= 0 { Some(fd) } else { None }
+}
+
+#[cfg(target_os = "linux")]
+fn link_fd_into_dir(
+    fd: libc::c_int,
+    dir_fd: libc::c_int,
+    target_name: &CString,
+) -> std::result::Result<(), io::Error> {
+    let proc_path = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+    let rc = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            proc_path.as_ptr(),
+            dir_fd,
+            target_name.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -710,4 +982,215 @@ fn apply_unix_meta(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn test_meta() -> FileMeta {
+        FileMeta {
+            mtime: None,
+            creator_os: 0,
+            external_attrs: 0,
+        }
+    }
+
+    #[test]
+    fn linux_otmpfile_positioned_out_of_order_commit_and_abort() {
+        let dir = std::env::temp_dir().join(format!("unzippy_linux_pos_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = DestFs::open_root(&dir, FileId { dev: 0, ino: 0 }, 16).unwrap();
+
+        // Write 4 x 1 MiB extents out-of-order (last extent first!) using expected_size >= 64 MiB
+        // to exercise O_TMPFILE + pwrite + linkat.
+        let chunk_len = 1024 * 1024usize;
+        let expected_chunks: Vec<Vec<u8>> = (0..4u8)
+            .map(|i| vec![0x30 + i; chunk_len])
+            .collect();
+
+        fs.write_entry_file_in_dir(
+            fs.root.fd(),
+            "committed.bin",
+            POSITIONED_MIN_BYTES,
+            test_meta(),
+            false,
+            false,
+            None,
+            "committed.bin",
+            |guard| {
+                let mut sess = guard
+                    .try_begin_positioned(4)
+                    .expect("O_TMPFILE positioned session should open on Linux temp_dir");
+                let handles = sess.handles_mut();
+                // Write in reverse order: extent 3, 2, 1, 0.
+                for idx in (0..4usize).rev() {
+                    handles[idx].write_all_at(
+                        (idx * chunk_len) as u64,
+                        &expected_chunks[idx],
+                        "committed.bin",
+                    )?;
+                }
+                sess.finish_and_commit("committed.bin")
+            },
+        )
+        .unwrap();
+
+        let data = std::fs::read(dir.join("committed.bin")).unwrap();
+        assert_eq!(data.len(), 4 * chunk_len);
+        for (idx, chunk) in expected_chunks.iter().enumerate() {
+            assert_eq!(&data[idx * chunk_len..(idx + 1) * chunk_len], chunk.as_slice());
+        }
+
+        // Error before commit must leave ZERO visible file on disk.
+        let err = fs.write_entry_file_in_dir(
+            fs.root.fd(),
+            "aborted.bin",
+            POSITIONED_MIN_BYTES,
+            test_meta(),
+            false,
+            false,
+            None,
+            "aborted.bin",
+            |guard| {
+                let mut sess = guard.try_begin_positioned(2).unwrap();
+                sess.handles_mut()[0].write_all_at(
+                    (3 * chunk_len) as u64,
+                    &expected_chunks[3],
+                    "aborted.bin",
+                )?;
+                Err(UnzippyError::runtime_entry("aborted.bin", "simulated crc fail"))
+            },
+        );
+        assert!(err.is_err());
+        assert!(!dir.join("aborted.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_otmpfile_no_clobber_and_overwrite_rollback() {
+        let dir = std::env::temp_dir().join(format!("unzippy_linux_ovw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.bin");
+        std::fs::write(&target, b"ORIGINAL_DATA").unwrap();
+        let fs = DestFs::open_root(&dir, FileId { dev: 0, ino: 0 }, 16).unwrap();
+
+        // 1) `!overwrite` fails upfront and leaves original untouched.
+        let err = fs.write_entry_file_in_dir(
+            fs.root.fd(),
+            "target.bin",
+            POSITIONED_MIN_BYTES,
+            test_meta(),
+            false,
+            false,
+            None,
+            "target.bin",
+            |_guard| Ok(()),
+        );
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL_DATA");
+
+        // 2) `overwrite=true` error mid-write rolls back completely (original untouched, no .tmp).
+        let err2 = fs.write_entry_file_in_dir(
+            fs.root.fd(),
+            "target.bin",
+            POSITIONED_MIN_BYTES,
+            test_meta(),
+            true,
+            false,
+            None,
+            "target.bin",
+            |guard| {
+                let mut sess = guard.try_begin_positioned(2).unwrap();
+                sess.handles_mut()[0].write_all_at(4096, b"NEW_PARTIAL", "target.bin")?;
+                Err(UnzippyError::runtime_entry("target.bin", "boom"))
+            },
+        );
+        assert!(err2.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL_DATA");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // 3) `overwrite=true` success atomically replaces target with zero .tmp leftovers.
+        fs.write_entry_file_in_dir(
+            fs.root.fd(),
+            "target.bin",
+            POSITIONED_MIN_BYTES,
+            test_meta(),
+            true,
+            false,
+            None,
+            "target.bin",
+            |guard| {
+                let mut sess = guard.try_begin_positioned(2).unwrap();
+                sess.handles_mut()[1].write_all_at(4, b"EFGH", "target.bin")?;
+                sess.handles_mut()[0].write_all_at(0, b"ABCD", "target.bin")?;
+                sess.finish_and_commit("target.bin")
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"ABCDEFGH");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_otmpfile_forced_sigkill_leaves_no_partial_file() {
+        static FINAL_EXTENT: [u8; 4096] = [0xAB; 4096];
+        let dir = std::env::temp_dir().join(format!("unzippy_linux_kill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cdir = CString::new(dir.as_os_str().as_bytes()).unwrap();
+        let dir_fd = unsafe {
+            libc::open(
+                cdir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_fd >= 0);
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // Child: strictly async-signal-safe syscalls only.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    c".".as_ptr(),
+                    libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+                    0o666,
+                )
+            };
+            if fd >= 0 {
+                // Write the final extent at offset 12 MiB (leaving a hole before it), then SIGKILL!
+                let _ = unsafe {
+                    libc::pwrite(
+                        fd,
+                        FINAL_EXTENT.as_ptr() as *const libc::c_void,
+                        FINAL_EXTENT.len(),
+                        12 * 1024 * 1024,
+                    )
+                };
+            }
+            unsafe { libc::raise(libc::SIGKILL) };
+            unsafe { libc::_exit(99) };
+        }
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFSIGNALED(status));
+        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+        unsafe { libc::close(dir_fd) };
+
+        // Directory must be 100% empty — zero deceptive partial/holey file survived SIGKILL.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
