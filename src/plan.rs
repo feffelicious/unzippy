@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::SystemTime;
 
@@ -122,10 +123,15 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
     let mut total_uncomp_bytes = 0u64;
     let mut root_marker_seen = false;
     let mut dos_time_cache = DosTimeCache::new(DosTimeCache::DEFAULT_MAX_ENTRIES);
+    // Reusable scratch across entries (Wave 1E): avoids per-entry Vec/String churn while
+    // retaining randomized HashMap hashing on `node_kind`.
+    let mut comp_spans: Vec<(usize, usize)> = Vec::with_capacity(16);
+    let mut last_dir_comps: Vec<String> = Vec::with_capacity(16);
+    let mut last_parent_id: u32 = 0;
 
     for (entry_idx, raw) in index.entries.iter().enumerate() {
-        let name = crate::zip::decode_entry_name(index.name_bytes(raw), raw.flags)?;
-        let display = name.clone();
+        let name = crate::zip::decode_entry_name_cow(index.name_bytes(raw), raw.flags)?;
+        let display: &str = name.as_ref();
 
         // Reject encrypted entries upfront.
         if (raw.flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPT | FLAG_CD_ENCRYPTED)) != 0 {
@@ -159,8 +165,12 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
         }
 
         // Normalize separators FIRST and classify directory BEFORE dropping `.` / duplicates (O22/O36).
-        let converted = name.replace('\\', "/");
-        if converted.contains('\0') {
+        let converted: Cow<'_, str> = if display.as_bytes().contains(&b'\\') {
+            Cow::Owned(display.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(display)
+        };
+        if converted.as_bytes().contains(&0) {
             return Err(UnzippyError::rejected_entry(
                 display,
                 "entry path contains embedded NUL byte",
@@ -239,110 +249,120 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
             total_files += 1;
         }
 
-        // Validate path safety and normalize components.
-        let comps = validate_and_split_path(&converted, &display, limits.max_depth)?;
-        if comps.is_empty() {
-            if is_dir {
-                // Root directory marker (`./`, `././`): deduplicate, keep LFH validation (O22/O36).
-                if !root_marker_seen {
-                    root_marker_seen = true;
-                }
-                entries.push(PlannedEntry {
-                    index_pos: entry_idx,
-                    display_name: display,
-                    parent_dir: 0,
-                    file_name: String::new(),
-                    is_dir: true,
-                    is_root_marker: true,
-                    method: raw.method,
-                    crc32: raw.crc32,
-                    comp_size: raw.comp_size,
-                    uncomp_size: raw.uncomp_size,
-                    lfh_offset: index
-                        .base_offset
-                        .checked_add(raw.local_header_offset)
-                        .ok_or_else(|| UnzippyError::rejected("entry LFH offset overflow"))?,
-                    next_lfh_offset: 0,
-                    creator_os: raw.creator_os,
-                    external_attrs: raw.external_attrs,
-                    mtime: raw.utc_mtime,
-                });
-                continue;
-            }
-            return Err(UnzippyError::rejected_entry(
-                display,
-                "entry path normalizes to empty filename",
-            ));
-        }
-
-        // Walk/insert into compact `(parent_dir_id, component)` trie.
-        let mut parent_id = 0u32;
-        let dir_end = if is_dir { comps.len() } else { comps.len() - 1 };
-
-        for (depth_idx, comp) in comps[..dir_end].iter().enumerate() {
-            let key = collision_key(comp);
-            let k = (parent_id, key);
-            if let Some(&(existing_dir_id, existing_is_dir)) = node_kind.get(&k) {
-                if !existing_is_dir {
+        // Validate path safety and normalize components into reusable `comp_spans`.
+        let (parent_id, file_name, is_root_marker) = {
+            comp_spans.clear();
+            let conv_str = converted.as_ref();
+            validate_and_split_path(conv_str, display, limits.max_depth, &mut comp_spans)?;
+            if comp_spans.is_empty() {
+                if is_dir {
+                    // Root directory marker (`./`, `././`): deduplicate, keep LFH validation (O22/O36).
+                    if !root_marker_seen {
+                        root_marker_seen = true;
+                    }
+                    (0u32, String::new(), true)
+                } else {
                     return Err(UnzippyError::rejected_entry(
                         display,
-                        "path conflicts with an existing file entry",
+                        "entry path normalizes to empty filename",
                     ));
                 }
-                parent_id = existing_dir_id.unwrap();
             } else {
-                if dirs.len() > limits.max_dirs {
-                    return Err(UnzippyError::rejected_entry(
-                        display,
-                        format!("archive exceeds --max-dirs {}", limits.max_dirs),
-                    ));
+                // Walk/insert into compact `(parent_dir_id, component)` trie, fast-pathing
+                // consecutive entries sharing the exact same parent directory components.
+                let dir_end = if is_dir { comp_spans.len() } else { comp_spans.len() - 1 };
+                let mut parent_id = 0u32;
+                let dir_cache_hit = dir_end > 0
+                    && dir_end == last_dir_comps.len()
+                    && comp_spans[..dir_end]
+                        .iter()
+                        .zip(last_dir_comps.iter())
+                        .all(|(&(s, e), b)| &conv_str[s..e] == b.as_str());
+                if dir_cache_hit {
+                    parent_id = last_parent_id;
+                } else if dir_end > 0 {
+                    for (depth_idx, &(s, e)) in comp_spans[..dir_end].iter().enumerate() {
+                        let comp = &conv_str[s..e];
+                        let key = collision_key(comp);
+                        let k = (parent_id, key);
+                        if let Some(&(existing_dir_id, existing_is_dir)) = node_kind.get(&k) {
+                            if !existing_is_dir {
+                                return Err(UnzippyError::rejected_entry(
+                                    display,
+                                    "path conflicts with an existing file entry",
+                                ));
+                            }
+                            parent_id = existing_dir_id.unwrap();
+                        } else {
+                            if dirs.len() > limits.max_dirs {
+                                return Err(UnzippyError::rejected_entry(
+                                    display,
+                                    format!("archive exceeds --max-dirs {}", limits.max_dirs),
+                                ));
+                            }
+                            let node_bytes = std::mem::size_of::<DirNode>()
+                                + comp.len()
+                                + k.1.len()
+                                + std::mem::size_of::<((u32, String), (Option<u32>, bool))>()
+                                + 16;
+                            budget.charge(node_bytes)?;
+                            let new_id = dirs.len() as u32;
+                            dirs.try_reserve(1).map_err(|_| {
+                                UnzippyError::rejected("out of memory growing directory trie")
+                            })?;
+                            dirs.push(DirNode {
+                                parent: parent_id,
+                                name: comp.to_owned(),
+                                depth: (depth_idx + 1) as u16,
+                            });
+                            node_kind.try_reserve(1).map_err(|_| {
+                                UnzippyError::rejected("out of memory growing collision table")
+                            })?;
+                            node_kind.insert(k, (Some(new_id), true));
+                            parent_id = new_id;
+                        }
+                    }
+                    // Update cached parent components in place to avoid fresh String allocations.
+                    last_dir_comps.truncate(dir_end);
+                    for (i, &(s, e)) in comp_spans[..dir_end].iter().enumerate() {
+                        let comp = &conv_str[s..e];
+                        if let Some(slot) = last_dir_comps.get_mut(i) {
+                            slot.clear();
+                            slot.push_str(comp);
+                        } else {
+                            last_dir_comps.push(comp.to_owned());
+                        }
+                    }
+                    last_parent_id = parent_id;
                 }
-                let node_bytes = std::mem::size_of::<DirNode>()
-                    + comp.len()
-                    + k.1.len()
-                    + std::mem::size_of::<((u32, String), (Option<u32>, bool))>()
-                    + 16;
-                budget.charge(node_bytes)?;
-                let new_id = dirs.len() as u32;
-                dirs.try_reserve(1).map_err(|_| {
-                    UnzippyError::rejected("out of memory growing directory trie")
-                })?;
-                dirs.push(DirNode {
-                    parent: parent_id,
-                    name: (*comp).to_owned(),
-                    depth: (depth_idx + 1) as u16,
-                });
-                node_kind.try_reserve(1).map_err(|_| {
-                    UnzippyError::rejected("out of memory growing collision table")
-                })?;
-                node_kind.insert(k, (Some(new_id), true));
-                parent_id = new_id;
-            }
-        }
 
-        let file_name = if is_dir {
-            String::new()
-        } else {
-            let leaf = comps[comps.len() - 1];
-            let key = collision_key(leaf);
-            let k = (parent_id, key);
-            if node_kind.contains_key(&k) {
-                return Err(UnzippyError::rejected_entry(
-                    display,
-                    "duplicate target path or file/directory collision",
-                ));
+                let file_name = if is_dir {
+                    String::new()
+                } else {
+                    let (ls, le) = comp_spans[comp_spans.len() - 1];
+                    let leaf = &conv_str[ls..le];
+                    let key = collision_key(leaf);
+                    let k = (parent_id, key);
+                    if node_kind.contains_key(&k) {
+                        return Err(UnzippyError::rejected_entry(
+                            display,
+                            "duplicate target path or file/directory collision",
+                        ));
+                    }
+                    budget.charge(
+                        leaf.len()
+                            + k.1.len()
+                            + std::mem::size_of::<((u32, String), (Option<u32>, bool))>()
+                            + 16,
+                    )?;
+                    node_kind.try_reserve(1).map_err(|_| {
+                        UnzippyError::rejected("out of memory growing collision table")
+                    })?;
+                    node_kind.insert(k, (None, false));
+                    leaf.to_owned()
+                };
+                (parent_id, file_name, false)
             }
-            budget.charge(
-                leaf.len()
-                    + k.1.len()
-                    + std::mem::size_of::<((u32, String), (Option<u32>, bool))>()
-                    + 16,
-            )?;
-            node_kind.try_reserve(1).map_err(|_| {
-                UnzippyError::rejected("out of memory growing collision table")
-            })?;
-            node_kind.insert(k, (None, false));
-            leaf.to_owned()
         };
 
         let lfh_offset = index
@@ -354,13 +374,14 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
         } else {
             dos_time_cache.resolve(raw)
         };
+        drop(converted);
         entries.push(PlannedEntry {
             index_pos: entry_idx,
-            display_name: display,
+            display_name: name.into_owned(),
             parent_dir: parent_id,
             file_name,
             is_dir,
-            is_root_marker: false,
+            is_root_marker,
             method: raw.method,
             crc32: raw.crc32,
             comp_size: raw.comp_size,
@@ -626,11 +647,12 @@ fn order_offset(entries: &[PlannedEntry], idx: usize) -> u64 {
     entries[idx].lfh_offset
 }
 
-fn validate_and_split_path<'a>(
-    converted: &'a str,
+fn validate_and_split_path(
+    converted: &str,
     display: &str,
     max_depth: usize,
-) -> Result<Vec<&'a str>> {
+    comp_spans: &mut Vec<(usize, usize)>,
+) -> Result<()> {
     if converted.starts_with('/') {
         return Err(UnzippyError::rejected_entry(
             display,
@@ -652,7 +674,7 @@ fn validate_and_split_path<'a>(
         ));
     }
 
-    let mut comps = Vec::new();
+    let base_ptr = converted.as_ptr() as usize;
     let mut norm_len = 0usize;
     for seg in converted.split('/') {
         if seg.is_empty() || seg == "." {
@@ -665,27 +687,32 @@ fn validate_and_split_path<'a>(
             ));
         }
         validate_component(seg, display)?;
-        norm_len += seg.len() + usize::from(!comps.is_empty());
+        norm_len += seg.len() + usize::from(!comp_spans.is_empty());
         if norm_len > MAX_NORMALIZED_PATH_BYTES {
             return Err(UnzippyError::rejected_entry(
                 display,
                 format!("normalized path exceeds {MAX_NORMALIZED_PATH_BYTES} bytes"),
             ));
         }
-        comps.push(seg);
-        if comps.len() > max_depth {
+        let start = seg.as_ptr() as usize - base_ptr;
+        comp_spans.push((start, start + seg.len()));
+        if comp_spans.len() > max_depth {
             return Err(UnzippyError::rejected_entry(
                 display,
                 format!("path nesting depth exceeds --max-depth {max_depth}"),
             ));
         }
     }
-    Ok(comps)
+    Ok(())
 }
 
 #[cfg(windows)]
 fn validate_component(seg: &str, display: &str) -> Result<()> {
-    let utf16_len = seg.encode_utf16().count();
+    let utf16_len = if seg.is_ascii() {
+        seg.len()
+    } else {
+        seg.encode_utf16().count()
+    };
     if utf16_len > MAX_COMPONENT_LEN {
         return Err(UnzippyError::rejected_entry(
             display,
@@ -698,12 +725,11 @@ fn validate_component(seg: &str, display: &str) -> Result<()> {
             "path component ending with dot or space is not allowed on Windows",
         ));
     }
-    for ch in seg.chars() {
-        let c = ch as u32;
-        if c < 0x20 || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+    for &b in seg.as_bytes() {
+        if b < 0x20 || matches!(b, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*') {
             return Err(UnzippyError::rejected_entry(
                 display,
-                format!("illegal Windows character in path component: {ch:?}"),
+                format!("illegal Windows character in path component: {:?}", b as char),
             ));
         }
     }
@@ -730,31 +756,21 @@ fn validate_component(seg: &str, display: &str) -> Result<()> {
 pub fn is_windows_reserved_name(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or(seg);
     let stem = stem.trim_end_matches(' ');
-    matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let b = stem.as_bytes();
+    match b.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            let d = b[3];
+            (b'1'..=b'9').contains(&d)
+                && (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+        }
+        _ => false,
+    }
 }
 
 /// Validate a derived default destination stem (`<archive_stem>/`) when `-d` is omitted.
@@ -804,6 +820,15 @@ pub fn validate_default_dest_stem(archive_path: &std::path::Path) -> Result<Stri
 /// - Linux: exact bytes.
 #[cfg(windows)]
 pub fn collision_key(component: &str) -> String {
+    // Wave 1E: exact NTFS `$UpCase` match for 0x00..=0x7F without Win32/UTF-16 allocations.
+    if component.is_ascii() {
+        return component.to_ascii_uppercase();
+    }
+    collision_key_ntfs_os(component)
+}
+
+#[cfg(windows)]
+fn collision_key_ntfs_os(component: &str) -> String {
     use windows_sys::Win32::Globalization::{
         LCMAP_UPPERCASE, LCMapStringEx, LOCALE_NAME_INVARIANT,
     };
@@ -842,6 +867,9 @@ pub fn collision_key(component: &str) -> String {
 
 #[cfg(target_os = "macos")]
 pub fn collision_key(component: &str) -> String {
+    if component.is_ascii() {
+        return component.to_ascii_lowercase();
+    }
     // Simple 1:1 lowercase approximation (exact NFC/NFD parity refined in macOS CI).
     component
         .chars()
@@ -856,4 +884,38 @@ pub fn collision_key(component: &str) -> String {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn collision_key(component: &str) -> String {
     component.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_reserved_name_matches_all_devices_without_alloc() {
+        for ok in ["", "a", "co", "com0", "com10", "lpt0", "lpt10", "console", "file.txt"] {
+            assert!(!is_windows_reserved_name(ok), "unexpected reserved: {ok}");
+        }
+        for bad in [
+            "con", "CON", "Prn.txt", "aux .log", "NUL.", "com1", "COM9.bin", "lpt1", "LPT9   .txt",
+        ] {
+            assert!(is_windows_reserved_name(bad), "missed reserved: {bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_collision_key_ascii_fast_path_matches_lcmapstringex() {
+        // Verify exact byte-for-byte parity across every ASCII byte 0x00..=0x7F.
+        for b in 0u8..=0x7Fu8 {
+            let s = String::from(b as char);
+            assert_eq!(
+                collision_key(&s),
+                collision_key_ntfs_os(&s),
+                "ASCII parity mismatch at byte {b:#04x}"
+            );
+        }
+        // Verify non-ASCII NTFS $UpCase preserves sharp-s distinction (O23) and maps umlauts.
+        assert_ne!(collision_key("straße.txt"), collision_key("strasse.txt"));
+        assert_eq!(collision_key("über.txt"), collision_key("ÜBER.TXT"));
+    }
 }

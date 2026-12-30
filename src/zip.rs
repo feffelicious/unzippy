@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1062,14 +1063,14 @@ fn local_ymdhms_to_system_time(
 
 /// Decode a ZIP entry filename: UTF-8 when bit 11 is set (reject invalid UTF-8);
 /// otherwise accept valid UTF-8 and fall back to CP437.
-pub fn decode_entry_name(raw: &[u8], flags: u16) -> Result<String> {
+pub fn decode_entry_name_cow(raw: &[u8], flags: u16) -> Result<Cow<'_, str>> {
     if (flags & FLAG_UTF8) != 0 {
         return std::str::from_utf8(raw)
-            .map(|s| s.to_owned())
+            .map(Cow::Borrowed)
             .map_err(|_| UnzippyError::rejected("entry name has UTF-8 flag but invalid UTF-8"));
     }
     if let Ok(s) = std::str::from_utf8(raw) {
-        return Ok(s.to_owned());
+        return Ok(Cow::Borrowed(s));
     }
     let mut out = String::with_capacity(raw.len());
     for &b in raw {
@@ -1079,7 +1080,11 @@ pub fn decode_entry_name(raw: &[u8], flags: u16) -> Result<String> {
             CP437[(b - 0x80) as usize]
         });
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
+}
+
+pub fn decode_entry_name(raw: &[u8], flags: u16) -> Result<String> {
+    decode_entry_name_cow(raw, flags).map(Cow::into_owned)
 }
 
 const CP437: [char; 128] = [
