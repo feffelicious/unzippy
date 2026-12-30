@@ -1,0 +1,190 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-30T13:19:53.666030+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7",
+    "cpu_count_logical": 16,
+    "windows_info": [
+      "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+      "33190932480",
+      "DefenderRT=True OnAccess=True",
+      "Excl=N/A: Must be an administrator to view exclusions"
+    ],
+    "tool_versions": {
+      "unzippy-base": "unzippy 0.1.2",
+      "unzippy": "unzippy 0.2.1"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)"
+  },
+  "results": {
+    "stored-huge": {
+      "unzippy-base": {
+        "n": 25,
+        "median_s": 0.29146750003565103,
+        "min_s": 0.28392159997019917,
+        "max_s": 0.984077199944295,
+        "mad_s": 0.003024799982085824,
+        "rel_sigma": 0.01538616982302284,
+        "noise": 0.0038566973278389054,
+        "peak_rss_max": 13443072
+      },
+      "unzippy": {
+        "n": 25,
+        "median_s": 0.23144670005422086,
+        "min_s": 0.20196749991737306,
+        "max_s": 1.0693545999238268,
+        "mad_s": 0.029479200136847794,
+        "rel_sigma": 0.18883769832385425,
+        "noise": 0.04733405746185731,
+        "peak_rss_max": 21868544
+      },
+      "delta": 0.20592621810009243,
+      "combined_noise": 0.04749091607961431,
+      "gain_threshold": 0.14247274823884293,
+      "regress_threshold": 0.09498183215922862,
+      "verdict": "GAIN",
+      "errors": {}
+    },
+    "zstd-multiframe-huge": {
+      "unzippy-base": {
+        "n": 25,
+        "median_s": 0.30182200006674975,
+        "min_s": 0.29408759996294975,
+        "max_s": 0.6493743000319228,
+        "mad_s": 0.004292500088922679,
+        "rel_sigma": 0.021085476308649844,
+        "noise": 0.00528528549152617,
+        "peak_rss_max": 15917056
+      },
+      "unzippy": {
+        "n": 25,
+        "median_s": 0.47012139996513724,
+        "min_s": 0.22405379998963326,
+        "max_s": 1.1192557999165729,
+        "mad_s": 0.24434400000609457,
+        "rel_sigma": 0.7705763116418444,
+        "noise": 0.19315265827614472,
+        "peak_rss_max": 32645120
+      },
+      "delta": -0.5576114393952961,
+      "combined_noise": 0.1932249560534769,
+      "gain_threshold": 0.5796748681604307,
+      "regress_threshold": 0.3864499121069538,
+      "verdict": "REGRESS",
+      "errors": {}
+    },
+    "huge-plus-many": {
+      "unzippy-base": {
+        "n": 5,
+        "median_s": 0.23633210000116378,
+        "min_s": 0.2336988999741152,
+        "max_s": 0.2439559999620542,
+        "mad_s": 0.0018473999807611108,
+        "rel_sigma": 0.011589433731020607,
+        "noise": 0.006495794153507344,
+        "peak_rss_max": 129015808
+      },
+      "unzippy": {
+        "n": 5,
+        "median_s": 0.17384099995251745,
+        "min_s": 0.17319580004550517,
+        "max_s": 0.18000529997516423,
+        "mad_s": 0.0005616999696940184,
+        "rel_sigma": 0.004790448601284014,
+        "noise": 0.0026850119461494858,
+        "peak_rss_max": 146350080
+      },
+      "delta": 0.264420703105243,
+      "combined_noise": 0.007028842780693394,
+      "gain_threshold": 0.05,
+      "regress_threshold": 0.02,
+      "verdict": "GAIN",
+      "errors": {}
+    },
+    "five-stored-large": {
+      "unzippy-base": {
+        "n": 25,
+        "median_s": 0.11970480007585138,
+        "min_s": 0.11263139999937266,
+        "max_s": 0.14167180005460978,
+        "mad_s": 0.0053388000233098865,
+        "rel_sigma": 0.06612353815004642,
+        "noise": 0.016574526072690634,
+        "peak_rss_max": 50270208
+      },
+      "unzippy": {
+        "n": 25,
+        "median_s": 0.12030360009521246,
+        "min_s": 0.11284519999753684,
+        "max_s": 0.15064739994704723,
+        "mad_s": 0.006432200199924409,
+        "rel_sigma": 0.07926928212339869,
+        "noise": 0.01986963825705112,
+        "peak_rss_max": 50180096
+      },
+      "delta": -0.005002305830523479,
+      "combined_noise": 0.025875035053123524,
+      "gain_threshold": 0.07762510515937057,
+      "regress_threshold": 0.05175007010624705,
+      "verdict": "FLAT",
+      "errors": {}
+    },
+    "three-large-plus-20k-small": {
+      "unzippy-base": {
+        "n": 19,
+        "median_s": 0.8286362999351695,
+        "min_s": 0.7953712999587879,
+        "max_s": 0.9685009999666363,
+        "mad_s": 0.017537400126457214,
+        "rel_sigma": 0.031377999527078065,
+        "noise": 0.009022013888521795,
+        "peak_rss_max": 32980992
+      },
+      "unzippy": {
+        "n": 19,
+        "median_s": 0.7929146999958903,
+        "min_s": 0.7607900999719277,
+        "max_s": 0.9572189000900835,
+        "mad_s": 0.013822900014929473,
+        "rel_sigma": 0.02584619954988936,
+        "noise": 0.007431473478842323,
+        "peak_rss_max": 31911936
+      },
+      "delta": 0.043108900662539196,
+      "combined_noise": 0.01168860696025908,
+      "gain_threshold": 0.05,
+      "regress_threshold": 0.02337721392051816,
+      "verdict": "FLAT",
+      "errors": {}
+    },
+    "single-medium-20m-100m": {
+      "unzippy-base": {
+        "n": 7,
+        "median_s": 0.03467389999423176,
+        "min_s": 0.03393029992002994,
+        "max_s": 0.035335499909706414,
+        "mad_s": 0.0003923000767827034,
+        "rel_sigma": 0.01677411811001339,
+        "noise": 0.007945947957905613,
+        "peak_rss_max": 32030720
+      },
+      "unzippy": {
+        "n": 7,
+        "median_s": 0.034292299998924136,
+        "min_s": 0.032790200086310506,
+        "max_s": 0.03676409996114671,
+        "mad_s": 0.0003793999785557389,
+        "rel_sigma": 0.01640305282014872,
+        "noise": 0.007770173263646741,
+        "peak_rss_max": 32022528
+      },
+      "delta": 0.011005395855992724,
+      "combined_noise": 0.011113670928043308,
+      "gain_threshold": 0.05,
+      "regress_threshold": 0.022227341856086616,
+      "verdict": "FLAT",
+      "errors": {}
+    }
+  }
+}

@@ -6,7 +6,7 @@ All raw JSON outputs referenced below are committed in [`docs/benchmarks/`](./be
 
 ## Environment & Methodology
 
-- **Host:** Windows 11 build 26300, AMD Ryzen 7 9800X3D (8C / 16T), 32 GiB RAM (`33,190,932,480` bytes), PCIe Gen4 NVMe (`E:\`).
+- **Host:** Windows 11 build 26300, AMD Ryzen 7 9800X3D (8C / 16T), 32 GiB RAM (`33,190,932,480` bytes), PCIe Gen4 NVMe (`E:\`, **Windows 11 `ReFS` Dev Drive**, `D:\`/`C:\` are `NTFS`).
 - **Windows Defender:** `RealTimeProtectionEnabled=True`, `OnAccessProtectionEnabled=True` (exclusion list unreadable without administrator privileges).
 - **Tools measured:**
   - `unzippy`: Phase 2 build (`main` @ `537285a`, `target/release/unzippy.exe`)
@@ -153,6 +153,85 @@ Optional `zstd-multi` corpus (`32 × 32 MiB`, `1,024.0 MiB` raw, `38.6 MiB` comp
 
 *Info-ZIP `unzip 6.00` does not support Zstd (method `93`).*
 
+## `v0.1.2` (`29adeee`) → `v0.2.2` Progression
+
+Interleaved A/B comparison (`bench/run.py --compare`, warm cache, 100% SHA-256 verified on all extracting runs) between frozen baseline `v0.1.2` (`29adeee`) and `v0.2.2` (Waves 1–7b).
+
+### Core 11 Corpora — Verify (`-t`) (`14-ab-v012-vs-v022-core-verify.json`)
+
+| Corpus | `n` | `v0.1.2 -t` | `v0.2.2 -t` | Delta | Speedup | Noise | RSS (`v0.1.2` → `v0.2.2`) | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `tiny-archive` | 25 | 0.0056s | 0.0055s | +1.59% | 1.02× | 2.41% | 4.8 → 4.8 MiB | FLAT |
+| `small-flat` | 7 | 0.1018s | **0.0308s** | **+69.77%** | **3.31×** | 1.16% | 16.1 → 19.0 MiB | **GAIN** |
+| `flat-medium` | 23 | 0.0731s | **0.0198s** | **+72.86%** | **3.69×** | 1.12% | 13.1 → 16.4 MiB | **GAIN** |
+| `small-nested` | 7 | 0.1525s | 0.1518s | +0.45% | 1.00× | 0.55% | 23.6 → 23.6 MiB | FLAT |
+| `many-dirs` | 21 | 0.0677s | 0.0670s | +1.06% | 1.01× | 0.98% | 22.0 → 22.0 MiB | FLAT |
+| `mixed-tree` | 7 | 0.0432s | **0.0389s** | **+9.88%** | **1.11×** | 0.36% | 180.7 → 180.7 MiB | **GAIN** |
+| `large-multi` | 13 | 0.0203s | **0.0189s** | **+6.81%** | **1.07×** | 0.86% | 15.4 → 15.4 MiB | **GAIN** |
+| `single-huge` | 7 | 0.2612s | **0.1611s** | **+38.33%** | **1.62×** | 0.69% | 4.9 → 219.1 MiB | **GAIN** |
+| `stored-large` | 7 | 0.0622s | 0.0613s | +1.33% | 1.01× | 0.73% | 14.6 → 14.7 MiB | FLAT |
+| `single-huge-real` | 7 | 0.2169s | **0.1431s** | **+34.04%** | **1.52×** | 0.79% | 266.3 → 235.5 MiB | **GAIN** |
+| `zstd-multi` | 7 | 0.0290s | 0.0287s | +0.80% | 1.01× | 0.92% | 51.4 → 51.4 MiB | FLAT |
+
+### Core 11 Corpora — Extract (`13-ab-v012-vs-v022-core-extract.json`)
+
+| Corpus | `n` | `v0.1.2` | `v0.2.2` | Delta | Speedup | Noise | RSS (`v0.1.2` → `v0.2.2`) | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `tiny-archive` | 9 | 0.0058s | 0.0056s | +4.99% | 1.04× | 1.17% | 4.9 → 4.9 MiB | FLAT |
+| `small-flat` | 25 | 1.1209s | **1.0079s** | **+10.09%** | **1.11×** | 3.25% | 15.0 → 15.3 MiB | **GAIN** |
+| `flat-medium` | 25 | 0.6627s | 0.6571s | +0.84% | 1.01× | 1.41% | 12.7 → 14.3 MiB | FLAT |
+| `small-nested` | 10 | 1.0853s | 1.0848s | +0.05% | 1.00× | 1.23% | 23.7 → 23.7 MiB | FLAT |
+| `many-dirs` | 25 | 1.2169s | **0.8741s** | **+28.17%** | **1.39×** | 1.68% | 22.2 → 22.2 MiB | **GAIN** |
+| `mixed-tree` | 24 | 0.1879s | 0.1834s | +2.37% | 1.02× | 1.33% | 180.8 → 180.8 MiB | FLAT |
+| `large-multi` | 25 | 0.1360s | 0.1411s | -3.78% | 0.96× | 2.44% | 16.6 → 16.2 MiB | FLAT |
+| `single-huge` | 25 | 0.6637s | 0.6173s | +6.99% | 1.08× | 4.06% | 12.9 → 13.0 MiB | FLAT |
+| `stored-large` | 25 | 0.1468s | 0.1466s | +0.14% | 1.00× | 1.43% | 15.8 → 15.4 MiB | FLAT |
+| `single-huge-real` | 8 | 0.4237s | 0.4030s | +4.87% | 1.05× | 0.97% | 302.5 → 365.3 MiB | FLAT |
+| `zstd-multi` | 14 | 0.1334s | 0.1371s | -2.79% | 0.97× | 1.29% | 52.5 → 52.2 MiB | REGRESS* |
+
+*\*`zstd-multi` extract barely crossed the `-2.6%` threshold by `0.19%` (`+3.7 ms`). An isolated `n=25` rerun confirmed `0.1408s → 0.1392s` (`+1.10%`, noise `1.84%`, **FLAT**).*
+
+### Extended `v0.2` Corpora — Verify (`-t`) (`16-ab-v012-vs-v022-extended-verify.json`)
+
+| Corpus | `n` | `v0.1.2 -t` | `v0.2.2 -t` | Delta | Speedup | Noise | RSS (`v0.1.2` → `v0.2.2`) | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `stored-huge` | 8 | 0.1461s | **0.0558s** | **+61.83%** | **2.62×** | 0.81% | 4.8 → 21.0 MiB | **GAIN** |
+| `zstd-multiframe-huge` | 6 | 0.2197s | **0.0371s** | **+83.09%** | **5.92×** | 0.98% | 6.9 → 49.7 MiB | **GAIN** |
+| `huge-plus-many` | 5 | 0.0789s | 0.0764s | +3.16% | 1.03× | 0.98% | 135.3 → 123.9 MiB | FLAT |
+| `five-stored-large` | 5 | 0.0717s | **0.0556s** | **+22.53%** | **1.29×** | 1.01% | 7.3 → 23.7 MiB | **GAIN** |
+| `three-large-plus-20k-small` | 8 | 0.0843s | **0.0334s** | **+60.31%** | **2.52×** | 1.18% | 30.7 → 34.4 MiB | **GAIN** |
+| `single-medium-20m-100m` | 25 | 0.0206s | 0.0197s | +4.43% | 1.05× | 1.58% | 6.2 → 6.2 MiB | FLAT |
+
+### Extended `v0.2` Corpora — Extract (`15-ab-v012-vs-v022-extended-extract.json`)
+
+| Corpus | `n` | `v0.1.2` | `v0.2.2` | Delta | Speedup | Noise | RSS (`v0.1.2` → `v0.2.2`) | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `stored-huge` | 25 | 0.2915s | **0.2314s** | **+20.59%** | **1.26×** | 4.75% | 12.8 → 20.9 MiB | **GAIN** |
+| `zstd-multiframe-huge` | 25 | 0.3018s | 0.4701s | -55.76% | 0.64× | 19.32% | 15.2 → 31.1 MiB | REGRESS† |
+| `huge-plus-many` | 5 | 0.2363s | **0.1738s** | **+26.44%** | **1.36×** | 0.70% | 123.0 → 139.6 MiB | **GAIN** |
+| `five-stored-large` | 25 | 0.1197s | 0.1203s | -0.50% | 1.00× | 2.59% | 47.9 → 47.9 MiB | FLAT |
+| `three-large-plus-20k-small` | 19 | 0.8286s | 0.7929s | +4.31% | 1.05× | 1.17% | 31.5 → 30.4 MiB | FLAT |
+| `single-medium-20m-100m` | 7 | 0.0347s | 0.0343s | +1.10% | 1.01× | 1.11% | 30.5 → 30.5 MiB | FLAT |
+
+*†When run immediately after `stored-huge` extraction on the 9.6 GiB-free `ReFS` Dev Drive, `zstd-multiframe-huge` experienced heavy background flush/TRIM jitter (`noise=19.32%`). An isolated `n=25` rerun confirmed `0.2965s → 0.2553s` (`+13.89%`, noise `4.27%`, **GAIN**; clean Wave 5 run was `0.2125s`, `+26.2%`).*
+
+### Real-World 2%-Compressed Proxy (`repro-2pct-128m.zip`, synthetic)
+
+Local 125.6 MiB proxy mirroring the 2%-compressed Deflate layout of `sksTradhojd04.zip` (`n=15` interleaved pairs vs `v0.1.2`):
+
+| Mode | `v0.1.2` | `v0.2.2` | Delta | Speedup | Noise | Verdict |
+|---|---:|---:|---:|---:|---:|---|
+| Verify (`-t`) | 0.0392s | **0.0284s** | **+27.56%** | **1.38×** | 1.20% | **GAIN** |
+| Extract | 0.0688s | **0.0590s** | **+14.29%** | **1.17×** | 0.88% | **GAIN** |
+
+## Wave 1–7 Engineering Findings
+
+- **M3.2 Windows Async I/O Kill-Gate ([`proto/winio_probe.py`](../proto/winio_probe.py)):** Passed `1.64×` (`>= 1.5×`): 4-handle `FILE_FLAG_OVERLAPPED` achieved `0.1606s` (`6,376 MiB/s`) vs `0.2641s` sequential append, passing all 3 Win32 safety checks (forced-kill hole deletion via `FileDispositionInfo`, out-of-order SHA-256 commit, failed overwrite rollback). Enabled on `NTFS`/`ReFS` for `Stored` and `Zstd` (`huge_entry_count < 4`); **abandoned** for `decode_deflate_parallel` because 16 compute workers + 4 writers oversubscribed CPUs/memory bus (`0.42s → 1.72s` on ReFS, `0.40s → 0.44s` on NTFS). Extra async handles must request `FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES` (`0x00120196`) to avoid a 2–3× NTFS/filter-driver slow path.
+- **M3.4 Windows Small-File Profiler (`UNZIPPY_FS_DEBUG=1`):** On `small-flat` (20k files, 1 dir): `create=474.5 ms` (45%), `write=358.1 ms` (34%), `mtime=107.0 ms` (10%), `close=115.7 ms` (11%). `DirBatch` outperformed `open1`, `open2`, `open4`, and `unrestricted` on both `small-flat` (`1.10s` vs `1.47–1.76s`) and `small-nested` (`1.04s` vs `1.07–1.13s`). Because `CloseHandle` is only 11%, async close handoff was not pursued.
+- **Wave 7a — Zero-Alloc Stage A + M4.1 Entropy Micro-Probe (`a1e2d08`):** Replaced heap-allocated Huffman tables and double-decode Stage A validation with a 128-byte stack `ClTable`, fixed-array `FastLLTable`/`FastDistTable`, Kraft pre-filtering, single-pass `verify_block_chain_fast`, and a `< 384 KiB` Stored-block probe skipping Pass 1 on pure-Dynamic streams. Reduced `find_cpu_ms` by 25–56% (`single-huge-real -t`: `282.0 → 197.3 ms`, `single-huge -t`: `729.7 → 547.2 ms`, `repro-2pct-128m -t`: `10.8 → 4.8 ms`) with `0` recoveries; A/B vs Wave 6: `single-huge -t` **`+5.51% GAIN`**, `single-huge-real -t` `+4.33%` (5.5× noise).
+- **Wave 7b — Zero-Churn Contiguous Parallel Stored Verify (`e32576c`):** Sweep `16` caught a genuine `-20.85%` to `-33.02%` regression on `five-stored-large -t` caused by per-slice `std::thread::scope` spawns, `4 MiB` zero-fill/`shrink_to_fit` churn, and uncapped `500 MiB` pool claims. Switching `decode_stored_parallel` (`skip_write`) to one persistent `std::thread::scope` over `64 KiB`-aligned contiguous ranges with a single reusable `<= 1 MiB` buffer per worker (and capping `-t` permit max at `par_workers × 1 MiB`) dropped `pool_peak` from `500 MiB` to `16 MiB` and flipped `five-stored-large -t` to **`+22.53%`–`+24.80% GAIN`** and `stored-huge -t` to **`+61.83% GAIN`** (`21.3 GiB/s` `--stats` peak).
+- **M3.5 LLVM PGO A/B Experiment (Rejected):** Trained on 6 corpora (`-t` and extract; 7 `.profraw` files; binary shrank `907 KB → 839 KB`). All 7 `-t` workloads improved slightly (`small-flat -t`: **`+5.23% GAIN`**, `repro-2pct-128m -t`: `+2.75%`, `mixed-tree -t`: `+2.59%`, `small-nested -t`: `+2.21%`, `single-huge -t`: `+1.62%`, `single-huge-real -t`: `+1.23%`, `zstd-multiframe-huge -t`: `+0.89%`), while extract results were mixed (`single-huge` `-3.54%`, `small-flat` `-2.77%`, `zstd-multiframe-huge` `-10.04%` noise `4.92%`, others `+0.22%` to `+0.83%`). Default non-PGO release build was retained.
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |
@@ -169,6 +248,10 @@ Optional `zstd-multi` corpus (`32 × 32 MiB`, `1,024.0 MiB` raw, `38.6 MiB` comp
 | [`10-head-to-head-ripunzip-core.json`](./benchmarks/10-head-to-head-ripunzip-core.json) | `2026-12-29T19:05:42Z` | Head-to-head `unzippy` vs `ripunzip 2.0.3` across 9 core corpora (`n=7`) |
 | [`11-head-to-head-ripunzip-single-huge-real.json`](./benchmarks/11-head-to-head-ripunzip-single-huge-real.json) | `2026-12-29T19:11:41Z` | Head-to-head `unzippy` vs `ripunzip 2.0.3` on `single-huge-real` (`n=5`) |
 | [`12-zstd-multi.json`](./benchmarks/12-zstd-multi.json) | `2026-12-29T19:20:00Z` | Zstd method `93` benchmark (`unzippy`, `-j 1`, `-t`, `ripunzip`, `tar`, `7z`, `n=7`) |
+| [`13-ab-v012-vs-v022-core-extract.json`](./benchmarks/13-ab-v012-vs-v022-core-extract.json) | `2026-12-30` | Interleaved A/B `v0.1.2` (`29adeee`) vs `v0.2.2` core 11 corpora extract (`n>=7`) |
+| [`14-ab-v012-vs-v022-core-verify.json`](./benchmarks/14-ab-v012-vs-v022-core-verify.json) | `2026-12-30` | Interleaved A/B `v0.1.2` (`29adeee`) vs `v0.2.2` core 11 corpora `-t` (`n>=7`) |
+| [`15-ab-v012-vs-v022-extended-extract.json`](./benchmarks/15-ab-v012-vs-v022-extended-extract.json) | `2026-12-30` | Interleaved A/B `v0.1.2` (`29adeee`) vs `v0.2.2` extended 6 corpora extract (`n>=5`) |
+| [`16-ab-v012-vs-v022-extended-verify.json`](./benchmarks/16-ab-v012-vs-v022-extended-verify.json) | `2026-12-30` | Interleaved A/B `v0.1.2` (`29adeee`) vs `v0.2.2` extended 6 corpora `-t` (`n>=5`) |
 
 ## Reproducing
 
