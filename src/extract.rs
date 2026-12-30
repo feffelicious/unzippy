@@ -6,9 +6,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::codec::{
     DEFAULT_WHOLE_BUFFER_CAP, LibdeflateDecoder, SharedBudgetPool, ZstdDecoder,
-    compute_memory_plan, crc32_whole, stream_deflate_entry, stream_deflate_entry_overlapped,
-    stream_stored_entry, stream_stored_entry_overlapped, stream_zstd_entry,
-    stream_zstd_entry_overlapped,
+    compute_memory_plan, crc32_whole, effective_whole_buffer_cap, stream_deflate_entry,
+    stream_deflate_entry_overlapped, stream_stored_entry, stream_stored_entry_overlapped,
+    stream_zstd_entry, stream_zstd_entry_overlapped,
 };
 use crate::error::{Result, UnzippyError};
 use crate::fs::{
@@ -359,6 +359,7 @@ pub struct ExtractOptions {
     pub max_dirs: usize,
     pub max_output: Option<u64>,
     pub whole_buffer_cap: usize,
+    pub auto_scale_whole_buffer_cap: bool,
     pub force_parallel: bool,
     pub sched_mode: SchedMode,
     pub overlap_streaming: bool,
@@ -387,6 +388,7 @@ impl Default for ExtractOptions {
             max_dirs: DEFAULT_MAX_DIRS,
             max_output: None,
             whole_buffer_cap: DEFAULT_WHOLE_BUFFER_CAP,
+            auto_scale_whole_buffer_cap: true,
             force_parallel: false,
             sched_mode: SchedMode::default(),
             overlap_streaming: false,
@@ -1122,6 +1124,19 @@ pub fn run(
                 .saturating_sub(mem_plan.workers.saturating_mul(512 * 1024));
         }
     }
+
+    // Wave 1C: Scale the default whole-buffer cap inversely with active worker count so
+    // high-core runs avoid multi-hundred-MiB page-fault bursts while `-j 1`/`-j 2` retain 16 MiB.
+    // Re-bind `opts` to a consistent effective snapshot so launch planning (`headroom`,
+    // `streaming_eligible`), progress accounting, and `process_entry` always agree.
+    let eff_whole_cap = effective_whole_buffer_cap(
+        opts.whole_buffer_cap,
+        opts.auto_scale_whole_buffer_cap,
+        workers,
+    );
+    let mut eff_opts = opts.clone();
+    eff_opts.whole_buffer_cap = eff_whole_cap;
+    let opts = &eff_opts;
 
     // Stage 3: Prepare destination root & upfront directories (skip in `-t` mode).
     let dest_fs = if opts.verify_only {

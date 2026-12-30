@@ -112,6 +112,7 @@ fn parse_args() -> Result<Option<CliArgs>> {
     }
     if let Ok(v) = std::env::var("UNZIPPY_WHOLE_CAP") {
         opts.whole_buffer_cap = parse_size(&v)?;
+        opts.auto_scale_whole_buffer_cap = false;
     }
     if let Ok(v) = std::env::var("UNZIPPY_PAR_DEFLATE") {
         opts.parallel_deflate = match v.to_ascii_lowercase().as_str() {

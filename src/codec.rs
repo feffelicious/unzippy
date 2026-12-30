@@ -14,6 +14,30 @@ pub const WORKER_COMFORT_BYTES: usize = 768 * 1024;
 pub const DEFAULT_WHOLE_BUFFER_CAP: usize = 16 * 1024 * 1024;
 pub const MIN_MAX_MEM: usize = 8 * 1024 * 1024;
 
+/// Scale the default whole-buffer cap inversely with active worker count (Wave 1C).
+///
+/// Keeping `16 MiB` at `-j 1` and `-j 2` preserves `libdeflate`'s ~23% single-/dual-core
+/// throughput advantage over streaming `zlib-rs` on 1-16 MiB binaries, while lowering the cap
+/// to `8 MiB` (`3-4` workers), `4 MiB` (`5-8` workers), and `1 MiB` (`9+` workers) avoids
+/// multi-hundred-MiB simultaneous page-fault bursts (`mmap_lock` / VAD contention) and L3
+/// cache thrashing on high-core hosts. Explicit `UNZIPPY_WHOLE_CAP` overrides disable scaling.
+pub fn effective_whole_buffer_cap(
+    configured_cap: usize,
+    auto_scale: bool,
+    workers: usize,
+) -> usize {
+    if !auto_scale {
+        return configured_cap;
+    }
+    let scale_cap = match workers {
+        0..=2 => DEFAULT_WHOLE_BUFFER_CAP,
+        3..=4 => 8 * 1024 * 1024,
+        5..=8 => 4 * 1024 * 1024,
+        _ => 1024 * 1024,
+    };
+    configured_cap.min(scale_cap)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodePathUsed {
     WholeBuffer,
@@ -416,7 +440,10 @@ impl SharedBudgetPool {
             return None;
         }
 
-        // First try to reuse an idle pair already large enough.
+        // First try to reuse an idle pair already large enough for both buffers.
+        // Otherwise pop the largest idle pair so we reuse whichever side already fits
+        // instead of leaking fragmented pairs into `idle` as sizes vary (Wave 1C).
+        let reused: Option<(Vec<u8>, Vec<u8>)>;
         {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(idx) = idle
@@ -430,53 +457,108 @@ impl SharedBudgetPool {
                     out,
                 });
             }
+            reused = if !idle.is_empty() {
+                let best_idx = idle
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, (c, o))| c.capacity() + o.capacity())
+                    .map(|(i, _)| i)
+                    .unwrap();
+                idle.remove(best_idx)
+            } else {
+                None
+            };
         }
 
-        // Try reserving fresh capacity directly.
-        if !self.try_reserve_capacity(total_need) {
-            // Evict idle pairs to free retained capacity, then retry.
-            let mut evicted = 0usize;
-            let mut to_drop = Vec::new();
-            {
-                let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                while self
-                    .retained
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(evicted)
-                    .saturating_add(total_need)
-                    > self.cap
-                {
-                    let Some((c, o)) = idle.pop_front() else {
-                        break;
-                    };
-                    evicted += c.capacity() + o.capacity();
-                    to_drop.push((c, o));
-                }
+        let (mut comp, mut out) = reused.unwrap_or_else(|| (Vec::new(), Vec::new()));
+
+        // Drop whichever side(s) cannot hold the requested size so retained accounting
+        // stays strictly <= cap before allocating replacements.
+        if comp.capacity() < comp_need {
+            let old = comp.capacity();
+            comp = Vec::new();
+            if old > 0 {
+                self.retained.fetch_sub(old, Ordering::AcqRel);
             }
-            drop(to_drop);
-            if evicted > 0 {
-                self.retained.fetch_sub(evicted, Ordering::AcqRel);
-            }
-            if !self.try_reserve_capacity(total_need) {
-                return None;
+        }
+        if out.capacity() < out_need {
+            let old = out.capacity();
+            out = Vec::new();
+            if old > 0 {
+                self.retained.fetch_sub(old, Ordering::AcqRel);
             }
         }
 
-        let mut comp = Vec::new();
-        let mut out = Vec::new();
-        if comp.try_reserve_exact(comp_need).is_err() || out.try_reserve_exact(out_need).is_err() {
-            self.retained.fetch_sub(total_need, Ordering::AcqRel);
+        // If a kept oversized side would push total above `self.cap`, drop it too so
+        // an entry whose `total_need <= self.cap` is never spuriously denied.
+        let mut missing_c = if comp.capacity() < comp_need { comp_need } else { 0 };
+        let mut missing_o = if out.capacity() < out_need { out_need } else { 0 };
+        let mut kept_cap = comp.capacity() + out.capacity();
+        if kept_cap.saturating_add(missing_c + missing_o) > self.cap {
+            if kept_cap > 0 {
+                comp = Vec::new();
+                out = Vec::new();
+                self.retained.fetch_sub(kept_cap, Ordering::AcqRel);
+                kept_cap = 0;
+            }
+            missing_c = comp_need;
+            missing_o = out_need;
+        }
+
+        let mut missing_total = missing_c + missing_o;
+        let mut reserved = if missing_total == 0 {
+            true
+        } else {
+            self.try_reserve_capacity(missing_total)
+        };
+        if !reserved {
+            self.evict_idle_for(missing_total);
+            reserved = self.try_reserve_capacity(missing_total);
+        }
+        // Under contention, if we are holding an oversized kept buffer that exceeds what
+        // this entry needs, release it and retry with exact `total_need`.
+        if !reserved && kept_cap > 0 {
+            let exact_kept_need =
+                (if missing_c == 0 { comp_need } else { 0 }) + (if missing_o == 0 { out_need } else { 0 });
+            if kept_cap > exact_kept_need {
+                comp = Vec::new();
+                out = Vec::new();
+                self.retained.fetch_sub(kept_cap, Ordering::AcqRel);
+                kept_cap = 0;
+                missing_c = comp_need;
+                missing_o = out_need;
+                missing_total = total_need;
+                self.evict_idle_for(missing_total);
+                reserved = self.try_reserve_capacity(missing_total);
+            }
+        }
+        if !reserved {
+            if kept_cap > 0 {
+                drop((comp, out));
+                self.retained.fetch_sub(kept_cap, Ordering::AcqRel);
+            }
             return None;
         }
-        // Account for any allocator rounding above requested capacity.
-        let actual_cap = comp.capacity() + out.capacity();
-        if actual_cap > total_need {
-            let extra = actual_cap - total_need;
+
+        let alloc_c_ok = missing_c == 0 || comp.try_reserve_exact(comp_need).is_ok();
+        let alloc_o_ok = alloc_c_ok && (missing_o == 0 || out.try_reserve_exact(out_need).is_ok());
+        if !alloc_o_ok {
+            drop((comp, out));
+            self.retained
+                .fetch_sub(kept_cap + missing_total, Ordering::AcqRel);
+            return None;
+        }
+
+        // Account for any allocator rounding on newly allocated buffers.
+        let actual_new = (if missing_c > 0 { comp.capacity() } else { 0 })
+            + (if missing_o > 0 { out.capacity() } else { 0 });
+        if actual_new > missing_total {
+            let extra = actual_new - missing_total;
             self.retained.fetch_add(extra, Ordering::AcqRel);
             self.record_peak(self.retained.load(Ordering::Relaxed));
-        } else if actual_cap < total_need {
+        } else if actual_new < missing_total {
             self.retained
-                .fetch_sub(total_need - actual_cap, Ordering::AcqRel);
+                .fetch_sub(missing_total - actual_new, Ordering::AcqRel);
         }
 
         Some(PooledPair {
@@ -1516,4 +1598,57 @@ pub fn stream_zstd_entry_overlapped(
 
     writer_res?;
     dec_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_whole_buffer_cap_scales_by_workers_and_honors_override() {
+        assert_eq!(effective_whole_buffer_cap(DEFAULT_WHOLE_BUFFER_CAP, true, 1), 16 * 1024 * 1024);
+        assert_eq!(effective_whole_buffer_cap(DEFAULT_WHOLE_BUFFER_CAP, true, 2), 16 * 1024 * 1024);
+        assert_eq!(effective_whole_buffer_cap(DEFAULT_WHOLE_BUFFER_CAP, true, 4), 8 * 1024 * 1024);
+        assert_eq!(effective_whole_buffer_cap(DEFAULT_WHOLE_BUFFER_CAP, true, 8), 4 * 1024 * 1024);
+        assert_eq!(effective_whole_buffer_cap(DEFAULT_WHOLE_BUFFER_CAP, true, 16), 1024 * 1024);
+        // Explicit override disables worker scaling.
+        assert_eq!(effective_whole_buffer_cap(DEFAULT_WHOLE_BUFFER_CAP, false, 16), 16 * 1024 * 1024);
+        assert_eq!(effective_whole_buffer_cap(2 * 1024 * 1024, false, 1), 2 * 1024 * 1024);
+        // Smaller configured cap (e.g. 0 or 64 KiB) is never enlarged by auto-scaling.
+        assert_eq!(effective_whole_buffer_cap(0, true, 1), 0);
+        assert_eq!(effective_whole_buffer_cap(64 * 1024, true, 16), 64 * 1024);
+    }
+
+    #[test]
+    fn shared_budget_pool_reuses_and_bounds_fragmented_pairs() {
+        let cap = 10 * 1024 * 1024;
+        let pool = SharedBudgetPool::new(cap);
+
+        // Simulate descending output sizes with slightly increasing compressed sizes:
+        // must reuse the existing `out` buffer instead of leaking multiple pairs into `idle`.
+        for step in 0..8usize {
+            let comp_need = (1024 + step * 128) * 1024;
+            let out_need = (4096 - step * 64) * 1024;
+            let pair = pool.try_acquire(comp_need, out_need).expect("fits cap");
+            assert!(pair.comp.capacity() >= comp_need);
+            assert!(pair.out.capacity() >= out_need);
+            drop(pair);
+        }
+        // Only one pair should ever be retained (<= ~6.5 MiB, never 8x pairs).
+        assert!(
+            pool.peak_retained_bytes() <= 7 * 1024 * 1024,
+            "peak_retained_bytes={} leaked fragmented pairs",
+            pool.peak_retained_bytes()
+        );
+        assert_eq!(pool.retained_bytes(), pool.peak_retained_bytes());
+
+        // An oversized kept buffer must be dropped when a smaller pair needs its budget.
+        let p_big = pool.try_acquire(0, 8 * 1024 * 1024).expect("8M fits 10M");
+        drop(p_big);
+        let p_other = pool
+            .try_acquire(3 * 1024 * 1024, 1024 * 1024)
+            .expect("3M+1M fits 10M after dropping 8M kept out");
+        assert!(pool.retained_bytes() <= cap);
+        drop(p_other);
+    }
 }

@@ -1,0 +1,91 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-30T22:38:34.347935+00:00",
+    "os": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "cpu_count_logical": 16,
+    "tool_versions": {
+      "unzippy-base": "unzippy 0.3.0",
+      "unzippy": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal",
+    "args_a": [
+      "-j",
+      "2"
+    ],
+    "args_b": [
+      "-j",
+      "2"
+    ]
+  },
+  "results": {
+    "real-bins-1m-16m": {
+      "unzippy-base": {
+        "n": 25,
+        "median_s": 0.48718097999994825,
+        "p95_s": 0.6255288549999705,
+        "min_s": 0.46868031199994675,
+        "max_s": 0.6301057210000636,
+        "mad_s": 0.012530041999980313,
+        "rel_sigma": 0.03813170265631631,
+        "noise": 0.009558092587832247,
+        "peak_rss_max": 74493952,
+        "page_faults_med": 17506,
+        "cpu_s_med": 0.954063,
+        "diag": {
+          "files": 198,
+          "dirs_checked": 0,
+          "bytes": 900201277,
+          "elapsed": 0.6627,
+          "throughput": 1295.4,
+          "workers": 2,
+          "whole": 198,
+          "stream": 0,
+          "pool_peak": 70847645,
+          "index_peak": 72552,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "unzippy": {
+        "n": 25,
+        "median_s": 0.4871412090000149,
+        "p95_s": 0.5891896269999961,
+        "min_s": 0.4589772419999463,
+        "max_s": 0.6087929440000153,
+        "mad_s": 0.021651077999990775,
+        "rel_sigma": 0.06589442167842822,
+        "noise": 0.01651709573791482,
+        "peak_rss_max": 50933760,
+        "page_faults_med": 13410,
+        "cpu_s_med": 0.9493269999999999,
+        "diag": {
+          "files": 198,
+          "dirs_checked": 0,
+          "bytes": 900201277,
+          "elapsed": 0.4746,
+          "throughput": 1809.0,
+          "workers": 2,
+          "whole": 198,
+          "stream": 0,
+          "pool_peak": 47232298,
+          "index_peak": 72552,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "delta": 8.163496024281796e-05,
+      "combined_noise": 0.01908328026134442,
+      "gain_threshold": 0.05724984078403326,
+      "regress_threshold": 0.03816656052268884,
+      "verdict": "FLAT",
+      "errors": {}
+    }
+  }
+}

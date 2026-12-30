@@ -1,0 +1,97 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-30T22:43:26.340452+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7",
+    "cpu_count_logical": 16,
+    "windows_info": [
+      "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+      "33190932480",
+      "DefenderRT=True OnAccess=True",
+      "Excl=N/A: Must be an administrator to view exclusions"
+    ],
+    "tool_versions": {
+      "unzippy-base": "unzippy 0.3.0",
+      "unzippy": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal",
+    "args_a": [
+      "-j",
+      "2"
+    ],
+    "args_b": [
+      "-j",
+      "2"
+    ]
+  },
+  "results": {
+    "real-bins-1m-16m": {
+      "unzippy-base": {
+        "n": 6,
+        "median_s": 0.543902050005272,
+        "p95_s": 0.7251021999400109,
+        "min_s": 0.524263700004667,
+        "max_s": 0.7251021999400109,
+        "mad_s": 0.006204349978361279,
+        "rel_sigma": 0.01691217982691786,
+        "noise": 0.008653245044003588,
+        "peak_rss_max": 76627968,
+        "page_faults_med": 18912.0,
+        "cpu_s_med": 1.0546875,
+        "diag": {
+          "files": 198,
+          "dirs_checked": 0,
+          "bytes": 900201277,
+          "elapsed": 0.5125,
+          "throughput": 1675.2,
+          "workers": 2,
+          "whole": 198,
+          "stream": 0,
+          "pool_peak": 70837768,
+          "index_peak": 69384,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "unzippy": {
+        "n": 6,
+        "median_s": 0.5225084500270896,
+        "p95_s": 0.5526687001110986,
+        "min_s": 0.516072699916549,
+        "max_s": 0.5526687001110986,
+        "mad_s": 0.0035202999715693295,
+        "rel_sigma": 0.009988731737406538,
+        "noise": 0.005110810332386744,
+        "peak_rss_max": 53022720,
+        "page_faults_med": 14813.5,
+        "cpu_s_med": 1.0234375,
+        "diag": {
+          "files": 198,
+          "dirs_checked": 0,
+          "bytes": 900201277,
+          "elapsed": 0.5363,
+          "throughput": 1600.9,
+          "workers": 2,
+          "whole": 198,
+          "stream": 0,
+          "pool_peak": 47226018,
+          "index_peak": 69384,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "delta": 0.039333552756374235,
+      "combined_noise": 0.010049827463454472,
+      "gain_threshold": 0.05,
+      "regress_threshold": 0.020099654926908943,
+      "verdict": "FLAT",
+      "errors": {}
+    }
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-30T22:36:41.236654+00:00",
+    "os": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "cpu_count_logical": 16,
+    "tool_versions": {
+      "unzippy-base-t-j1": "unzippy 0.3.0",
+      "unzippy-t-j1": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal"
+  },
+  "results": {
+    "real-bins-1m-16m": {
+      "unzippy-base-t-j1": {
+        "n": 5,
+        "median_s": 0.7270880750000401,
+        "p95_s": 0.7371701049999615,
+        "min_s": 0.7219969270000206,
+        "max_s": 0.7371701049999615,
+        "mad_s": 0.001648365999926682,
+        "rel_sigma": 0.0033611711091413015,
+        "noise": 0.0018839122036875505,
+        "peak_rss_max": 50704384,
+        "page_faults_med": 11685,
+        "cpu_s_med": 0.7241219999999999,
+        "diag": {
+          "files": 198,
+          "dirs_checked": 0,
+          "bytes": 900201277,
+          "elapsed": 0.7288,
+          "throughput": 1178.0,
+          "workers": 1,
+          "whole": 198,
+          "stream": 0,
+          "pool_peak": 47232777,
+          "index_peak": 72552,
+          "dos_time_os": 0,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "unzippy-t-j1": {
+        "n": 5,
+        "median_s": 0.714360709999994,
+        "p95_s": 0.7241789230000109,
+        "min_s": 0.7103423429999793,
+        "max_s": 0.7241789230000109,
+        "mad_s": 0.003918463000047723,
+        "rel_sigma": 0.008132464681422362,
+        "noise": 0.004558187894011646,
+        "peak_rss_max": 27078656,
+        "page_faults_med": 7590,
+        "cpu_s_med": 0.7141449999999999,
+        "diag": {
+          "files": 198,
+          "dirs_checked": 0,
+          "bytes": 900201277,
+          "elapsed": 0.7162,
+          "throughput": 1198.7,
+          "workers": 1,
+          "whole": 198,
+          "stream": 0,
+          "pool_peak": 23617430,
+          "index_peak": 72552,
+          "dos_time_os": 0,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "delta": 0.017504571230996215,
+      "combined_noise": 0.004932159980000366,
+      "gain_threshold": 0.05,
+      "regress_threshold": 0.02,
+      "verdict": "FLAT",
+      "errors": {}
+    }
+  }
+}
