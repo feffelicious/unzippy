@@ -20,7 +20,6 @@ const MAX_CHUNK_COMP_BYTES: u64 = 8 * 1024 * 1024;
 const TARGET_CHUNK_UNCOMP_BYTES: u64 = 4 * 1024 * 1024;
 const SCAN_FAST_BYTES: usize = 192 * 1024;
 const SCAN_WINDOW_BYTES: u64 = 384 * 1024;
-const PROBE_MAX_SYMBOLS: usize = 128 * 1024;
 const MAX_CHUNK_OUT_CAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WAVE_RECOVERIES: usize = 32;
 const MARKER_BIT: u16 = 0x8000;
@@ -310,26 +309,19 @@ impl<'a> FastBitReader<'a> {
     }
 }
 
-const PRIMARY_BITS: u32 = 10;
-const PRIMARY_SIZE: usize = 1 << PRIMARY_BITS;
-
-/// Canonical RFC 1951 Huffman table with 10-bit L1-hot primary lookup (2 KiB) and slow path.
-struct HuffTable {
-    primary: [u16; PRIMARY_SIZE], // low 4 bits = len (0 if >10 or invalid), high 12 bits = symbol
-    max_bits: u8,
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-    first_code: [u32; 16],
-    first_sym: [usize; 16],
+/// Zero-allocation 7-bit lookup table for RFC 1951 code-length alphabets (128 bytes on stack).
+/// Entry format: `(symbol << 3) | len` (`0` = invalid).
+struct ClTable {
+    lut: [u8; 128],
 }
 
-impl HuffTable {
-    fn build(lengths: &[u8], allow_single_code: bool, allow_empty: bool) -> Option<Self> {
-        let mut counts = [0u16; 16];
+impl ClTable {
+    fn build(lengths: &[u8]) -> Option<Self> {
+        let mut counts = [0u16; 8];
         let mut max_bits = 0u8;
         let mut total_syms = 0usize;
         for &l in lengths {
-            if l > 15 {
+            if l > 7 {
                 return None;
             }
             if l > 0 {
@@ -341,19 +333,8 @@ impl HuffTable {
             }
         }
         if total_syms == 0 {
-            if !allow_empty {
-                return None;
-            }
-            return Some(Self {
-                primary: [0u16; PRIMARY_SIZE],
-                max_bits: 0,
-                counts,
-                symbols: Vec::new(),
-                first_code: [0u32; 16],
-                first_sym: [0usize; 16],
-            });
+            return None;
         }
-
         let mut left: i32 = 1;
         for &c in counts.iter().skip(1) {
             left <<= 1;
@@ -362,110 +343,84 @@ impl HuffTable {
                 return None;
             }
         }
-        if left > 0 && !(allow_single_code && total_syms == 1 && max_bits == 1) {
+        if left > 0 && !(total_syms == 1 && max_bits == 1) {
             return None;
         }
 
-        let mut offsets = [0usize; 16];
-        let mut next_code = [0u32; 16];
-        let mut first_code = [0u32; 16];
-        let mut first_sym = [0usize; 16];
+        let mut next_code = [0u32; 8];
         let mut code = 0u32;
-        let mut sym_off = 0usize;
-        for bits in 1..=15usize {
+        for bits in 1..=7usize {
             code = (code + counts[bits - 1] as u32) << 1;
             next_code[bits] = code;
-            first_code[bits] = code;
-            first_sym[bits] = sym_off;
-            offsets[bits] = sym_off;
-            sym_off += counts[bits] as usize;
         }
 
-        let mut symbols = vec![0u16; total_syms];
-        let mut primary = [0u16; PRIMARY_SIZE];
+        let mut lut = [0u8; 128];
         for (sym, &len) in lengths.iter().enumerate() {
             if len == 0 {
                 continue;
             }
             let l = len as usize;
-            let idx = offsets[l];
-            offsets[l] += 1;
-            symbols[idx] = sym as u16;
             let c = next_code[l];
             next_code[l] += 1;
-            if l <= PRIMARY_BITS as usize {
-                let rev = (c as u16).reverse_bits() >> (16 - l);
-                let step = 1usize << l;
-                let entry = ((sym as u16) << 4) | (len as u16);
-                let mut k = rev as usize;
-                while k < PRIMARY_SIZE {
-                    primary[k] = entry;
-                    k += step;
-                }
+            let rev = (c as u8).reverse_bits() >> (8 - l);
+            let step = 1usize << l;
+            let entry = ((sym as u8) << 3) | len;
+            let mut k = rev as usize;
+            while k < 128 {
+                lut[k] = entry;
+                k += step;
             }
         }
-
-        Some(Self {
-            primary,
-            max_bits,
-            counts,
-            symbols,
-            first_code,
-            first_sym,
-        })
+        Some(Self { lut })
     }
 
     #[inline(always)]
-    fn decode(&self, br: &mut FastBitReader<'_>) -> Option<u16> {
-        if br.bits_in_buf < 15 {
+    fn decode(&self, br: &mut FastBitReader<'_>) -> Option<u8> {
+        if br.bits_in_buf < 7 {
             br.refill();
         }
-        let peek = (br.bitbuf & ((PRIMARY_SIZE - 1) as u64)) as usize;
-        let entry = self.primary[peek];
-        let len = (entry & 0xF) as u32;
-        if len > 0 {
-            if br.bits_left() < len as usize {
-                return None;
-            }
-            br.drop_bits(len);
-            return Some(entry >> 4);
-        }
-        self.decode_slow(br)
-    }
-
-    #[cold]
-    fn decode_slow(&self, br: &mut FastBitReader<'_>) -> Option<u16> {
-        if self.max_bits == 0 {
+        let entry = self.lut[(br.bitbuf & 0x7F) as usize];
+        let len = (entry & 7) as u32;
+        if len == 0 || br.bits_left() < len as usize {
             return None;
         }
-        let mut code = 0u32;
-        for bits in 1..=(self.max_bits as usize) {
-            let bit = br.read_bits(1)?;
-            code = (code << 1) | bit;
-            let cnt = self.counts[bits] as u32;
-            if cnt > 0 && code >= self.first_code[bits] && code - self.first_code[bits] < cnt {
-                let idx = self.first_sym[bits] + (code - self.first_code[bits]) as usize;
-                return Some(self.symbols[idx]);
-            }
-        }
-        None
+        br.drop_bits(len);
+        Some(entry >> 3)
     }
 }
 
-fn fixed_tables() -> (HuffTable, HuffTable) {
-    let mut ll = [0u8; 288];
-    ll[0..=143].fill(8);
-    ll[144..=255].fill(9);
-    ll[256..=279].fill(7);
-    ll[280..=287].fill(8);
-    let d = [5u8; 32];
-    (
-        HuffTable::build(&ll, false, false).expect("valid fixed ll"),
-        HuffTable::build(&d, false, false).expect("valid fixed dist"),
-    )
+#[inline]
+fn is_valid_huffman_lengths(lengths: &[u8], allow_single_code: bool, allow_empty: bool) -> bool {
+    let mut counts = [0u16; 16];
+    let mut max_bits = 0u8;
+    let mut total_syms = 0usize;
+    for &l in lengths {
+        if l > 15 {
+            return false;
+        }
+        if l > 0 {
+            counts[l as usize] += 1;
+            if l > max_bits {
+                max_bits = l;
+            }
+            total_syms += 1;
+        }
+    }
+    if total_syms == 0 {
+        return allow_empty;
+    }
+    let mut left: i32 = 1;
+    for &c in counts.iter().skip(1) {
+        left <<= 1;
+        left -= c as i32;
+        if left < 0 {
+            return false;
+        }
+    }
+    left == 0 || (allow_single_code && total_syms == 1 && max_bits == 1)
 }
 
-fn parse_dynamic_tables(br: &mut FastBitReader<'_>) -> Option<(HuffTable, HuffTable)> {
+fn parse_dynamic_lengths(br: &mut FastBitReader<'_>) -> Option<([u8; 316], usize, usize)> {
     let hlit = br.read_bits(5)? as usize + 257;
     let hdist = br.read_bits(5)? as usize + 1;
     let hclen = br.read_bits(4)? as usize + 4;
@@ -476,15 +431,15 @@ fn parse_dynamic_tables(br: &mut FastBitReader<'_>) -> Option<(HuffTable, HuffTa
     for &idx in CL_ORDER.iter().take(hclen) {
         cl_lens[idx] = br.read_bits(3)? as u8;
     }
-    let cl_table = HuffTable::build(&cl_lens, true, false)?;
+    let cl_table = ClTable::build(&cl_lens)?;
     let total = hlit + hdist;
-    let mut lens = [0u8; 286 + 30];
+    let mut lens = [0u8; 316];
     let mut i = 0usize;
     while i < total {
         let sym = cl_table.decode(br)?;
         match sym {
             0..=15 => {
-                lens[i] = sym as u8;
+                lens[i] = sym;
                 i += 1;
             }
             16 => {
@@ -521,9 +476,12 @@ fn parse_dynamic_tables(br: &mut FastBitReader<'_>) -> Option<(HuffTable, HuffTa
     if lens[256] == 0 {
         return None;
     }
-    let ll = HuffTable::build(&lens[..hlit], true, false)?;
-    let dist = HuffTable::build(&lens[hlit..total], true, true)?;
-    Some((ll, dist))
+    if !is_valid_huffman_lengths(&lens[..hlit], true, false)
+        || !is_valid_huffman_lengths(&lens[hlit..total], true, true)
+    {
+        return None;
+    }
+    Some((lens, hlit, total))
 }
 
 const FAST_LL_BITS: u32 = 10;
@@ -540,7 +498,7 @@ struct FastLLTable {
     primary: [u32; FAST_LL_SIZE],
     max_bits: u8,
     counts: [u16; 16],
-    symbols: Vec<u16>,
+    symbols: [u16; 288],
     first_code: [u32; 16],
     first_sym: [usize; 16],
 }
@@ -592,7 +550,7 @@ impl FastLLTable {
             sym_off += counts[bits] as usize;
         }
 
-        let mut symbols = vec![0u16; total_syms];
+        let mut symbols = [0u16; 288];
         let mut primary = [0u32; FAST_LL_SIZE];
         for (sym, &len) in lengths.iter().enumerate() {
             if len == 0 {
@@ -714,7 +672,7 @@ struct FastDistTable {
     primary: [u32; FAST_DIST_SIZE],
     max_bits: u8,
     counts: [u16; 16],
-    symbols: Vec<u16>,
+    symbols: [u16; 32],
     first_code: [u32; 16],
     first_sym: [usize; 16],
 }
@@ -744,7 +702,7 @@ impl FastDistTable {
                 primary: [0u32; FAST_DIST_SIZE],
                 max_bits: 0,
                 counts,
-                symbols: Vec::new(),
+                symbols: [0u16; 32],
                 first_code: [0u32; 16],
                 first_sym: [0usize; 16],
             });
@@ -776,7 +734,7 @@ impl FastDistTable {
             sym_off += counts[bits] as usize;
         }
 
-        let mut symbols = vec![0u16; total_syms];
+        let mut symbols = [0u16; 32];
         let mut primary = [0u32; FAST_DIST_SIZE];
         for (sym, &len) in lengths.iter().enumerate() {
             if len == 0 {
@@ -864,61 +822,7 @@ fn fixed_fast_tables() -> (FastLLTable, FastDistTable) {
 }
 
 fn parse_dynamic_fast_tables(br: &mut FastBitReader<'_>) -> Option<(FastLLTable, FastDistTable)> {
-    let hlit = br.read_bits(5)? as usize + 257;
-    let hdist = br.read_bits(5)? as usize + 1;
-    let hclen = br.read_bits(4)? as usize + 4;
-    if hlit > 286 || hdist > 30 {
-        return None;
-    }
-    let mut cl_lens = [0u8; 19];
-    for &idx in CL_ORDER.iter().take(hclen) {
-        cl_lens[idx] = br.read_bits(3)? as u8;
-    }
-    let cl_table = HuffTable::build(&cl_lens, true, false)?;
-    let total = hlit + hdist;
-    let mut lens = [0u8; 286 + 30];
-    let mut i = 0usize;
-    while i < total {
-        let sym = cl_table.decode(br)?;
-        match sym {
-            0..=15 => {
-                lens[i] = sym as u8;
-                i += 1;
-            }
-            16 => {
-                if i == 0 {
-                    return None;
-                }
-                let rep = br.read_bits(2)? as usize + 3;
-                if i + rep > total {
-                    return None;
-                }
-                let prev = lens[i - 1];
-                lens[i..i + rep].fill(prev);
-                i += rep;
-            }
-            17 => {
-                let rep = br.read_bits(3)? as usize + 3;
-                if i + rep > total {
-                    return None;
-                }
-                lens[i..i + rep].fill(0);
-                i += rep;
-            }
-            18 => {
-                let rep = br.read_bits(7)? as usize + 11;
-                if i + rep > total {
-                    return None;
-                }
-                lens[i..i + rep].fill(0);
-                i += rep;
-            }
-            _ => return None,
-        }
-    }
-    if lens[256] == 0 {
-        return None;
-    }
+    let (lens, hlit, total) = parse_dynamic_lengths(br)?;
     let ll = FastLLTable::build(&lens[..hlit], true)?;
     let dist = FastDistTable::build(&lens[hlit..total], true, true)?;
     Some((ll, dist))
@@ -1318,175 +1222,6 @@ enum MarkerStep {
     Failed,
 }
 
-/// High-speed bulk-copy marker decoder. Avoids per-byte branch checks for local matches
-/// (`extend_from_within` for non-overlapping copies) and removes per-byte `unresolved_tail_pos`
-/// tracking, checking for a marker-free trailing 32 KiB window only at block boundaries.
-#[allow(clippy::too_many_arguments)]
-fn decode_chunk_markers(
-    data: &[u8],
-    start_bit: usize,
-    stop_bit: usize,
-    is_last_chunk: bool,
-    max_symbols: usize,
-    check_early_handoff: bool,
-    prefix: &mut Vec<u16>,
-    max_win_dist: &mut u16,
-    fixed: &(HuffTable, HuffTable),
-) -> MarkerStep {
-    *max_win_dist = 0;
-    let mut br = FastBitReader::new(data, start_bit, stop_bit);
-
-    loop {
-        let bp = br.bit_pos();
-        if !is_last_chunk && bp == stop_bit {
-            return MarkerStep::ReachedEnd {
-                saw_bfinal: false,
-                end_bit: bp,
-            };
-        }
-        if !is_last_chunk && bp > stop_bit {
-            return MarkerStep::Failed;
-        }
-        let Some(bfinal) = br.read_bits(1) else {
-            return MarkerStep::Failed;
-        };
-        let Some(btype) = br.read_bits(2) else {
-            return MarkerStep::Failed;
-        };
-        match btype {
-            0 => {
-                if br.align_to_byte().is_none() {
-                    return MarkerStep::Failed;
-                }
-                let (Some(len), Some(nlen)) = (br.read_u16_aligned(), br.read_u16_aligned()) else {
-                    return MarkerStep::Failed;
-                };
-                if (len ^ nlen) != 0xFFFF {
-                    return MarkerStep::Failed;
-                }
-                let Some(bytes) = br.read_bytes_aligned(len as usize) else {
-                    return MarkerStep::Failed;
-                };
-                if prefix.len() + bytes.len() > max_symbols {
-                    return MarkerStep::Failed;
-                }
-                prefix.reserve(bytes.len());
-                for &b in bytes {
-                    prefix.push(b as u16);
-                }
-            }
-            1 | 2 => {
-                let dyn_pair;
-                let (ll, dist) = if btype == 1 {
-                    (&fixed.0, &fixed.1)
-                } else {
-                    let Some(pair) = parse_dynamic_tables(&mut br) else {
-                        return MarkerStep::Failed;
-                    };
-                    dyn_pair = pair;
-                    (&dyn_pair.0, &dyn_pair.1)
-                };
-                loop {
-                    let Some(sym) = ll.decode(&mut br) else {
-                        return MarkerStep::Failed;
-                    };
-                    if sym < 256 {
-                        if prefix.len() >= max_symbols {
-                            return MarkerStep::Failed;
-                        }
-                        prefix.push(sym);
-                    } else if sym == 256 {
-                        break;
-                    } else if sym <= 285 {
-                        let li = (sym - 257) as usize;
-                        let Some(eb) = br.read_bits(LEN_EXTRA[li] as u32) else {
-                            return MarkerStep::Failed;
-                        };
-                        let length = LEN_BASE[li] as usize + eb as usize;
-                        let Some(dsym) = dist.decode(&mut br) else {
-                            return MarkerStep::Failed;
-                        };
-                        if dsym >= 30 {
-                            return MarkerStep::Failed;
-                        }
-                        let di = dsym as usize;
-                        let Some(deb) = br.read_bits(DIST_EXTRA[di] as u32) else {
-                            return MarkerStep::Failed;
-                        };
-                        let distance = DIST_BASE[di] as usize + deb as usize;
-                        if distance == 0 || distance > WINDOW_SIZE {
-                            return MarkerStep::Failed;
-                        }
-                        let cur_len = prefix.len();
-                        if cur_len + length > max_symbols {
-                            return MarkerStep::Failed;
-                        }
-                        if distance <= cur_len {
-                            let src_start = cur_len - distance;
-                            if distance >= length {
-                                prefix.extend_from_within(src_start..src_start + length);
-                            } else {
-                                prefix.reserve(length);
-                                for i in 0..length {
-                                    let v = prefix[src_start + i];
-                                    prefix.push(v);
-                                }
-                            }
-                        } else {
-                            prefix.reserve(length);
-                            let unresolved = (distance - cur_len).min(length);
-                            *max_win_dist = (*max_win_dist).max((distance - cur_len) as u16);
-                            for j in 0..unresolved {
-                                let win_dist = distance - cur_len - j;
-                                prefix.push(MARKER_BIT | ((win_dist - 1) as u16));
-                            }
-                            let rem = length - unresolved;
-                            if rem > 0 {
-                                // Remaining bytes refer back into prefix starting at index 0.
-                                for i in 0..rem {
-                                    let v = prefix[i];
-                                    prefix.push(v);
-                                }
-                            }
-                        }
-                    } else {
-                        return MarkerStep::Failed;
-                    }
-                }
-            }
-            _ => return MarkerStep::Failed,
-        }
-
-        if bfinal != 0 {
-            if is_last_chunk {
-                return MarkerStep::ReachedEnd {
-                    saw_bfinal: true,
-                    end_bit: br.bit_pos(),
-                };
-            }
-            return MarkerStep::Failed;
-        }
-
-        // Autovectorized scan at block boundary: hand off to SIMD `zlib_rs::Inflate` if clean.
-        if check_early_handoff
-            && prefix.len() >= WINDOW_SIZE
-            && br.bits_left() >= EARLY_HANDOFF_MIN_COMP_BITS
-        {
-            let tail = &prefix[prefix.len() - WINDOW_SIZE..];
-            if tail.iter().all(|&v| v < MARKER_BIT) {
-                let mut dict = Box::new([0u8; WINDOW_SIZE]);
-                for (dst, &src) in dict.iter_mut().zip(tail) {
-                    *dst = src as u8;
-                }
-                return MarkerStep::Cleared {
-                    handoff_bit: br.bit_pos(),
-                    dict,
-                };
-            }
-        }
-    }
-}
-
 /// M2.2: Detect chunks whose leading valid `BTYPE=00` Stored-block run emits `>= 32 KiB`
 /// (or comprises the entire chunk), making the chunk provably independent of prior history.
 fn is_stored_start_independent(
@@ -1539,21 +1274,37 @@ fn is_stored_start_independent(
     }
 }
 
-/// Fast two-pass candidate block-boundary scan:
-/// 1. Byte-aligned `BTYPE=00` Stored-block scan returning the exact byte-aligned start bit
-///    of the *following* block (eliminates Stored-block bit-offset ambiguity).
-/// 2. Bit-level `BFINAL=0, BTYPE=10` Dynamic Huffman scan (if Pass 1 finds nothing).
-fn find_candidate_block_start(
+/// M4.1: Lightweight stream classification from at most two 192 KiB Stored-block probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamProfile {
+    StoredDominated,
+    DynamicOnly,
+}
+
+impl StreamProfile {
+    #[inline]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::StoredDominated => "stored",
+            Self::DynamicOnly => "dynamic",
+        }
+    }
+
+    #[inline]
+    fn skip_stored_pass(self) -> bool {
+        matches!(self, Self::DynamicOnly)
+    }
+}
+
+/// Pass 1: Byte-aligned Stored blocks (`LEN >= 1024`, `LEN ^ NLEN == 0xFFFF`).
+/// Returns `next_bit = (b + 4 + len) * 8`, which is exact and byte-aligned.
+fn scan_stored_block_start(
     window: &[u8],
     scan_end_bit: usize,
     total_window_bits: usize,
-    fixed: &(HuffTable, HuffTable),
+    fixed_fast: &(FastLLTable, FastDistTable),
 ) -> Option<usize> {
-    let mut probe = Vec::with_capacity(PROBE_MAX_SYMBOLS.min(WINDOW_SIZE + 512));
     let scan_end_byte = (scan_end_bit / 8).min(window.len().saturating_sub(4));
-
-    // Pass 1: Byte-aligned Stored blocks (`LEN >= 1024`, `LEN ^ NLEN == 0xFFFF`).
-    // Returns `next_bit = (b + 4 + len) * 8`, which is 100% exact and byte-aligned.
     for b in 1..scan_end_byte {
         let len = u16::from_le_bytes([window[b], window[b + 1]]);
         if len < 1024 {
@@ -1578,24 +1329,297 @@ fn find_candidate_block_start(
         if next_bit + 16 >= total_window_bits {
             continue;
         }
-        probe.clear();
-        let mut _max_wd = 0u16;
-        let step = decode_chunk_markers(
-            window,
-            next_bit,
-            total_window_bits,
-            false,
-            PROBE_MAX_SYMBOLS,
-            true,
-            &mut probe,
-            &mut _max_wd,
-            fixed,
-        );
-        if matches!(step, MarkerStep::Cleared { .. })
-            || verify_block_chain(window, next_bit, total_window_bits, fixed)
-        {
+        if verify_block_chain_fast(window, next_bit, total_window_bits, None, fixed_fast) {
             return Some(next_bit);
         }
+    }
+    None
+}
+
+/// Single-pass O(1)-memory Huffman block validator using packed `u32` tables.
+/// Returns `(tokens, out_bytes)` on EOB (`256`) if `tokens > 0`.
+fn decode_huff_block_verify(
+    br: &mut FastBitReader<'_>,
+    ll: &FastLLTable,
+    dist: &FastDistTable,
+    safe_end_byte: usize,
+    clean_bytes: &mut usize,
+) -> Option<(usize, usize)> {
+    let mut tokens = 0usize;
+    let mut out_bytes = 0usize;
+    loop {
+        if br.bits_in_buf < 48 && br.byte_pos + 8 <= safe_end_byte {
+            br.refill_full();
+        }
+        if br.bits_in_buf >= 48 && br.byte_pos <= safe_end_byte {
+            let entry = ll.primary[(br.bitbuf & ((FAST_LL_SIZE - 1) as u64)) as usize];
+            let len = entry & 0xF;
+            let (length, distance) = if len != 0 {
+                br.drop_bits(len);
+                if (entry as i32) >= 0 {
+                    tokens += 1;
+                    out_bytes += 1;
+                    *clean_bytes = clean_bytes.saturating_add(1);
+                    let entry2 = ll.primary[(br.bitbuf & ((FAST_LL_SIZE - 1) as u64)) as usize];
+                    let len2 = entry2 & 0xF;
+                    if len2 != 0 && (entry2 as i32) >= 0 {
+                        br.drop_bits(len2);
+                        tokens += 1;
+                        out_bytes += 1;
+                        *clean_bytes = clean_bytes.saturating_add(1);
+                    }
+                    if tokens > 1_048_576 {
+                        return None;
+                    }
+                    continue;
+                }
+                if (entry & (1u32 << 30)) != 0 {
+                    return if tokens > 0 {
+                        Some((tokens, out_bytes))
+                    } else {
+                        None
+                    };
+                }
+                let leb = (entry >> 8) & 0xF;
+                let extra = if leb == 0 {
+                    0
+                } else {
+                    let v = (br.bitbuf & ((1u64 << leb) - 1)) as usize;
+                    br.drop_bits(leb);
+                    v
+                };
+                let l = ((entry >> 16) & 0x3FF) as usize + extra;
+                let dentry = dist.primary[(br.bitbuf & ((FAST_DIST_SIZE - 1) as u64)) as usize];
+                let dlen = dentry & 0xF;
+                let d = if dlen != 0 {
+                    br.drop_bits(dlen);
+                    let deb_bits = (dentry >> 8) & 0xF;
+                    let deb = if deb_bits == 0 {
+                        0
+                    } else {
+                        let v = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
+                        br.drop_bits(deb_bits);
+                        v
+                    };
+                    (dentry >> 16) as usize + deb
+                } else {
+                    let dsym = dist.decode_slow_buf(br)?;
+                    if dsym >= 30 {
+                        return None;
+                    }
+                    let di = dsym as usize;
+                    let deb_bits = DIST_EXTRA[di] as u32;
+                    let deb = if deb_bits == 0 {
+                        0
+                    } else {
+                        let v = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
+                        br.drop_bits(deb_bits);
+                        v
+                    };
+                    DIST_BASE[di] as usize + deb
+                };
+                (l, d)
+            } else {
+                let sym = ll.decode_slow_buf(br)?;
+                if sym < 256 {
+                    tokens += 1;
+                    out_bytes += 1;
+                    *clean_bytes = clean_bytes.saturating_add(1);
+                    if tokens > 1_048_576 {
+                        return None;
+                    }
+                    continue;
+                } else if sym == 256 {
+                    return if tokens > 0 {
+                        Some((tokens, out_bytes))
+                    } else {
+                        None
+                    };
+                } else if sym <= 285 {
+                    let li = (sym - 257) as usize;
+                    let leb = LEN_EXTRA[li] as u32;
+                    let eb = if leb == 0 {
+                        0
+                    } else {
+                        let v = (br.bitbuf & ((1u64 << leb) - 1)) as usize;
+                        br.drop_bits(leb);
+                        v
+                    };
+                    let l = LEN_BASE[li] as usize + eb;
+                    let dsym = dist.decode_slow_buf(br)?;
+                    if dsym >= 30 {
+                        return None;
+                    }
+                    let di = dsym as usize;
+                    let deb_bits = DIST_EXTRA[di] as u32;
+                    let deb = if deb_bits == 0 {
+                        0
+                    } else {
+                        let v = (br.bitbuf & ((1u64 << deb_bits) - 1)) as usize;
+                        br.drop_bits(deb_bits);
+                        v
+                    };
+                    (l, DIST_BASE[di] as usize + deb)
+                } else {
+                    return None;
+                }
+            };
+            if distance == 0 || distance > WINDOW_SIZE {
+                return None;
+            }
+            if distance <= *clean_bytes {
+                *clean_bytes = clean_bytes.saturating_add(length);
+            } else {
+                *clean_bytes = 0;
+            }
+            tokens += 1;
+            out_bytes += length;
+        } else {
+            let sym = ll.decode_checked(br)?;
+            if sym < 256 {
+                tokens += 1;
+                out_bytes += 1;
+                *clean_bytes = clean_bytes.saturating_add(1);
+            } else if sym == 256 {
+                return if tokens > 0 {
+                    Some((tokens, out_bytes))
+                } else {
+                    None
+                };
+            } else if sym <= 285 {
+                let li = (sym - 257) as usize;
+                let eb = br.read_bits(LEN_EXTRA[li] as u32)?;
+                let length = LEN_BASE[li] as usize + eb as usize;
+                let dsym = dist.decode_checked(br)?;
+                if dsym >= 30 {
+                    return None;
+                }
+                let di = dsym as usize;
+                let deb = br.read_bits(DIST_EXTRA[di] as u32)?;
+                let distance = DIST_BASE[di] as usize + deb as usize;
+                if distance == 0 || distance > WINDOW_SIZE {
+                    return None;
+                }
+                if distance <= *clean_bytes {
+                    *clean_bytes = clean_bytes.saturating_add(length);
+                } else {
+                    *clean_bytes = 0;
+                }
+                tokens += 1;
+                out_bytes += length;
+            } else {
+                return None;
+            }
+        }
+        if tokens > 1_048_576 {
+            return None;
+        }
+    }
+}
+
+/// Confirm a candidate interior block start using packed `u32` tables and O(1) memory.
+/// Accepts when either `clean_bytes >= WINDOW_SIZE` (after >= 1 valid block) OR
+/// `(blocks_ok >= 2 && total_out >= 4096)`.
+fn verify_block_chain_fast(
+    window: &[u8],
+    start_bit: usize,
+    total_window_bits: usize,
+    first_dyn: Option<(&FastLLTable, &FastDistTable, FastBitReader<'_>)>,
+    fixed_fast: &(FastLLTable, FastDistTable),
+) -> bool {
+    let safe_end_byte = total_window_bits.min(window.len().saturating_mul(8)) >> 3;
+    let mut blocks_ok = 0usize;
+    let mut total_out = 0usize;
+    let mut clean_bytes = 0usize;
+
+    let mut br = if let Some((ll, dist, mut dyn_br)) = first_dyn {
+        let Some((_toks, out_bytes)) =
+            decode_huff_block_verify(&mut dyn_br, ll, dist, safe_end_byte, &mut clean_bytes)
+        else {
+            return false;
+        };
+        blocks_ok = 1;
+        total_out = out_bytes;
+        if clean_bytes >= WINDOW_SIZE {
+            return true;
+        }
+        dyn_br
+    } else {
+        FastBitReader::new(window, start_bit, total_window_bits)
+    };
+
+    while blocks_ok < 2 {
+        let Some(bfinal) = br.read_bits(1) else {
+            return false;
+        };
+        if bfinal != 0 {
+            return false;
+        }
+        let Some(btype) = br.read_bits(2) else {
+            return false;
+        };
+        match btype {
+            0 => {
+                if br.align_to_byte().is_none() {
+                    return false;
+                }
+                let (Some(len), Some(nlen)) = (br.read_u16_aligned(), br.read_u16_aligned()) else {
+                    return false;
+                };
+                if len == 0 || (len ^ nlen) != 0xFFFF {
+                    return false;
+                }
+                if br.read_bytes_aligned(len as usize).is_none() {
+                    return false;
+                }
+                clean_bytes = clean_bytes.saturating_add(len as usize);
+                total_out += len as usize;
+            }
+            1 | 2 => {
+                let dyn_pair;
+                let (ll, dist) = if btype == 1 {
+                    (&fixed_fast.0, &fixed_fast.1)
+                } else {
+                    let Some(pair) = parse_dynamic_fast_tables(&mut br) else {
+                        return false;
+                    };
+                    dyn_pair = pair;
+                    (&dyn_pair.0, &dyn_pair.1)
+                };
+                let Some((_toks, out_bytes)) =
+                    decode_huff_block_verify(&mut br, ll, dist, safe_end_byte, &mut clean_bytes)
+                else {
+                    return false;
+                };
+                total_out += out_bytes;
+            }
+            _ => return false,
+        }
+        blocks_ok += 1;
+        if clean_bytes >= WINDOW_SIZE {
+            return true;
+        }
+    }
+    total_out >= 4096
+}
+
+/// Fast two-pass candidate block-boundary scan with zero heap allocation:
+/// 1. Byte-aligned `BTYPE=00` Stored-block scan (skipped first when `skip_stored_pass` is true).
+/// 2. Bit-level `BFINAL=0, BTYPE=10` Dynamic Huffman scan with Kraft pre-filter and single-pass
+///    `FastLLTable`/`FastDistTable` verification (reusing parsed tables for block 1).
+///
+/// When `skip_stored_pass` is true and Pass 2 finds nothing, falls back to Pass 1.
+fn find_candidate_block_start(
+    window: &[u8],
+    scan_end_bit: usize,
+    total_window_bits: usize,
+    fixed_fast: &(FastLLTable, FastDistTable),
+    skip_stored_pass: bool,
+) -> Option<usize> {
+    if !skip_stored_pass
+        && let Some(bit) = scan_stored_block_start(window, scan_end_bit, total_window_bits, fixed_fast)
+    {
+        return Some(bit);
     }
 
     // Pass 2: Dynamic Huffman block starts (`BFINAL=0, BTYPE=10`).
@@ -1621,121 +1645,60 @@ fn find_candidate_block_start(
             continue;
         }
         let mut br = FastBitReader::new(window, bit + 3, total_window_bits);
-        if parse_dynamic_tables(&mut br).is_none() {
+        let Some((lens, hlit, total)) = parse_dynamic_lengths(&mut br) else {
             continue;
-        }
-
-        probe.clear();
-        let mut _max_wd = 0u16;
-        let step = decode_chunk_markers(
+        };
+        let Some(ll) = FastLLTable::build(&lens[..hlit], true) else {
+            continue;
+        };
+        let Some(dist) = FastDistTable::build(&lens[hlit..total], true, true) else {
+            continue;
+        };
+        if verify_block_chain_fast(
             window,
             bit,
             total_window_bits,
-            false,
-            PROBE_MAX_SYMBOLS,
-            true,
-            &mut probe,
-            &mut _max_wd,
-            fixed,
-        );
-        if matches!(step, MarkerStep::Cleared { .. })
-            || verify_block_chain(window, bit, total_window_bits, fixed)
-        {
+            Some((&ll, &dist, br)),
+            fixed_fast,
+        ) {
             return Some(bit);
         }
+    }
+
+    if skip_stored_pass {
+        return scan_stored_block_start(window, scan_end_bit, total_window_bits, fixed_fast);
     }
     None
 }
 
-/// Confirm a candidate interior block start by decoding through at least 2 consecutive
-/// non-final valid blocks with at least 4096 decoded symbols, using O(1) memory.
-fn verify_block_chain(
-    window: &[u8],
-    start_bit: usize,
-    total_window_bits: usize,
-    fixed: &(HuffTable, HuffTable),
-) -> bool {
-    let mut br = FastBitReader::new(window, start_bit, total_window_bits);
-    let mut blocks_ok = 0usize;
-    let mut total_syms = 0usize;
-    while blocks_ok < 2 {
-        let Some(bfinal) = br.read_bits(1) else {
-            return false;
-        };
-        if bfinal != 0 {
-            return false;
-        }
-        let Some(btype) = br.read_bits(2) else {
-            return false;
-        };
-        match btype {
-            0 => {
-                if br.align_to_byte().is_none() {
-                    return false;
-                }
-                let (Some(len), Some(nlen)) = (br.read_u16_aligned(), br.read_u16_aligned()) else {
-                    return false;
-                };
-                if len == 0 || (len ^ nlen) != 0xFFFF {
-                    return false;
-                }
-                if br.read_bytes_aligned(len as usize).is_none() {
-                    return false;
-                }
-                total_syms += len as usize;
-            }
-            1 | 2 => {
-                let dyn_pair;
-                let (ll, dist) = if btype == 1 {
-                    (&fixed.0, &fixed.1)
-                } else {
-                    let Some(pair) = parse_dynamic_tables(&mut br) else {
-                        return false;
-                    };
-                    dyn_pair = pair;
-                    (&dyn_pair.0, &dyn_pair.1)
-                };
-                let mut syms = 0usize;
-                loop {
-                    let Some(sym) = ll.decode(&mut br) else {
-                        return false;
-                    };
-                    if sym < 256 {
-                        syms += 1;
-                    } else if sym == 256 {
-                        break;
-                    } else if sym <= 285 {
-                        let li = (sym - 257) as usize;
-                        if br.read_bits(LEN_EXTRA[li] as u32).is_none() {
-                            return false;
-                        }
-                        let Some(dsym) = dist.decode(&mut br) else {
-                            return false;
-                        };
-                        if dsym >= 30 {
-                            return false;
-                        }
-                        if br.read_bits(DIST_EXTRA[dsym as usize] as u32).is_none() {
-                            return false;
-                        }
-                        syms += 1;
-                    } else {
-                        return false;
-                    }
-                    if syms > 1_048_576 {
-                        return false;
-                    }
-                }
-                if syms == 0 {
-                    return false;
-                }
-                total_syms += syms;
-            }
-            _ => return false,
-        }
-        blocks_ok += 1;
+/// M4.1: Sample up to two 192 KiB windows (`< 1 MiB` total) on large compressible entries
+/// to decide whether to skip Pass 1 Stored scanning during Stage A discovery.
+fn probe_stream_profile(
+    reader: &ArchiveReader,
+    data_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    fixed_fast: &(FastLLTable, FastDistTable),
+) -> StreamProfile {
+    if comp_size < 32 * 1024 * 1024 || uncomp_size.saturating_mul(2) < comp_size.saturating_mul(3) {
+        return StreamProfile::StoredDominated;
     }
-    total_syms >= 4096
+    let mut win = vec![0u8; SCAN_FAST_BYTES];
+    for off in [comp_size / 4, comp_size.saturating_mul(5) / 8] {
+        let avail = (comp_size.saturating_sub(off)).min(SCAN_FAST_BYTES as u64) as usize;
+        if avail < 64 {
+            continue;
+        }
+        if reader
+            .read_exact_at(data_offset + off, &mut win[..avail])
+            .is_ok()
+            && scan_stored_block_start(&win[..avail], (avail / 2) * 8, avail * 8, fixed_fast)
+                .is_some()
+        {
+            return StreamProfile::StoredDominated;
+        }
+    }
+    StreamProfile::DynamicOnly
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2279,6 +2242,7 @@ fn stream_sequential_to_eof(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_target_split(
     reader: &ArchiveReader,
     data_offset: u64,
@@ -2286,7 +2250,8 @@ fn find_target_split(
     start_byte: u64,
     max_scan_bytes: usize,
     win: &mut [u8],
-    fixed: &(HuffTable, HuffTable),
+    fixed_fast: &(FastLLTable, FastDistTable),
+    skip_stored_pass: bool,
 ) -> Option<usize> {
     if start_byte + 16 >= comp_size {
         return None;
@@ -2304,7 +2269,8 @@ fn find_target_split(
         &win[..first_avail],
         first_scan * 8,
         first_avail * 8,
-        fixed,
+        fixed_fast,
+        skip_stored_pass,
     )
         && rel_bit < max_rel_bits
     {
@@ -2318,8 +2284,13 @@ fn find_target_split(
             )
             .ok()?;
         let full_scan = (avail / 2).min(max_scan_bytes);
-        if let Some(rel_bit) =
-            find_candidate_block_start(&win[..avail], full_scan * 8, avail * 8, fixed)
+        if let Some(rel_bit) = find_candidate_block_start(
+            &win[..avail],
+            full_scan * 8,
+            avail * 8,
+            fixed_fast,
+            skip_stored_pass,
+        )
             && rel_bit < max_rel_bits
         {
             return Some((start_byte as usize) * 8 + rel_bit);
@@ -2579,7 +2550,6 @@ where
         .saturating_sub(INPLACE_HEADROOM + INPLACE_TAILROOM)
         .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
 
-    let fixed = fixed_tables();
     let fixed_fast = fixed_fast_tables();
 
     let slots: Vec<Mutex<WaveSlot>> = (0..ring_size)
@@ -2590,6 +2560,14 @@ where
         readers.push(archive.open_worker_handle()?);
     }
     let ordered_reader = archive.open_worker_handle()?;
+    let stream_profile = probe_stream_profile(
+        &ordered_reader,
+        data_offset,
+        comp_size,
+        uncomp_size,
+        &fixed_fast,
+    );
+    let skip_stored_pass = stream_profile.skip_stored_pass();
 
     let sched_state = (
         Mutex::new(Sched {
@@ -2682,7 +2660,6 @@ where
             let slots_ref = &slots;
             let (sched_mu, sched_cv) = &sched_state;
             let targets_ref = &targets;
-            let fixed_ref = &fixed;
             let fixed_fast_ref = &fixed_fast;
             let find_ns_ref = &find_cpu_ns;
             let dec_ns_ref = &decode_cpu_ns;
@@ -2922,7 +2899,8 @@ where
                                 start_byte,
                                 max_scan_bytes,
                                 &mut scan_win,
-                                fixed_ref,
+                                fixed_fast_ref,
+                                skip_stored_pass,
                             );
                             if let Some(t) = t0 {
                                 find_ns_ref.fetch_add(
@@ -3443,7 +3421,8 @@ where
                                     &win,
                                     scan_bytes * 8,
                                     avail * 8,
-                                    &fixed,
+                                    &fixed_fast,
+                                    skip_stored_pass,
                                 ) {
                                     let mid_bit = mid_byte * 8 + rel_bit;
                                     if mid_bit > lo_bit + min_gap_bits
@@ -3746,7 +3725,8 @@ where
         let wall_ms = entry_t0.elapsed().as_secs_f64() * 1000.0;
         eprint!("\r\x1b[K");
         eprintln!(
-            "par_deflate: targets={} splits={} ring={} recoveries={} cascade={} stored_bypass={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
+            "par_deflate: profile={} targets={} splits={} ring={} recoveries={} cascade={} stored_bypass={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
+            stream_profile.as_str(),
             num_targets_total,
             final_splits,
             ring_size,
@@ -3802,7 +3782,7 @@ mod tests {
 
         let dict = [0xABu8; WINDOW_SIZE];
         let total_bits = comp.len() * 8;
-        let real_end_bit = match decode_chunk_markers(
+        let real_end_bit = match decode_chunk_markers_fast(
             &comp,
             0,
             total_bits,
@@ -3811,7 +3791,7 @@ mod tests {
             false,
             &mut Vec::new(),
             &mut 0u16,
-            &fixed_tables(),
+            &fixed_fast_tables(),
         ) {
             MarkerStep::ReachedEnd {
                 saw_bfinal: true,
@@ -4019,7 +3999,7 @@ mod tests {
 
     #[test]
     fn find_candidate_stored_block_returns_exact_byte_aligned_boundary() {
-        let fixed = fixed_tables();
+        let fixed = fixed_fast_tables();
         let stored_payload: Vec<u8> = (0..4096).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
         let tail_payload: Vec<u8> = (0..12_000).map(|i| ((i * 31 + (i >> 4)) & 0xFF) as u8).collect();
         let mut tail_comp = vec![0u8; tail_payload.len() + 256];
@@ -4059,6 +4039,7 @@ mod tests {
                 (expected_next_bit / 8).min(raw_stream.len()) * 8,
                 raw_stream.len() * 8,
                 &fixed,
+                false,
             );
             assert_eq!(
                 got,
@@ -4070,7 +4051,7 @@ mod tests {
 
     #[test]
     fn decode_chunk_markers_tracks_max_win_dist_beyond_tail() {
-        let fixed = fixed_tables();
+        let fixed = fixed_fast_tables();
         // Build a Fixed-Huffman non-final block emitting:
         // 1) a back-reference with length=3, distance=500 (cur_len=0 -> unresolved win_dist=500)
         // 2) >32 KiB of literal bytes so tail_u16 is completely marker-free while prefix[0]
@@ -4119,7 +4100,7 @@ mod tests {
 
         let mut prefix = Vec::new();
         let mut max_win_dist = 0u16;
-        let step = decode_chunk_markers(
+        let step = decode_chunk_markers_fast(
             &comp,
             0,
             stop_bit,
@@ -4468,5 +4449,163 @@ mod tests {
         ));
         // Single byte above exact 64x boundary at 16 MiB cap -> rejected!
         assert!(!high_ratio_fits_granted_cap(128 * 1024, 64 * 128 * 1024 + 1, 16 * mib));
+    }
+
+    #[test]
+    fn cl_table_build_and_decode() {
+        // Multi-symbol canonical lengths: sym 0 -> len 1 (0), sym 1 -> len 2 (10), sym 2 -> len 2 (11).
+        let mut lens = [0u8; 19];
+        lens[0] = 1;
+        lens[1] = 2;
+        lens[2] = 2;
+        let tbl = ClTable::build(&lens).expect("valid cl table");
+        // LSB-first bits: 0 (sym 0), 01 (MSB 10 -> sym 1), 11 (MSB 11 -> sym 2).
+        let data = [0b001_1010_u8, 0x00];
+        let mut br = FastBitReader::new(&data, 0, 16);
+        assert_eq!(tbl.decode(&mut br), Some(0));
+        assert_eq!(tbl.decode(&mut br), Some(1));
+        assert_eq!(tbl.decode(&mut br), Some(2));
+
+        // Single-code table allowed (sym 16 -> len 1).
+        let mut single = [0u8; 19];
+        single[16] = 1;
+        let stbl = ClTable::build(&single).expect("single-code cl table");
+        let z = [0u8; 2];
+        let mut br2 = FastBitReader::new(&z, 0, 16);
+        assert_eq!(stbl.decode(&mut br2), Some(16));
+
+        // Reject empty, >7 bit length, oversubscribed, and incomplete (>1 symbol).
+        assert!(ClTable::build(&[0u8; 19]).is_none());
+        let mut too_long = [0u8; 19];
+        too_long[0] = 8;
+        assert!(ClTable::build(&too_long).is_none());
+        let mut oversub = [0u8; 19];
+        oversub[0] = 1;
+        oversub[1] = 1;
+        oversub[2] = 1;
+        assert!(ClTable::build(&oversub).is_none());
+        let mut incomplete = [0u8; 19];
+        incomplete[0] = 2;
+        incomplete[1] = 2;
+        assert!(ClTable::build(&incomplete).is_none());
+    }
+
+    #[test]
+    fn verify_block_chain_fast_accepts_stored_dynamic_and_rejects_noise() {
+        let fixed = fixed_fast_tables();
+
+        // 1) Two consecutive valid Stored blocks (>= 4096 bytes) -> accepted.
+        let mut stored_stream = Vec::new();
+        for _ in 0..2 {
+            stored_stream.push(0x00); // BFINAL=0, BTYPE=00
+            let len: u16 = 2500;
+            stored_stream.extend_from_slice(&len.to_le_bytes());
+            stored_stream.extend_from_slice(&(!len).to_le_bytes());
+            stored_stream.resize(stored_stream.len() + len as usize, 0x42);
+        }
+        assert!(verify_block_chain_fast(
+            &stored_stream,
+            0,
+            stored_stream.len() * 8,
+            None,
+            &fixed
+        ));
+
+        // 2) Single non-final Dynamic Huffman block emitting >= 32 KiB -> accepted immediately.
+        let payload: Vec<u8> = (0..(WINDOW_SIZE + 8192))
+            .map(|i| ((i * 37 + (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let mut dyn_comp = vec![0u8; payload.len() + 256];
+        let mut c = flate2::Compress::new(flate2::Compression::new(6), false);
+        c.compress(&payload, &mut dyn_comp, flate2::FlushCompress::Sync)
+            .unwrap();
+        dyn_comp.truncate(c.total_out() as usize);
+        let mut br = FastBitReader::new(&dyn_comp, 0, dyn_comp.len() * 8);
+        assert_eq!(br.read_bits(1), Some(0)); // BFINAL=0
+        assert_eq!(br.read_bits(2), Some(2)); // BTYPE=10 (Dynamic)
+        let (ll, dist) = parse_dynamic_fast_tables(&mut br).expect("valid dynamic block");
+        assert!(verify_block_chain_fast(
+            &dyn_comp,
+            0,
+            dyn_comp.len() * 8,
+            Some((&ll, &dist, br)),
+            &fixed
+        ));
+
+        // 3) Pseudo-random noise -> rejected.
+        let noise: Vec<u8> = (0..4096)
+            .map(|i| ((i * 1103515245usize + 12345) >> 16) as u8)
+            .collect();
+        assert!(!verify_block_chain_fast(
+            &noise,
+            0,
+            noise.len() * 8,
+            None,
+            &fixed
+        ));
+    }
+
+    #[test]
+    fn probe_stream_profile_classifies_dynamic_vs_stored() {
+        let fixed = fixed_fast_tables();
+        let tmp_dir = std::env::temp_dir();
+
+        // Low-ratio (< 1.5x) immediately returns StoredDominated without reading.
+        let stored_path = tmp_dir.join(format!("unzippy_probe_stored_{}.bin", std::process::id()));
+        let mut stored_buf = vec![0u8; 256 * 1024];
+        for off in [0usize, 64 * 1024] {
+            stored_buf[off] = 0x00;
+            let len: u16 = 32768;
+            stored_buf[off + 1..off + 3].copy_from_slice(&len.to_le_bytes());
+            stored_buf[off + 3..off + 5].copy_from_slice(&(!len).to_le_bytes());
+        }
+        std::fs::write(&stored_path, &stored_buf).unwrap();
+        let arc_s = ArchiveFile::open(&stored_path).unwrap();
+        let rdr_s = arc_s.open_worker_handle().unwrap();
+        assert_eq!(
+            probe_stream_profile(&rdr_s, 0, 40 * 1024 * 1024, 42 * 1024 * 1024, &fixed),
+            StreamProfile::StoredDominated
+        );
+        drop(rdr_s);
+        drop(arc_s);
+        let _ = std::fs::remove_file(&stored_path);
+
+        // Pure Dynamic (synthetic compressible stream, no Stored headers) -> DynamicOnly.
+        let dyn_path = tmp_dir.join(format!("unzippy_probe_dyn_{}.bin", std::process::id()));
+        let mut raw = Vec::with_capacity(2 * 1024 * 1024);
+        for i in 0..2 * 1024 * 1024usize {
+            raw.push(((i.wrapping_mul(13) ^ (i >> 7)) & 0x7F) as u8);
+        }
+        let mut comp = vec![0u8; raw.len() + 4096];
+        let mut c = flate2::Compress::new(flate2::Compression::new(6), false);
+        c.compress(&raw, &mut comp, flate2::FlushCompress::Finish)
+            .unwrap();
+        comp.truncate(c.total_out() as usize);
+        // Repeat compressed payload to exceed 32 MiB threshold without creating Stored headers.
+        let f = std::fs::File::create(&dyn_path).unwrap();
+        let mut w = std::io::BufWriter::new(f);
+        let target_len = 33 * 1024 * 1024usize;
+        let mut written = 0usize;
+        while written < target_len {
+            let take = comp.len().min(target_len - written);
+            std::io::Write::write_all(&mut w, &comp[..take]).unwrap();
+            written += take;
+        }
+        drop(w);
+        let arc_d = ArchiveFile::open(&dyn_path).unwrap();
+        let rdr_d = arc_d.open_worker_handle().unwrap();
+        assert_eq!(
+            probe_stream_profile(
+                &rdr_d,
+                0,
+                target_len as u64,
+                (target_len as u64) * 4,
+                &fixed
+            ),
+            StreamProfile::DynamicOnly
+        );
+        drop(rdr_d);
+        drop(arc_d);
+        let _ = std::fs::remove_file(&dyn_path);
     }
 }
