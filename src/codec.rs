@@ -314,6 +314,11 @@ pub fn crc32_whole(data: &[u8]) -> u32 {
     unsafe { libdeflate_sys::libdeflate_crc32(0, data.as_ptr() as *const c_void, data.len()) }
 }
 
+#[inline]
+pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    unsafe { libdeflate_sys::libdeflate_crc32(crc, data.as_ptr() as *const c_void, data.len()) }
+}
+
 /// Strictly bounded shared buffer & permit pool charged against `--max-mem`.
 /// Tracks LIVE RETAINED `Vec` capacity so sequential worker checkouts can never
 /// multiply resident allocation beyond `shared_pool_cap`.
