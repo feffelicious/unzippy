@@ -544,6 +544,37 @@ impl FileGuard {
     pub fn commit(&mut self) {
         self.committed = true;
     }
+
+    pub fn try_begin_positioned(&mut self, _handle_count: usize) -> Option<PositionedWriteSession<'_>> {
+        None
+    }
+}
+
+pub struct AsyncPositionedHandle;
+
+impl AsyncPositionedHandle {
+    pub fn write_all_at(&mut self, _offset: u64, _data: &[u8], entry_display: &str) -> Result<()> {
+        Err(UnzippyError::runtime_entry(
+            entry_display,
+            "positioned writes are not enabled on this platform",
+        ))
+    }
+}
+
+pub struct PositionedWriteSession<'a>(std::marker::PhantomData<&'a mut FileGuard>);
+
+impl PositionedWriteSession<'_> {
+    pub fn handles_mut(&mut self) -> &mut [AsyncPositionedHandle] {
+        &mut []
+    }
+
+    pub fn finish_and_commit(self, _entry_display: &str) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn cancel_and_restore_sync(self, _entry_display: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Drop for FileGuard {

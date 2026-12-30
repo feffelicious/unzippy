@@ -2416,6 +2416,18 @@ struct WriteChunk {
     body_off: usize,
 }
 
+/// M2.3: Require `ratio * MIN_CHUNK_COMP_BYTES <= granted_cap / 2` in exact integer arithmetic.
+#[inline]
+fn high_ratio_fits_granted_cap(comp_size: u64, uncomp_size: u64, granted_cap: usize) -> bool {
+    if comp_size == 0 || granted_cap == 0 {
+        return false;
+    }
+    (uncomp_size as u128)
+        .saturating_mul(MIN_CHUNK_COMP_BYTES as u128)
+        .saturating_mul(2)
+        <= (comp_size as u128).saturating_mul(granted_cap as u128)
+}
+
 enum WorkerJob {
     Resolve {
         k: usize,
@@ -2466,6 +2478,10 @@ where
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
 
+    let debug_enabled = std::env::var("UNZIPPY_PAR_DEFLATE_DEBUG")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
+    let high_ratio_verify = skip_write && uncomp_size > comp_size.saturating_mul(16);
+
     let target_comp = if uncomp_size > 0 {
         TARGET_CHUNK_UNCOMP_BYTES
             .saturating_mul(comp_size)
@@ -2490,9 +2506,15 @@ where
     // strictly inside `shared_pool_cap`.
     let mut wave_workers = workers.min(num_targets);
     let (ring_size, writer_queue_cap, max_chunk_out_bytes) = if skip_write {
-        let mut ring = (wave_workers * 2)
-            .clamp((wave_workers + 4).min(num_targets), 32)
-            .min(num_targets);
+        let mut ring = if high_ratio_verify {
+            // M2.3: Keep ring equal to wave_workers on high-ratio `-t` so granted_cap
+            // rises from 7.81 MiB to 10.42 MiB (500 MiB / 48), covering 34.35x streams.
+            wave_workers.min(32).min(num_targets)
+        } else {
+            (wave_workers * 2)
+                .clamp((wave_workers + 4).min(num_targets), 32)
+                .min(num_targets)
+        };
         while ring > wave_workers
             && shared_pool_cap / (ring * 2 + wave_workers) < 7 * 1024 * 1024
         {
@@ -2527,6 +2549,18 @@ where
         (ring, wq, cap)
     };
     if max_chunk_out_bytes < 512 * 1024 {
+        return Ok(ParallelDeflateOutcome::FallbackToSerial);
+    }
+    if high_ratio_verify && !high_ratio_fits_granted_cap(comp_size, uncomp_size, max_chunk_out_bytes)
+    {
+        if debug_enabled {
+            let ratio = uncomp_size as f64 / comp_size.max(1) as f64;
+            let max_ratio = max_chunk_out_bytes as f64 / (MIN_CHUNK_COMP_BYTES as f64 * 2.0);
+            eprintln!(
+                "par_deflate: skip entry={entry_name} reason=ratio_guard ratio={ratio:.1}x max_ratio={max_ratio:.1}x granted_cap_mib={:.1}",
+                max_chunk_out_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
     let max_prefix_symbols = max_chunk_out_bytes;
@@ -2573,8 +2607,6 @@ where
         Condvar::new(),
     );
 
-    let debug_enabled = std::env::var("UNZIPPY_PAR_DEFLATE_DEBUG")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
     let entry_t0 = Instant::now();
     let find_cpu_ns = AtomicU64::new(0);
     let decode_cpu_ns = AtomicU64::new(0);
@@ -4406,5 +4438,26 @@ mod tests {
 
         drop(archive);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn m23_high_ratio_granted_cap_boundary() {
+        let mib = 1024 * 1024usize;
+        // 34.35x at 10.42 MiB (single-huge on 16 threads / 500 MiB pool) -> fits!
+        assert!(high_ratio_fits_granted_cap(
+            62_526_000,
+            2_147_483_648,
+            524_288_000 / 48
+        ));
+        // Exact 64x boundary at 16 MiB cap -> fits; 65x -> rejected; 100x -> rejected!
+        assert!(high_ratio_fits_granted_cap(40 * 1024 * 1024, 64 * 40 * 1024 * 1024, 16 * mib));
+        assert!(!high_ratio_fits_granted_cap(40 * 1024 * 1024, 65 * 40 * 1024 * 1024, 16 * mib));
+        assert!(!high_ratio_fits_granted_cap(
+            40 * 1024 * 1024,
+            100 * 40 * 1024 * 1024,
+            16 * mib
+        ));
+        // Single byte above exact 64x boundary at 16 MiB cap -> rejected!
+        assert!(!high_ratio_fits_granted_cap(128 * 1024, 64 * 128 * 1024 + 1, 16 * mib));
     }
 }

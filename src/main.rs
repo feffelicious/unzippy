@@ -111,10 +111,12 @@ fn parse_args() -> Result<Option<CliArgs>> {
         opts.parallel_deflate_min_comp = parse_size(&v)? as u64;
     }
     if let Ok(v) = std::env::var("UNZIPPY_PAR_DEFLATE_MAX_RATIO") {
-        opts.parallel_deflate_max_ratio = v
+        let ratio = v
             .trim()
             .parse()
             .map_err(|_| UnzippyError::usage(format!("invalid UNZIPPY_PAR_DEFLATE_MAX_RATIO='{v}'")))?;
+        opts.parallel_deflate_max_ratio = ratio;
+        opts.parallel_deflate_verify_max_ratio = ratio;
     }
     let mut stats = false;
 

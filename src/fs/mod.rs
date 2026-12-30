@@ -12,11 +12,13 @@ pub mod win;
 pub mod unix;
 
 #[cfg(windows)]
-pub use win::{DestFs, DirHandle, FileGuard};
+pub use win::{AsyncPositionedHandle, DestFs, DirHandle, FileGuard, PositionedWriteSession};
 #[cfg(unix)]
-pub use unix::{DestFs, DirHandle, FileGuard};
+pub use unix::{AsyncPositionedHandle, DestFs, DirHandle, FileGuard, PositionedWriteSession};
 
 pub const PREALLOC_MIN_BYTES: u64 = 256 * 1024;
+pub const POSITIONED_MIN_BYTES: u64 = 64 * 1024 * 1024;
+pub const POSITIONED_WRITER_HANDLES: usize = 4;
 pub const DEFAULT_DIR_CACHE_CAP: usize = 1024;
 
 /// Lightweight per-directory concurrent open-slot limiter (`limit == 0` = unrestricted).

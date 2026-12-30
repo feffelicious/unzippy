@@ -12,12 +12,13 @@ use crate::codec::{
 };
 use crate::error::{Result, UnzippyError};
 use crate::fs::{
-    DestFs, DirOpenGate, FileMeta, dir_cache_cap_for_host, max_fd_workers_for_host,
-    open_and_prepare_dirs,
+    DestFs, DirOpenGate, FileMeta, POSITIONED_MIN_BYTES, POSITIONED_WRITER_HANDLES,
+    dir_cache_cap_for_host, max_fd_workers_for_host, open_and_prepare_dirs,
 };
 use crate::io::{ArchiveFile, ArchiveReader};
 use crate::parallel_codecs::{
-    ParallelCodecOutcome, decode_stored_parallel, decode_zstd_multiframe_parallel,
+    ParallelCodecOutcome, decode_stored_parallel, decode_stored_parallel_positioned,
+    decode_zstd_multiframe_parallel, decode_zstd_multiframe_parallel_positioned,
 };
 use crate::parallel_deflate::{ParallelDeflateOutcome, decode_deflate_parallel};
 use crate::plan::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan};
@@ -31,6 +32,7 @@ pub const OVERLAP_FALLBACK_CHUNK_BYTES: usize = 1024 * 1024;
 pub const OVERLAP_MIN_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
 pub const DEFAULT_PARALLEL_DEFLATE_MIN_COMP: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_PARALLEL_DEFLATE_MAX_RATIO: u64 = 16;
+pub const DEFAULT_PARALLEL_DEFLATE_VERIFY_MAX_RATIO: u64 = 64;
 const MIN_PAR_DEFLATE_POOL_BYTES: usize = 12 * 1024 * 1024;
 const PAR_HEADROOM_CAP_BYTES: usize = 64 * 1024 * 1024;
 const SIG_SMALL_FILES: usize = 64;
@@ -345,6 +347,7 @@ pub struct ExtractOptions {
     pub parallel_deflate: bool,
     pub parallel_deflate_min_comp: u64,
     pub parallel_deflate_max_ratio: u64,
+    pub parallel_deflate_verify_max_ratio: u64,
     pub progress: ProgressMode,
 }
 
@@ -370,6 +373,7 @@ impl Default for ExtractOptions {
             parallel_deflate: true,
             parallel_deflate_min_comp: DEFAULT_PARALLEL_DEFLATE_MIN_COMP,
             parallel_deflate_max_ratio: DEFAULT_PARALLEL_DEFLATE_MAX_RATIO,
+            parallel_deflate_verify_max_ratio: DEFAULT_PARALLEL_DEFLATE_VERIFY_MAX_RATIO,
             progress: ProgressMode::Auto,
         }
     }
@@ -706,6 +710,17 @@ pub fn run(
     } else {
         0
     };
+    let eff_par_max_ratio = if opts.verify_only {
+        opts.parallel_deflate_verify_max_ratio
+    } else {
+        opts.parallel_deflate_max_ratio
+    };
+    let huge_entry_count = plan
+        .large_queue
+        .iter()
+        .filter(|&&i| plan.entries[i].uncomp_size >= POSITIONED_MIN_BYTES)
+        .count();
+    let allow_pos_multi = cfg!(windows) && !opts.verify_only && huge_entry_count < 4;
     let large_cands: Vec<LargeCandidate> = plan
         .large_queue
         .iter()
@@ -716,13 +731,21 @@ pub fn run(
                     METHOD_DEFLATE => {
                         opts.parallel_deflate
                             && e.comp_size >= opts.parallel_deflate_min_comp
-                            && e.uncomp_size
-                                <= e.comp_size.saturating_mul(opts.parallel_deflate_max_ratio)
+                            && e.uncomp_size <= e.comp_size.saturating_mul(eff_par_max_ratio)
                     }
-                    // M2.4: Parallel Stored and multi-frame Zstd accelerate `-t` (1.44x / 6.56x);
-                    // extract stays on overlapped 4x2 MiB streaming until positioned writes land.
-                    METHOD_STORED => opts.verify_only && e.comp_size >= opts.parallel_deflate_min_comp,
-                    METHOD_ZSTD => opts.verify_only && e.comp_size >= 8 * 1024 * 1024,
+                    // M2.4 + M3.2: Parallel Stored and multi-frame Zstd accelerate `-t`, and
+                    // Windows extract >= 64 MiB via multi-handle async positioned writes when
+                    // fewer than 4 huge entries already run concurrently.
+                    METHOD_STORED => {
+                        (opts.verify_only
+                            || (allow_pos_multi && e.uncomp_size >= POSITIONED_MIN_BYTES))
+                            && e.comp_size >= opts.parallel_deflate_min_comp
+                    }
+                    METHOD_ZSTD => {
+                        (opts.verify_only
+                            || (allow_pos_multi && e.uncomp_size >= POSITIONED_MIN_BYTES))
+                            && e.comp_size >= 8 * 1024 * 1024
+                    }
                     _ => false,
                 };
             let streaming_eligible = e.uncomp_size > opts.whole_buffer_cap as u64;
@@ -1344,15 +1367,22 @@ pub(crate) fn process_entry(
     }
 
     // Streaming bounded-memory fallback (always used above whole_buffer_cap or when pool is full).
+    let eff_par_max_ratio = if opts.verify_only {
+        opts.parallel_deflate_verify_max_ratio
+    } else {
+        opts.parallel_deflate_max_ratio
+    };
     let try_par_deflate = par_workers >= 2
         && entry.method == METHOD_DEFLATE
         && entry.comp_size >= opts.parallel_deflate_min_comp
-        && entry.uncomp_size <= entry.comp_size.saturating_mul(opts.parallel_deflate_max_ratio);
-    let try_par_stored = opts.verify_only
+        && entry.uncomp_size <= entry.comp_size.saturating_mul(eff_par_max_ratio);
+    let try_par_stored = (opts.verify_only
+        || (cfg!(windows) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
         && par_workers >= 2
         && entry.method == METHOD_STORED
         && entry.comp_size >= opts.parallel_deflate_min_comp;
-    let try_par_zstd = opts.verify_only
+    let try_par_zstd = (opts.verify_only
+        || (cfg!(windows) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
         && par_workers >= 2
         && entry.method == METHOD_ZSTD
         && entry.comp_size >= 8 * 1024 * 1024;
@@ -1374,6 +1404,7 @@ pub(crate) fn process_entry(
             open_gate,
             &entry.display_name,
             |guard| {
+                let mut eff_allow_overlap = allow_overlap;
                 if try_par_deflate {
                     let par_max = max_par_pool_bytes.max(MIN_PAR_DEFLATE_POOL_BYTES);
                     if let Some(permit) =
@@ -1404,7 +1435,10 @@ pub(crate) fn process_entry(
                                 return Ok(());
                             }
                             ParallelDeflateOutcome::FallbackToSerial
-                                if !wrote_any.load(Ordering::Relaxed) => {}
+                                if !wrote_any.load(Ordering::Relaxed) =>
+                            {
+                                eff_allow_overlap = opts.threads != Some(1);
+                            }
                             ParallelDeflateOutcome::FallbackToSerial => {
                                 return Err(UnzippyError::runtime_entry(
                                     &entry.display_name,
@@ -1412,9 +1446,80 @@ pub(crate) fn process_entry(
                                 ));
                             }
                         }
+                    } else {
+                        eff_allow_overlap = opts.threads != Some(1);
                     }
                 }
-                let overlap = if allow_overlap && entry.uncomp_size >= OVERLAP_MIN_ENTRY_BYTES {
+                if try_par_stored {
+                    if let Some(permit) = pool.try_acquire_permit_range(
+                        2 * 1024 * 1024,
+                        max_par_pool_bytes.max(16 * 1024 * 1024),
+                    )
+                        && let Some(mut pos_session) =
+                            guard.try_begin_positioned(par_workers.min(POSITIONED_WRITER_HANDLES))
+                    {
+                        let res = decode_stored_parallel_positioned(
+                            archive,
+                            lfh.data_offset,
+                            entry.comp_size,
+                            entry.crc32,
+                            par_workers,
+                            permit.bytes(),
+                            pos_session.handles_mut(),
+                            &entry.display_name,
+                            cancel,
+                            live_progress,
+                        )?;
+                        drop(permit);
+                        match res {
+                            ParallelCodecOutcome::Completed { workers_used } => {
+                                pos_session.finish_and_commit(&entry.display_name)?;
+                                par_used = workers_used;
+                                return Ok(());
+                            }
+                            ParallelCodecOutcome::FallbackToSerial => {
+                                pos_session.cancel_and_restore_sync(&entry.display_name)?;
+                            }
+                        }
+                    }
+                    eff_allow_overlap = opts.threads != Some(1);
+                }
+                if try_par_zstd {
+                    if let Some(permit) = pool.try_acquire_permit_range(
+                        8 * 1024 * 1024,
+                        max_par_pool_bytes.max(32 * 1024 * 1024),
+                    )
+                        && let Some(mut pos_session) =
+                            guard.try_begin_positioned(par_workers.min(POSITIONED_WRITER_HANDLES))
+                    {
+                        let res = decode_zstd_multiframe_parallel_positioned(
+                            archive,
+                            lfh.data_offset,
+                            entry.comp_size,
+                            entry.uncomp_size,
+                            entry.crc32,
+                            par_workers,
+                            permit.bytes(),
+                            pos_session.handles_mut(),
+                            &entry.display_name,
+                            cancel,
+                            live_progress,
+                        )?;
+                        drop(permit);
+                        match res {
+                            ParallelCodecOutcome::Completed { workers_used } => {
+                                pos_session.finish_and_commit(&entry.display_name)?;
+                                par_used = workers_used;
+                                return Ok(());
+                            }
+                            ParallelCodecOutcome::FallbackToSerial => {
+                                pos_session.cancel_and_restore_sync(&entry.display_name)?;
+                            }
+                        }
+                    }
+                    eff_allow_overlap = opts.threads != Some(1);
+                }
+                let overlap = if eff_allow_overlap && entry.uncomp_size >= OVERLAP_MIN_ENTRY_BYTES {
                     pool.try_acquire_overlap_chunks(OVERLAP_CHUNK_COUNT, OVERLAP_CHUNK_BYTES)
                         .or_else(|| {
                             pool.try_acquire_overlap_chunks(

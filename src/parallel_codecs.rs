@@ -1,9 +1,11 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use zlib_rs::crc32::crc32_combine;
 
 use crate::codec::{ZstdDecoder, crc32_whole};
 use crate::error::{Result, UnzippyError};
+use crate::fs::AsyncPositionedHandle;
 use crate::io::{ArchiveFile, ArchiveReader};
 
 const STORED_SLICE_BYTES: usize = 4 * 1024 * 1024;
@@ -344,6 +346,375 @@ pub fn decode_stored_parallel(
     }
     Ok(ParallelCodecOutcome::Completed {
         workers_used: wave_workers,
+    })
+}
+
+/// Parallel Stored (method 0) extraction writing directly to independent async positioned handles.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_stored_parallel_positioned(
+    archive: &ArchiveFile,
+    data_offset: u64,
+    comp_size: u64,
+    expected_crc: u32,
+    workers: usize,
+    pool_budget_bytes: usize,
+    handles: &mut [AsyncPositionedHandle],
+    entry_name: &str,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicU64>,
+) -> Result<ParallelCodecOutcome> {
+    if workers < 2 || handles.len() < 2 || comp_size < (STORED_SLICE_BYTES as u64) * 2 {
+        return Ok(ParallelCodecOutcome::FallbackToSerial);
+    }
+    let slice_bytes = (pool_budget_bytes / workers.max(1)).clamp(256 * 1024, STORED_SLICE_BYTES);
+    let num_slices = comp_size.div_ceil(slice_bytes as u64) as usize;
+    let n_workers = workers.min(handles.len()).min(num_slices);
+    if n_workers < 2 {
+        return Ok(ParallelCodecOutcome::FallbackToSerial);
+    }
+
+    let mut readers = Vec::with_capacity(n_workers);
+    for _ in 0..n_workers {
+        readers.push(archive.open_worker_handle()?);
+    }
+    let slice_crcs: Mutex<Vec<Option<(u32, u64)>>> = Mutex::new(vec![None; num_slices]);
+    let next_slice = AtomicUsize::new(0);
+    let first_err: Mutex<Option<UnzippyError>> = Mutex::new(None);
+    let failed = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        for (reader, handle) in readers
+            .into_iter()
+            .zip(handles.iter_mut().take(n_workers))
+        {
+            let crcs_ref = &slice_crcs;
+            let next_ref = &next_slice;
+            let err_ref = &first_err;
+            let failed_ref = &failed;
+            s.spawn(move || {
+                let mut buf = vec![0u8; slice_bytes];
+                loop {
+                    if failed_ref.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= num_slices {
+                        break;
+                    }
+                    let start = (idx as u64) * (slice_bytes as u64);
+                    let len = (comp_size - start).min(slice_bytes as u64) as usize;
+                    if let Err(e) = reader.read_exact_at(data_offset + start, &mut buf[..len]) {
+                        let mut slot = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(UnzippyError::runtime_entry(
+                                entry_name,
+                                format!("read failed: {e}"),
+                            ));
+                        }
+                        failed_ref.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let crc = crc32_whole(&buf[..len]);
+                    if let Err(e) = handle.write_all_at(start, &buf[..len], entry_name) {
+                        let mut slot = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        failed_ref.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    crcs_ref.lock().unwrap_or_else(|e| e.into_inner())[idx] =
+                        Some((crc, len as u64));
+                    if let Some(p) = progress {
+                        p.fetch_add(len as u64, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+    }
+
+    let slots = slice_crcs.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut running_crc = 0u32;
+    let mut total_bytes = 0u64;
+    for slot in slots {
+        let Some((crc, len)) = slot else {
+            return Err(UnzippyError::runtime_entry(
+                entry_name,
+                "internal: missing stored slice during parallel positioned write",
+            ));
+        };
+        running_crc = crc32_combine(running_crc, crc, len);
+        total_bytes += len;
+    }
+
+    if total_bytes != comp_size {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            format!("stored size mismatch: got {total_bytes}, expected {comp_size}"),
+        ));
+    }
+    if running_crc != expected_crc {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            format!("CRC-32 mismatch: got {running_crc:#010x}, expected {expected_crc:#010x}"),
+        ));
+    }
+    Ok(ParallelCodecOutcome::Completed {
+        workers_used: n_workers,
+    })
+}
+
+/// Parallel multi-frame Zstd (`method 93`) extraction writing frames directly to async positioned handles.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_zstd_multiframe_parallel_positioned(
+    archive: &ArchiveFile,
+    data_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
+    workers: usize,
+    pool_budget_bytes: usize,
+    handles: &mut [AsyncPositionedHandle],
+    entry_name: &str,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicU64>,
+) -> Result<ParallelCodecOutcome> {
+    if workers < 2 || handles.len() < 2 {
+        return Ok(ParallelCodecOutcome::FallbackToSerial);
+    }
+    let walker_reader = archive.open_worker_handle()?;
+    let Some(frames) = walk_zstd_frames(&walker_reader, data_offset, comp_size, uncomp_size)? else {
+        return Ok(ParallelCodecOutcome::FallbackToSerial);
+    };
+    drop(walker_reader);
+
+    let real_frames: Vec<ZstdFrameSpan> = frames.into_iter().filter(|f| !f.skippable).collect();
+    if real_frames.len() < 2 {
+        return Ok(ParallelCodecOutcome::FallbackToSerial);
+    }
+
+    let mut frame_out_offsets = Vec::with_capacity(real_frames.len());
+    let mut off_acc = 0u64;
+    for f in &real_frames {
+        frame_out_offsets.push(off_acc);
+        off_acc = match off_acc.checked_add(f.uncomp_len) {
+            Some(v) => v,
+            None => return Ok(ParallelCodecOutcome::FallbackToSerial),
+        };
+    }
+
+    const ZSTD_POS_OUT_BYTES: usize = 4 * 1024 * 1024;
+    let max_win = real_frames.iter().map(|f| f.window_bytes).max().unwrap_or(0);
+    let per_worker_need = max_win
+        .saturating_add(ZSTD_POS_OUT_BYTES as u64)
+        .saturating_add(512 * 1024);
+    if per_worker_need == 0 || per_worker_need > pool_budget_bytes as u64 {
+        return Ok(ParallelCodecOutcome::FallbackToSerial);
+    }
+    let n_workers = workers
+        .min(handles.len())
+        .min(real_frames.len())
+        .min((pool_budget_bytes as u64 / per_worker_need) as usize);
+    if n_workers < 2 {
+        return Ok(ParallelCodecOutcome::FallbackToSerial);
+    }
+
+    let window_log_max = (64u32.saturating_sub(max_win.max(1024).leading_zeros())).clamp(10, 31);
+    let mut readers = Vec::with_capacity(n_workers);
+    for _ in 0..n_workers {
+        readers.push(archive.open_worker_handle()?);
+    }
+    let frame_results: Mutex<Vec<Option<(u32, u64)>>> = Mutex::new(vec![None; real_frames.len()]);
+    let next_frame = AtomicUsize::new(0);
+    let first_err: Mutex<Option<UnzippyError>> = Mutex::new(None);
+    let failed = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        for (reader, handle) in readers
+            .into_iter()
+            .zip(handles.iter_mut().take(n_workers))
+        {
+            let frames_ref = &real_frames;
+            let offsets_ref = &frame_out_offsets;
+            let results_ref = &frame_results;
+            let next_ref = &next_frame;
+            let err_ref = &first_err;
+            let failed_ref = &failed;
+            s.spawn(move || {
+                let mut dec = match ZstdDecoder::new() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let mut slot = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        failed_ref.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                };
+                if let Err(e) = dec.set_window_log_max(window_log_max, entry_name) {
+                    let mut slot = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                    failed_ref.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let mut in_buf = vec![0u8; 256 * 1024];
+                let mut out_buf = vec![0u8; ZSTD_POS_OUT_BYTES];
+
+                let mut run_frame = |frame: ZstdFrameSpan, frame_out_off: u64| -> Result<(u32, u64)> {
+                    let mut hasher = crc32fast::Hasher::new();
+                    let mut in_rem = frame.comp_len;
+                    let mut in_pos = 0usize;
+                    let mut in_len = 0usize;
+                    let mut cur_off = data_offset + frame.offset;
+                    let mut produced_total = 0u64;
+                    let mut written = 0u64;
+                    let mut filled = 0usize;
+                    let mut done = false;
+
+                    while !done {
+                        if failed_ref.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                            return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                        }
+                        if in_pos == in_len && in_rem > 0 {
+                            let want = (in_buf.len() as u64).min(in_rem) as usize;
+                            reader.read_exact_at(cur_off, &mut in_buf[..want]).map_err(|e| {
+                                UnzippyError::runtime_entry(entry_name, format!("read failed: {e}"))
+                            })?;
+                            cur_off += want as u64;
+                            in_rem -= want as u64;
+                            in_pos = 0;
+                            in_len = want;
+                        }
+                        let (consumed, produced, hint) = dec.stream_step(
+                            &in_buf[in_pos..in_len],
+                            &mut out_buf[filled..],
+                            entry_name,
+                        )?;
+                        in_pos += consumed;
+                        if produced > 0 {
+                            produced_total = produced_total.saturating_add(produced as u64);
+                            if produced_total > frame.uncomp_len {
+                                return Err(UnzippyError::runtime_entry(
+                                    entry_name,
+                                    "Zstd frame exceeded declared Frame_Content_Size",
+                                ));
+                            }
+                            filled += produced;
+                            if filled == out_buf.len() {
+                                hasher.update(&out_buf[..filled]);
+                                handle.write_all_at(
+                                    frame_out_off + written,
+                                    &out_buf[..filled],
+                                    entry_name,
+                                )?;
+                                written += filled as u64;
+                                if let Some(p) = progress {
+                                    p.fetch_add(filled as u64, Ordering::Relaxed);
+                                }
+                                filled = 0;
+                            }
+                        }
+                        if hint == 0 && in_rem == 0 && in_pos == in_len {
+                            done = true;
+                        } else if consumed == 0 && produced == 0 && in_rem == 0 && in_pos == in_len {
+                            return Err(UnzippyError::runtime_entry(
+                                entry_name,
+                                "truncated Zstd frame",
+                            ));
+                        }
+                    }
+
+                    if filled > 0 {
+                        hasher.update(&out_buf[..filled]);
+                        handle.write_all_at(
+                            frame_out_off + written,
+                            &out_buf[..filled],
+                            entry_name,
+                        )?;
+                        if let Some(p) = progress {
+                            p.fetch_add(filled as u64, Ordering::Relaxed);
+                        }
+                    }
+                    if produced_total != frame.uncomp_len {
+                        return Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            "Zstd frame output size mismatch",
+                        ));
+                    }
+                    Ok((hasher.finalize(), produced_total))
+                };
+
+                loop {
+                    if failed_ref.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= frames_ref.len() {
+                        break;
+                    }
+                    match run_frame(frames_ref[idx], offsets_ref[idx]) {
+                        Ok(pair) => {
+                            results_ref.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(pair);
+                        }
+                        Err(e) => {
+                            let mut slot = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            failed_ref.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+    }
+
+    let results = frame_results.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut running_crc = 0u32;
+    let mut total_out = 0u64;
+    for res in results {
+        let Some((fcrc, flen)) = res else {
+            return Err(UnzippyError::runtime_entry(
+                entry_name,
+                "internal: missing Zstd frame during parallel positioned write",
+            ));
+        };
+        running_crc = crc32_combine(running_crc, fcrc, flen);
+        total_out += flen;
+    }
+
+    if total_out != uncomp_size {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            format!("Zstd size mismatch: got {total_out}, expected {uncomp_size}"),
+        ));
+    }
+    if running_crc != expected_crc {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            format!("CRC-32 mismatch: got {running_crc:#010x}, expected {expected_crc:#010x}"),
+        ));
+    }
+    Ok(ParallelCodecOutcome::Completed {
+        workers_used: n_workers,
     })
 }
 

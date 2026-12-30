@@ -15,19 +15,23 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS, STATUS_SUCCESS, UNICODE_STRING,
+    CloseHandle, ERROR_IO_PENDING, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    NTSTATUS, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS, STATUS_SUCCESS,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ALLOCATION_INFO,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileAllocationInfo, FileBasicInfo,
-    FileDispositionInfo, GetFileInformationByHandle,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_GENERIC_WRITE, FileAllocationInfo,
+    FileBasicInfo, FileDispositionInfo, GetFileInformationByHandle, GetVolumeInformationByHandleW,
     OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, WriteFile,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
+};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
 
 #[repr(C)]
 struct FileRenameInfoExLayout {
@@ -38,7 +42,9 @@ struct FileRenameInfoExLayout {
 }
 
 use crate::error::{Result, UnzippyError};
-use crate::fs::{DEFAULT_DIR_CACHE_CAP, DirOpenGate, FileMeta, PREALLOC_MIN_BYTES};
+use crate::fs::{
+    DEFAULT_DIR_CACHE_CAP, DirOpenGate, FileMeta, POSITIONED_MIN_BYTES, PREALLOC_MIN_BYTES,
+};
 use crate::io::FileId;
 use crate::plan::DirNode;
 
@@ -335,7 +341,11 @@ impl DestFs {
 
         let create_res = {
             let _permit = open_gate.map(|g| g.acquire());
-            nt_create_exclusive(dir_h, file_name)
+            if expected_size >= POSITIONED_MIN_BYTES {
+                nt_create_exclusive_shareable(dir_h, file_name)
+            } else {
+                nt_create_exclusive(dir_h, file_name)
+            }
         };
         match create_res {
             Ok(h) => {
@@ -394,7 +404,11 @@ impl DestFs {
             let name = format!(".unzippy.{pid}.{seq}.tmp");
             let res = {
                 let _permit = open_gate.map(|g| g.acquire());
-                nt_create_exclusive(dir_h, &name)
+                if expected_size >= POSITIONED_MIN_BYTES {
+                    nt_create_exclusive_shareable(dir_h, &name)
+                } else {
+                    nt_create_exclusive(dir_h, &name)
+                }
             };
             match res {
                 Ok(h) => break (name, h),
@@ -540,6 +554,218 @@ impl FileGuard {
     pub fn commit(&mut self) {
         self.committed = true;
     }
+
+    /// Open `handle_count` independent `FILE_FLAG_OVERLAPPED`-equivalent async write handles
+    /// to the same file on NTFS, verify volume/file identity on every handle against TOCTOU,
+    /// and arm `FileDispositionInfo(1)` so NTFS deletes the file even on hard kill.
+    ///
+    /// Returns `None` on non-NTFS volumes (FAT/exFAT/SMB/network shares) or any open/check failure.
+    pub fn try_begin_positioned(
+        &mut self,
+        handle_count: usize,
+    ) -> Option<PositionedWriteSession<'_>> {
+        if handle_count < 2 || self.handle.is_null() || self.handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        if !is_positioned_safe_volume(self.handle) {
+            return None;
+        }
+        let expected = query_file_info(self.handle).ok()?;
+
+        // Open all extra async handles BEFORE setting FileDispositionInfo(1),
+        // otherwise NTFS rejects opens with STATUS_DELETE_PENDING.
+        let mut handles = Vec::with_capacity(handle_count);
+        for _ in 0..handle_count {
+            let h = nt_open_extra_overlapped(self.parent_h, &self.file_name).ok()?;
+            let info = match query_file_info(h) {
+                Ok(i) => i,
+                Err(_) => {
+                    unsafe { CloseHandle(h) };
+                    return None;
+                }
+            };
+            if info.dwVolumeSerialNumber != expected.dwVolumeSerialNumber
+                || info.nFileIndexHigh != expected.nFileIndexHigh
+                || info.nFileIndexLow != expected.nFileIndexLow
+            {
+                unsafe { CloseHandle(h) };
+                return None;
+            }
+            let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if ev.is_null() {
+                unsafe { CloseHandle(h) };
+                return None;
+            }
+            handles.push(AsyncPositionedHandle { handle: h, event: ev });
+        }
+
+        if set_file_disposition(self.handle, true).is_err() {
+            return None;
+        }
+
+        Some(PositionedWriteSession {
+            guard: self,
+            handles,
+            disarmed: false,
+        })
+    }
+}
+
+/// Exclusive async write handle (no `FILE_SYNCHRONOUS_IO_NONALERT`) owned by one writer thread.
+pub struct AsyncPositionedHandle {
+    handle: HANDLE,
+    event: HANDLE,
+}
+
+unsafe impl Send for AsyncPositionedHandle {}
+
+impl AsyncPositionedHandle {
+    pub fn write_all_at(&mut self, mut offset: u64, mut data: &[u8], entry_display: &str) -> Result<()> {
+        while !data.is_empty() {
+            let chunk = data.len().min(u32::MAX as usize) as u32;
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.Anonymous.Anonymous.Offset = offset as u32;
+            ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+            ov.hEvent = self.event;
+
+            if unsafe { ResetEvent(self.event) } == 0 {
+                return Err(UnzippyError::runtime_entry(
+                    entry_display,
+                    format!("ResetEvent failed: {}", io::Error::last_os_error()),
+                ));
+            }
+
+            let mut written: u32 = 0;
+            let ok = unsafe { WriteFile(self.handle, data.as_ptr(), chunk, &mut written, &mut ov) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_PENDING {
+                    if unsafe { GetOverlappedResult(self.handle, &ov, &mut written, 1) } == 0 {
+                        let wait_err = unsafe { GetLastError() };
+                        unsafe {
+                            CancelIoEx(self.handle, &ov);
+                            let mut drained: u32 = 0;
+                            let _ = GetOverlappedResult(self.handle, &ov, &mut drained, 1);
+                        }
+                        return Err(UnzippyError::runtime_entry(
+                            entry_display,
+                            format!(
+                                "positioned write failed: {}",
+                                io::Error::from_raw_os_error(wait_err as i32)
+                            ),
+                        ));
+                    }
+                } else {
+                    return Err(UnzippyError::runtime_entry(
+                        entry_display,
+                        format!(
+                            "positioned write failed: {}",
+                            io::Error::from_raw_os_error(err as i32)
+                        ),
+                    ));
+                }
+            }
+            if written == 0 {
+                return Err(UnzippyError::runtime_entry(
+                    entry_display,
+                    "positioned write returned 0 bytes",
+                ));
+            }
+            offset = offset.checked_add(written as u64).ok_or_else(|| {
+                UnzippyError::runtime_entry(entry_display, "positioned write offset overflow")
+            })?;
+            data = &data[written as usize..];
+        }
+        Ok(())
+    }
+
+    pub fn close_checked(&mut self, entry_display: &str) -> Result<()> {
+        if !self.event.is_null() {
+            let ev = std::mem::replace(&mut self.event, std::ptr::null_mut());
+            unsafe { CloseHandle(ev) };
+        }
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            let h = std::mem::replace(&mut self.handle, INVALID_HANDLE_VALUE);
+            if unsafe { CloseHandle(h) } == 0 {
+                return Err(UnzippyError::runtime_entry(
+                    entry_display,
+                    format!("closing async write handle failed: {}", io::Error::last_os_error()),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncPositionedHandle {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                CancelIoEx(self.handle, std::ptr::null());
+                CloseHandle(self.handle);
+            }
+            self.handle = INVALID_HANDLE_VALUE;
+        }
+        if !self.event.is_null() {
+            unsafe { CloseHandle(self.event) };
+            self.event = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Active multi-handle positioned write session protected by `FileDispositionInfo(1)`.
+pub struct PositionedWriteSession<'a> {
+    guard: &'a mut FileGuard,
+    handles: Vec<AsyncPositionedHandle>,
+    disarmed: bool,
+}
+
+impl PositionedWriteSession<'_> {
+    pub fn handles_mut(&mut self) -> &mut [AsyncPositionedHandle] {
+        &mut self.handles
+    }
+
+    /// Close all extra async handles first (required before `guard.close_checked()` / rename),
+    /// then clear `FileDispositionInfo(0)` once all integrity checks have passed.
+    pub fn finish_and_commit(mut self, entry_display: &str) -> Result<()> {
+        for h in &mut self.handles {
+            h.close_checked(entry_display)?;
+        }
+        self.handles.clear();
+        set_file_disposition(self.guard.handle(), false).map_err(|e| {
+            UnzippyError::runtime_entry(
+                entry_display,
+                format!("clearing FileDispositionInfo failed: {e}"),
+            )
+        })?;
+        self.disarmed = true;
+        Ok(())
+    }
+
+    /// Close extra async handles and restore synchronous writes on `guard` (used only when
+    /// zero bytes were written during `FallbackToSerial`).
+    pub fn cancel_and_restore_sync(mut self, entry_display: &str) -> Result<()> {
+        for h in &mut self.handles {
+            h.close_checked(entry_display)?;
+        }
+        self.handles.clear();
+        set_file_disposition(self.guard.handle(), false).map_err(|e| {
+            UnzippyError::runtime_entry(
+                entry_display,
+                format!("clearing FileDispositionInfo on fallback failed: {e}"),
+            )
+        })?;
+        self.disarmed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PositionedWriteSession<'_> {
+    fn drop(&mut self) {
+        self.handles.clear();
+        // When `!self.disarmed`, intentionally leave `FileDispositionInfo(1)` armed on
+        // `self.guard.handle()` so NTFS auto-deletes the file when the last handle closes.
+    }
 }
 
 impl Drop for FileGuard {
@@ -661,7 +887,12 @@ fn nt_open_existing_dir_nofollow(parent_h: HANDLE, comp: &str) -> Result<DirHand
     Ok(dir)
 }
 
-fn nt_create_exclusive(parent_h: HANDLE, file_name: &str) -> std::result::Result<HANDLE, NTSTATUS> {
+fn nt_create_exclusive_with_share_and_access(
+    parent_h: HANDLE,
+    file_name: &str,
+    desired_access: u32,
+    share_access: u32,
+) -> std::result::Result<HANDLE, NTSTATUS> {
     let name_u16: Vec<u16> = file_name.encode_utf16().collect();
     let us = make_unicode_string(&name_u16);
     let mut oa: OBJECT_ATTRIBUTES = unsafe { std::mem::zeroed() };
@@ -674,12 +905,12 @@ fn nt_create_exclusive(parent_h: HANDLE, file_name: &str) -> std::result::Result
     let status = unsafe {
         NtCreateFile(
             &mut handle,
-            GENERIC_WRITE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            desired_access,
             &oa,
             &mut iosb,
             std::ptr::null(),
             FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ,
+            share_access,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
             std::ptr::null(),
@@ -690,6 +921,110 @@ fn nt_create_exclusive(parent_h: HANDLE, file_name: &str) -> std::result::Result
         Ok(handle)
     } else {
         Err(status)
+    }
+}
+
+fn nt_create_exclusive(parent_h: HANDLE, file_name: &str) -> std::result::Result<HANDLE, NTSTATUS> {
+    nt_create_exclusive_with_share_and_access(
+        parent_h,
+        file_name,
+        GENERIC_WRITE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE,
+        FILE_SHARE_READ,
+    )
+}
+
+fn nt_create_exclusive_shareable(
+    parent_h: HANDLE,
+    file_name: &str,
+) -> std::result::Result<HANDLE, NTSTATUS> {
+    nt_create_exclusive_with_share_and_access(
+        parent_h,
+        file_name,
+        GENERIC_WRITE
+            | FILE_WRITE_DATA
+            | FILE_WRITE_ATTRIBUTES
+            | FILE_READ_ATTRIBUTES
+            | DELETE
+            | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+fn nt_open_extra_overlapped(
+    parent_h: HANDLE,
+    file_name: &str,
+) -> std::result::Result<HANDLE, NTSTATUS> {
+    let name_u16: Vec<u16> = file_name.encode_utf16().collect();
+    let us = make_unicode_string(&name_u16);
+    let mut oa: OBJECT_ATTRIBUTES = unsafe { std::mem::zeroed() };
+    oa.Length = std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32;
+    oa.RootDirectory = parent_h;
+    oa.ObjectName = &us as *const _ as *mut _;
+    let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut handle: HANDLE = std::ptr::null_mut();
+
+    // Explicitly omit FILE_SYNCHRONOUS_IO_NONALERT for true async OVERLAPPED I/O.
+    // Match CreateFileW's exact `FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES` mask (0x00120196).
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+            &oa,
+            &mut iosb,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status == STATUS_SUCCESS {
+        Ok(handle)
+    } else {
+        Err(status)
+    }
+}
+
+fn is_positioned_safe_volume(h: HANDLE) -> bool {
+    let mut fs_name = [0u16; 32];
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            h,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+    let fs = String::from_utf16_lossy(&fs_name[..len]);
+    fs.eq_ignore_ascii_case("NTFS") || fs.eq_ignore_ascii_case("ReFS")
+}
+
+fn set_file_disposition(h: HANDLE, delete_file: bool) -> io::Result<()> {
+    let disp = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(delete_file),
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileDispositionInfo,
+            &disp as *const _ as *const c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -996,4 +1331,158 @@ fn set_handle_mtime(h: HANDLE, mtime: SystemTime, entry_display: &str) -> Result
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "unzippy_win_pos_{tag}_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn positioned_write_out_of_order_commit_and_abort() {
+        let dir = temp_test_dir("ooo");
+        let fs = DestFs::open_root(
+            &dir,
+            FileId {
+                volume_serial: 0,
+                file_index: u64::MAX,
+            },
+            16,
+        )
+        .unwrap();
+        let meta = FileMeta {
+            mtime: None,
+            creator_os: 0,
+            external_attrs: 0,
+        };
+
+        // 1) Out-of-order 4-handle commit produces exact bytes.
+        let chunk_sz = 64 * 1024;
+        let parts: Vec<Vec<u8>> = (0..4u8)
+            .map(|i| vec![0xA0 + i; chunk_sz])
+            .collect();
+        let mut expected = Vec::with_capacity(chunk_sz * 4);
+        for p in &parts {
+            expected.extend_from_slice(p);
+        }
+        let h_ok = nt_create_exclusive_shareable(fs.root_handle(), "committed.bin").unwrap();
+        let mut guard_ok = FileGuard::new(fs.root_handle(), "committed.bin".to_owned(), h_ok);
+        let mut sess = guard_ok
+            .try_begin_positioned(4)
+            .expect("NTFS temp dir should support positioned writes");
+        for (idx, part) in [(3, &parts[3]), (1, &parts[1]), (0, &parts[0]), (2, &parts[2])] {
+            sess.handles_mut()[idx]
+                .write_all_at((idx * chunk_sz) as u64, part, "committed.bin")
+                .unwrap();
+        }
+        sess.finish_and_commit("committed.bin").unwrap();
+        guard_ok.close_checked("committed.bin").unwrap();
+        guard_ok.commit();
+        let got = std::fs::read(dir.join("committed.bin")).unwrap();
+        assert_eq!(got, expected);
+
+        // 2) Dropping PositionedWriteSession without commit leaves FileDispositionInfo(1) armed.
+        let h_abort = nt_create_exclusive_shareable(fs.root_handle(), "aborted.bin").unwrap();
+        let mut guard_abort = FileGuard::new(fs.root_handle(), "aborted.bin".to_owned(), h_abort);
+        let mut sess_abort = guard_abort
+            .try_begin_positioned(2)
+            .expect("NTFS temp dir should support positioned writes");
+        sess_abort.handles_mut()[1]
+            .write_all_at(64 * 1024, &parts[0], "aborted.bin")
+            .unwrap();
+        drop(sess_abort);
+        // Mark guard committed so FileGuard::drop does NOT call nt_unlink_relative —
+        // proving FileDispositionInfo(1) itself deletes the file on handle close!
+        guard_abort.commit();
+        drop(guard_abort);
+        assert!(!dir.join("aborted.bin").exists());
+
+        let _ = meta;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn positioned_write_cancel_and_restore_sync() {
+        let dir = temp_test_dir("restore");
+        let fs = DestFs::open_root(
+            &dir,
+            FileId {
+                volume_serial: 0,
+                file_index: u64::MAX,
+            },
+            16,
+        )
+        .unwrap();
+        let h = nt_create_exclusive_shareable(fs.root_handle(), "fallback.bin").unwrap();
+        let mut guard = FileGuard::new(fs.root_handle(), "fallback.bin".to_owned(), h);
+        let sess = guard
+            .try_begin_positioned(2)
+            .expect("NTFS temp dir should support positioned writes");
+        sess.cancel_and_restore_sync("fallback.bin").unwrap();
+        let payload = b"sync fallback payload intact after disarming disposition";
+        guard.write_all(payload, "fallback.bin").unwrap();
+        guard.close_checked("fallback.bin").unwrap();
+        guard.commit();
+        assert_eq!(std::fs::read(dir.join("fallback.bin")).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn positioned_write_overwrite_rollback() {
+        let dir = temp_test_dir("rollback");
+        let dest = dir.join("target.bin");
+        let sentinel = b"ORIGINAL_SENTINEL_DATA_DO_NOT_CORRUPT".repeat(128);
+        std::fs::write(&dest, &sentinel).unwrap();
+
+        let fs = DestFs::open_root(
+            &dir,
+            FileId {
+                volume_serial: 0,
+                file_index: u64::MAX,
+            },
+            16,
+        )
+        .unwrap();
+        let meta = FileMeta {
+            mtime: None,
+            creator_os: 0,
+            external_attrs: 0,
+        };
+        let res = fs.write_entry_file(
+            &[],
+            0,
+            "target.bin",
+            POSITIONED_MIN_BYTES,
+            meta,
+            true,
+            false,
+            None,
+            "target.bin",
+            |guard| {
+                let mut sess = guard
+                    .try_begin_positioned(2)
+                    .expect("NTFS temp dir should support positioned writes");
+                sess.handles_mut()[0].write_all_at(4096, b"partial", "target.bin")?;
+                Err(UnzippyError::runtime_entry("target.bin", "simulated failure"))
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), sentinel);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["target.bin".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
