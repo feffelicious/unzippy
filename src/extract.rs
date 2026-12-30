@@ -1959,35 +1959,34 @@ pub(crate) fn process_entry(
                 }
             }
         }
-        if !par_done
-            && try_par_stored
-            && let Some(permit) = pool.try_acquire_permit_range(
-                2 * 1024 * 1024,
-                max_par_pool_bytes.max(2 * 1024 * 1024),
-            )
-        {
-            let res = decode_stored_parallel(
-                archive,
-                lfh.data_offset,
-                entry.comp_size,
-                entry.crc32,
-                par_workers,
-                permit.bytes(),
-                true,
-                &entry.display_name,
-                cancel,
-                None,
-                |_| Ok(()),
-            )?;
-            drop(permit);
-            if let ParallelCodecOutcome::Completed { workers_used } = res {
-                if workers_used > ws.par_workers_used {
-                    ws.par_workers_used = workers_used;
+        if !par_done && try_par_stored {
+            let stored_max = (par_workers.saturating_mul(1024 * 1024))
+                .min(max_par_pool_bytes)
+                .max(2 * 1024 * 1024);
+            if let Some(permit) = pool.try_acquire_permit_range(2 * 1024 * 1024, stored_max) {
+                let res = decode_stored_parallel(
+                    archive,
+                    lfh.data_offset,
+                    entry.comp_size,
+                    entry.crc32,
+                    par_workers,
+                    permit.bytes(),
+                    true,
+                    &entry.display_name,
+                    cancel,
+                    None,
+                    |_| Ok(()),
+                )?;
+                drop(permit);
+                if let ParallelCodecOutcome::Completed { workers_used } = res {
+                    if workers_used > ws.par_workers_used {
+                        ws.par_workers_used = workers_used;
+                    }
+                    if let Some(p) = live_progress {
+                        p.fetch_add(entry.uncomp_size, Ordering::Relaxed);
+                    }
+                    par_done = true;
                 }
-                if let Some(p) = live_progress {
-                    p.fetch_add(entry.uncomp_size, Ordering::Relaxed);
-                }
-                par_done = true;
             }
         }
         if !par_done

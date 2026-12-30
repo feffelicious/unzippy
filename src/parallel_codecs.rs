@@ -255,6 +255,103 @@ pub fn decode_stored_parallel(
     if workers < 2 || comp_size < (STORED_SLICE_BYTES as u64) * 2 {
         return Ok(ParallelCodecOutcome::FallbackToSerial);
     }
+    if skip_write {
+        let wave_workers = workers.min((comp_size / (STORED_SLICE_BYTES as u64)).max(1) as usize);
+        if wave_workers < 2 {
+            return Ok(ParallelCodecOutcome::FallbackToSerial);
+        }
+        let buf_bytes = (pool_budget_bytes / wave_workers).clamp(256 * 1024, 1024 * 1024);
+        let align = 64 * 1024u64;
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(wave_workers);
+        let mut prev_end = 0u64;
+        for w in 0..wave_workers {
+            let start = prev_end;
+            let end = if w + 1 == wave_workers {
+                comp_size
+            } else {
+                let raw = ((w as u64 + 1) * comp_size) / (wave_workers as u64);
+                let aligned = (raw / align) * align;
+                aligned.max(start).min(comp_size)
+            };
+            if end > start {
+                ranges.push((start, end));
+            }
+            prev_end = end;
+        }
+        if ranges.len() < 2 {
+            return Ok(ParallelCodecOutcome::FallbackToSerial);
+        }
+        let eff_workers = ranges.len();
+        let mut readers = Vec::with_capacity(eff_workers);
+        for _ in 0..eff_workers {
+            readers.push(archive.open_worker_handle()?);
+        }
+
+        let results: Vec<Result<(u32, u64)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(eff_workers);
+            for (reader, (start, end)) in readers.iter_mut().zip(ranges.iter().copied()) {
+                handles.push(s.spawn(move || -> Result<(u32, u64)> {
+                    let mut buf = vec![0u8; buf_bytes];
+                    let mut hasher = crc32fast::Hasher::new();
+                    let mut pos = start;
+                    while pos < end {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(UnzippyError::runtime_entry(entry_name, "cancelled"));
+                        }
+                        let want = (end - pos).min(buf_bytes as u64) as usize;
+                        reader
+                            .read_exact_at(data_offset + pos, &mut buf[..want])
+                            .map_err(|e| {
+                                UnzippyError::runtime_entry(
+                                    entry_name,
+                                    format!("read failed: {e}"),
+                                )
+                            })?;
+                        hasher.update(&buf[..want]);
+                        pos += want as u64;
+                        if let Some(p) = progress {
+                            p.fetch_add(want, Ordering::Relaxed);
+                        }
+                    }
+                    Ok((hasher.finalize(), end - start))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            "parallel stored worker panicked",
+                        ))
+                    })
+                })
+                .collect()
+        });
+
+        let mut running_crc = 0u32;
+        let mut total_bytes = 0u64;
+        for res in results {
+            let (crc, len) = res?;
+            running_crc = crc32_combine(running_crc, crc, len);
+            total_bytes += len;
+        }
+        if total_bytes != comp_size {
+            return Err(UnzippyError::runtime_entry(
+                entry_name,
+                format!("stored size mismatch: got {total_bytes}, expected {comp_size}"),
+            ));
+        }
+        if running_crc != expected_crc {
+            return Err(UnzippyError::runtime_entry(
+                entry_name,
+                format!("CRC-32 mismatch: got {running_crc:#010x}, expected {expected_crc:#010x}"),
+            ));
+        }
+        return Ok(ParallelCodecOutcome::Completed {
+            workers_used: eff_workers,
+        });
+    }
     let num_slices = comp_size.div_ceil(STORED_SLICE_BYTES as u64) as usize;
     let slice_bytes = (pool_budget_bytes / workers.max(1))
         .clamp(256 * 1024, STORED_SLICE_BYTES);
