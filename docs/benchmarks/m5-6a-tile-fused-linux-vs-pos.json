@@ -1,0 +1,91 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-31T13:04:46.047491+00:00",
+    "os": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "cpu_count_logical": 16,
+    "tool_versions": {
+      "unzippy-base": "unzippy 0.3.0",
+      "unzippy": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal",
+    "env_a": {
+      "UNZIPPY_POS_DEFLATE": "on"
+    },
+    "env_b": {
+      "UNZIPPY_POS_DEFLATE": "on"
+    }
+  },
+  "results": {
+    "single-huge-real": {
+      "unzippy-base": {
+        "n": 25,
+        "median_s": 0.39481018000000745,
+        "p95_s": 0.5034085780000055,
+        "min_s": 0.2617864910000094,
+        "max_s": 0.6167085509999879,
+        "mad_s": 0.0785494799999924,
+        "rel_sigma": 0.29497076050061966,
+        "noise": 0.07393737082708532,
+        "peak_rss_max": 158019584,
+        "page_faults_med": 37908,
+        "cpu_s_med": 3.110131
+      },
+      "unzippy": {
+        "n": 25,
+        "median_s": 0.27280718400000126,
+        "p95_s": 0.43598932599999785,
+        "min_s": 0.21637890900001366,
+        "max_s": 0.43723712999999975,
+        "mad_s": 0.03454413699999748,
+        "rel_sigma": 0.18773383004531147,
+        "noise": 0.04705736183915778,
+        "peak_rss_max": 159330304,
+        "page_faults_med": 31846,
+        "cpu_s_med": 2.35906
+      },
+      "delta": 0.3090168444998148,
+      "combined_noise": 0.08764205673124832,
+      "gain_threshold": 0.262926170193745,
+      "regress_threshold": 0.17528411346249664,
+      "verdict": "GAIN",
+      "errors": {}
+    },
+    "uneven-binary-512m": {
+      "unzippy-base": {
+        "n": 25,
+        "median_s": 0.19598672399999373,
+        "p95_s": 0.2512174459999983,
+        "min_s": 0.18251908600001343,
+        "max_s": 0.3055666859999917,
+        "mad_s": 0.010372141999994255,
+        "rel_sigma": 0.07846316023524111,
+        "noise": 0.019667575744565537,
+        "peak_rss_max": 190242816,
+        "page_faults_med": 47347,
+        "cpu_s_med": 1.2698109999999998
+      },
+      "unzippy": {
+        "n": 25,
+        "median_s": 0.2322917779999898,
+        "p95_s": 0.30312709100002166,
+        "min_s": 0.19927105200000028,
+        "max_s": 0.3127894900000001,
+        "mad_s": 0.019049439999974993,
+        "rel_sigma": 0.12158286439205852,
+        "noise": 0.03047596078851339,
+        "peak_rss_max": 171032576,
+        "page_faults_med": 41646,
+        "cpu_s_med": 1.233152
+      },
+      "delta": -0.18524241468517644,
+      "combined_noise": 0.03627116928982616,
+      "gain_threshold": 0.10881350786947849,
+      "regress_threshold": 0.07254233857965232,
+      "verdict": "REGRESS",
+      "errors": {}
+    }
+  }
+}

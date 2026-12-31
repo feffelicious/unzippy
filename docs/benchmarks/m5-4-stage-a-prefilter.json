@@ -1,0 +1,106 @@
+﻿{
+  "probe": "M5.4",
+  "kill_gate_reduction_pct": 20.0,
+  "results": [
+    {
+      "corpus": "single-huge-real",
+      "windows": 85,
+      "skip_stored_profile": true,
+      "parity_mismatches": 0,
+      "reject_stats": {
+        "total_bits": 4483734,
+        "rej_hdr_btype": 3949921,
+        "rej_hlit_hdist": 77555,
+        "rej_cl_table": 454389,
+        "rej_lengths": 1444,
+        "rej_eob_zero": 188,
+        "rej_kraft": 152,
+        "rej_fast_build": 0,
+        "rej_verify_chain": 0,
+        "accepted": 85,
+        "prefilter_ms": 16.185,
+        "parse_verify_ms": 37.533
+      },
+      "bmi2_find_ms": 35.712,
+      "avx2_bmi2_find_ms": 32.849,
+      "reduction_pct": 8.02,
+      "speedup": 1.087,
+      "pass_20pct_gate": false
+    },
+    {
+      "corpus": "single-huge",
+      "windows": 68,
+      "skip_stored_profile": true,
+      "parity_mismatches": 0,
+      "reject_stats": {
+        "total_bits": 6245795,
+        "rej_hdr_btype": 5494428,
+        "rej_hlit_hdist": 93051,
+        "rej_cl_table": 655377,
+        "rej_lengths": 2322,
+        "rej_eob_zero": 319,
+        "rej_kraft": 230,
+        "rej_fast_build": 0,
+        "rej_verify_chain": 0,
+        "accepted": 68,
+        "prefilter_ms": 22.688,
+        "parse_verify_ms": 48.229
+      },
+      "bmi2_find_ms": 47.205,
+      "avx2_bmi2_find_ms": 42.904,
+      "reduction_pct": 9.11,
+      "speedup": 1.100,
+      "pass_20pct_gate": false
+    },
+    {
+      "corpus": "uneven-binary-512m",
+      "windows": 127,
+      "skip_stored_profile": false,
+      "parity_mismatches": 0,
+      "reject_stats": {
+        "total_bits": 5624840,
+        "rej_hdr_btype": 4956726,
+        "rej_hlit_hdist": 98248,
+        "rej_cl_table": 567630,
+        "rej_lengths": 1762,
+        "rej_eob_zero": 230,
+        "rej_kraft": 188,
+        "rej_fast_build": 0,
+        "rej_verify_chain": 0,
+        "accepted": 56,
+        "prefilter_ms": 20.275,
+        "parse_verify_ms": 43.135
+      },
+      "bmi2_find_ms": 43.377,
+      "avx2_bmi2_find_ms": 36.791,
+      "reduction_pct": 15.18,
+      "speedup": 1.179,
+      "pass_20pct_gate": false
+    },
+    {
+      "corpus": "sync-flush-binary-512m",
+      "windows": 127,
+      "skip_stored_profile": false,
+      "parity_mismatches": 0,
+      "reject_stats": {
+        "total_bits": 0,
+        "rej_hdr_btype": 0,
+        "rej_hlit_hdist": 0,
+        "rej_cl_table": 0,
+        "rej_lengths": 0,
+        "rej_eob_zero": 0,
+        "rej_kraft": 0,
+        "rej_fast_build": 0,
+        "rej_verify_chain": 0,
+        "accepted": 0,
+        "prefilter_ms": 0.000,
+        "parse_verify_ms": 0.000
+      },
+      "bmi2_find_ms": 17.248,
+      "avx2_bmi2_find_ms": 15.209,
+      "reduction_pct": 11.82,
+      "speedup": 1.134,
+      "pass_20pct_gate": false
+    }
+  ]
+}

@@ -3789,8 +3789,34 @@ fn compute_deflate_joint_plan(
         } else {
             UNHINTED_L3_CHUNK_CAP_BYTES
         };
+        let low_ratio = uncomp_size.saturating_mul(2) < comp_size.saturating_mul(3);
+        let low_ratio_large = low_ratio && comp_size >= 512 * 1024 * 1024;
+        if low_ratio_large && cap < 8 * 1024 * 1024 && !skip_write && ring_size > wave_workers {
+            let mut r = ring_size;
+            while r > wave_workers {
+                let nr = r.saturating_sub(2).max(wave_workers);
+                let nc = max_chunk_cap_for_joint_budget(
+                    shared_pool_cap,
+                    wave_workers,
+                    nr,
+                    wq,
+                    max_comp_read,
+                    overflow_reserve_bytes,
+                    false,
+                    false,
+                );
+                r = nr;
+                if nc >= 8 * 1024 * 1024 {
+                    ring_size = r;
+                    cap = nc;
+                    break;
+                }
+            }
+        }
         let l3_cap_limit = if high_ratio_verify {
             MAX_CHUNK_OUT_CAP_BYTES
+        } else if low_ratio_large && cap >= 8 * 1024 * 1024 {
+            8 * 1024 * 1024
         } else {
             UNHINTED_L3_CHUNK_CAP_BYTES
                 .max(min_chunk_out_headroom)
@@ -8628,5 +8654,80 @@ mod tests {
             assert_eq!(d_base, d_bmi2);
             assert_eq!(p_base, p_bmi2);
         }
+    }
+
+    #[test]
+    fn low_ratio_exempts_l3_cap_for_large_incompressible_streams() {
+        // Exact sksTradhojd04.zip dimensions on an 8-core MacBook Air with 512 MiB default pool.
+        let sks_comp = 5_603_244_541u64;
+        let sks_uncomp = 5_708_900_245u64;
+        let pool = 512 * 1024 * 1024usize;
+        for skip_write in [true, false] {
+            let plan = compute_deflate_joint_plan(
+                8,
+                sks_comp,
+                sks_uncomp,
+                pool,
+                skip_write,
+                &[],
+                false,
+                0,
+            )
+            .expect("sksTradhojd04 plan must succeed");
+            assert_eq!(
+                plan.max_chunk_out_bytes,
+                8 * 1024 * 1024,
+                "skip_write={skip_write}: expected exact 8 MiB cap for >=512 MiB low-ratio stream"
+            );
+            assert!(
+                plan.chunk_comp_bytes >= 3_800_000,
+                "skip_write={skip_write}: expected ~4 MiB nominal chunks (got {})",
+                plan.chunk_comp_bytes
+            );
+            assert!(plan.budgeted_total_bytes <= pool);
+        }
+
+        // Smaller < 512 MiB incompressible archive (256 MiB huge-incompressible) keeps 4 MiB L3 cap.
+        let small_incomp = compute_deflate_joint_plan(
+            8,
+            251 * 1024 * 1024,
+            256 * 1024 * 1024,
+            pool,
+            true,
+            &[],
+            false,
+            0,
+        )
+        .expect("huge-incompressible plan must succeed");
+        assert_eq!(small_incomp.max_chunk_out_bytes, UNHINTED_L3_CHUNK_CAP_BYTES);
+
+        // 3.3x compressible stream (single-huge-real) keeps 4 MiB L3 cap.
+        let comp_plan = compute_deflate_joint_plan(
+            8,
+            158 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            pool,
+            true,
+            &[],
+            false,
+            0,
+        )
+        .expect("single-huge-real plan must succeed");
+        assert_eq!(comp_plan.max_chunk_out_bytes, UNHINTED_L3_CHUNK_CAP_BYTES);
+
+        // 16T default 512 MiB pool where 8 MiB cap does not fit falls back cleanly to 4 MiB cap
+        // (avoids non-power-of-two 3.65 MiB nominal chunks that dropped stored_bypass on 16T).
+        let plan_16t = compute_deflate_joint_plan(
+            16,
+            sks_comp,
+            sks_uncomp,
+            pool,
+            true,
+            &[],
+            false,
+            0,
+        )
+        .expect("sksTradhojd04 16T plan must succeed");
+        assert_eq!(plan_16t.max_chunk_out_bytes, UNHINTED_L3_CHUNK_CAP_BYTES);
     }
 }

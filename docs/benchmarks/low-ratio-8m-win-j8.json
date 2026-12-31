@@ -1,0 +1,65 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-31T13:17:53.866042+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7",
+    "cpu_count_logical": 16,
+    "windows_info": [
+      "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+      "33190932480",
+      "DefenderRT=True OnAccess=True",
+      "Excl=N/A: Must be an administrator to view exclusions"
+    ],
+    "tool_versions": {
+      "unzippy-base-t": "unzippy 0.3.0",
+      "unzippy-t": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal",
+    "args_a": [
+      "-j",
+      "8"
+    ],
+    "args_b": [
+      "-j",
+      "8"
+    ]
+  },
+  "results": {
+    "huge-incompressible": {
+      "unzippy-base-t": {
+        "n": 21,
+        "median_s": 0.03421870002057403,
+        "p95_s": 0.04019770002923906,
+        "min_s": 0.033271700027398765,
+        "max_s": 0.04548119998071343,
+        "mad_s": 0.00039030006155371666,
+        "rel_sigma": 0.016910603585513797,
+        "noise": 0.004624922943892295,
+        "peak_rss_max": 63352832,
+        "page_faults_med": 21194,
+        "cpu_s_med": 0.25
+      },
+      "unzippy-t": {
+        "n": 21,
+        "median_s": 0.03991619998123497,
+        "p95_s": 0.04426750005222857,
+        "min_s": 0.03837510000448674,
+        "max_s": 0.04606750002130866,
+        "mad_s": 0.0007514000171795487,
+        "rel_sigma": 0.027909111237896248,
+        "noise": 0.007632932098199077,
+        "peak_rss_max": 125001728,
+        "page_faults_med": 44578,
+        "cpu_s_med": 0.25
+      },
+      "delta": -0.1665025251466393,
+      "combined_noise": 0.008924772526661906,
+      "gain_threshold": 0.05,
+      "regress_threshold": 0.02,
+      "verdict": "REGRESS",
+      "errors": {}
+    }
+  }
+}

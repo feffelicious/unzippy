@@ -1,0 +1,70 @@
+﻿{
+  "probe": "M5.1",
+  "description": "Bounded W=16 macro-segment -t mode (kill-gate: >= +15 pp direct output vs Wave 3C ring on uneven-binary-512m inside --max-mem)",
+  "results": [
+    {
+      "corpus": "uneven-binary-512m",
+      "comp_mib": 188.59,
+      "uncomp_mib": 512.00,
+      "skip_stored_profile": false,
+      "macro_segments": 16,
+      "stage_a_wall_ms": 0.14,
+      "baseline_win_wall_ms": 106.70,
+      "baseline_linux_wall_ms": 139.00,
+      "baseline_win_direct_pct": 60.49,
+      "caps": [
+        {"cap_mib": 4, "fits_512m_budget": true, "cleared_interior": 15, "stored_indep": 15, "fallback_exceeded_cap": 0, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": 0, "clearance_med_bytes": 0, "clearance_p90_bytes": 0, "clearance_max_bytes": 0, "marker_mib": 0.00, "direct_mib": 512.00, "direct_pct": 100.00, "baseline_direct_pct": 60.49, "delta_pp": 39.51, "zlib_cont_wall_ms": 46.22, "est_total_wall_ms": 46.36, "pass_15pp_gate": true},
+        {"cap_mib": 8, "fits_512m_budget": true, "cleared_interior": 15, "stored_indep": 15, "fallback_exceeded_cap": 0, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": 0, "clearance_med_bytes": 0, "clearance_p90_bytes": 0, "clearance_max_bytes": 0, "marker_mib": 0.00, "direct_mib": 512.00, "direct_pct": 100.00, "baseline_direct_pct": 60.49, "delta_pp": 39.51, "zlib_cont_wall_ms": 46.67, "est_total_wall_ms": 46.81, "pass_15pp_gate": true},
+        {"cap_mib": 16, "fits_512m_budget": true, "cleared_interior": 15, "stored_indep": 15, "fallback_exceeded_cap": 0, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": 0, "clearance_med_bytes": 0, "clearance_p90_bytes": 0, "clearance_max_bytes": 0, "marker_mib": 0.00, "direct_mib": 512.00, "direct_pct": 100.00, "baseline_direct_pct": 60.49, "delta_pp": 39.51, "zlib_cont_wall_ms": 45.67, "est_total_wall_ms": 45.82, "pass_15pp_gate": true}
+      ]
+    },
+    {
+      "corpus": "sync-flush-binary-512m",
+      "comp_mib": 106.17,
+      "uncomp_mib": 512.00,
+      "skip_stored_profile": false,
+      "macro_segments": 16,
+      "stage_a_wall_ms": 1.31,
+      "baseline_win_wall_ms": 92.70,
+      "baseline_linux_wall_ms": 115.40,
+      "baseline_win_direct_pct": 51.78,
+      "caps": [
+        {"cap_mib": 4, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 60.00, "direct_mib": 32.00, "direct_pct": 6.25, "baseline_direct_pct": 51.78, "delta_pp": -45.53, "zlib_cont_wall_ms": 21.99, "est_total_wall_ms": 23.30, "pass_15pp_gate": false},
+        {"cap_mib": 8, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 120.00, "direct_mib": 32.00, "direct_pct": 6.25, "baseline_direct_pct": 51.78, "delta_pp": -45.53, "zlib_cont_wall_ms": 29.95, "est_total_wall_ms": 31.25, "pass_15pp_gate": false},
+        {"cap_mib": 16, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 240.00, "direct_mib": 32.00, "direct_pct": 6.25, "baseline_direct_pct": 51.78, "delta_pp": -45.53, "zlib_cont_wall_ms": 59.69, "est_total_wall_ms": 60.99, "pass_15pp_gate": false}
+      ]
+    },
+    {
+      "corpus": "single-huge-real",
+      "comp_mib": 158.05,
+      "uncomp_mib": 1024.00,
+      "skip_stored_profile": true,
+      "macro_segments": 16,
+      "stage_a_wall_ms": 7.26,
+      "baseline_win_wall_ms": 125.10,
+      "baseline_linux_wall_ms": 139.20,
+      "baseline_win_direct_pct": 0.40,
+      "caps": [
+        {"cap_mib": 4, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 60.00, "direct_mib": 64.01, "direct_pct": 6.25, "baseline_direct_pct": 0.40, "delta_pp": 5.85, "zlib_cont_wall_ms": 47.52, "est_total_wall_ms": 54.78, "pass_15pp_gate": false},
+        {"cap_mib": 8, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 120.00, "direct_mib": 64.01, "direct_pct": 6.25, "baseline_direct_pct": 0.40, "delta_pp": 5.85, "zlib_cont_wall_ms": 47.87, "est_total_wall_ms": 55.13, "pass_15pp_gate": false},
+        {"cap_mib": 16, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 240.00, "direct_mib": 64.01, "direct_pct": 6.25, "baseline_direct_pct": 0.40, "delta_pp": 5.85, "zlib_cont_wall_ms": 66.63, "est_total_wall_ms": 73.89, "pass_15pp_gate": false}
+      ]
+    },
+    {
+      "corpus": "single-huge",
+      "comp_mib": 59.63,
+      "uncomp_mib": 2048.00,
+      "skip_stored_profile": true,
+      "macro_segments": 16,
+      "stage_a_wall_ms": 10.30,
+      "baseline_win_wall_ms": 194.10,
+      "baseline_linux_wall_ms": 229.40,
+      "baseline_win_direct_pct": 3.13,
+      "caps": [
+        {"cap_mib": 4, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 60.00, "direct_mib": 128.25, "direct_pct": 6.26, "baseline_direct_pct": 3.13, "delta_pp": 3.13, "zlib_cont_wall_ms": 19.03, "est_total_wall_ms": 29.33, "pass_15pp_gate": false},
+        {"cap_mib": 8, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 120.00, "direct_mib": 128.25, "direct_pct": 6.26, "baseline_direct_pct": 3.13, "delta_pp": 3.13, "zlib_cont_wall_ms": 25.97, "est_total_wall_ms": 36.27, "pass_15pp_gate": false},
+        {"cap_mib": 16, "fits_512m_budget": true, "cleared_interior": 0, "stored_indep": 0, "fallback_exceeded_cap": 15, "reached_end_or_failed": 0, "interior_total": 15, "clearance_min_bytes": null, "clearance_med_bytes": null, "clearance_p90_bytes": null, "clearance_max_bytes": null, "marker_mib": 240.00, "direct_mib": 128.25, "direct_pct": 6.26, "baseline_direct_pct": 3.13, "delta_pp": 3.13, "zlib_cont_wall_ms": 42.84, "est_total_wall_ms": 53.14, "pass_15pp_gate": false}
+      ]
+    }
+  ]
+}

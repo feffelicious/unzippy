@@ -1,0 +1,10 @@
+﻿{
+  "probe": "M5.5-hardkill",
+  "all_pass": true,
+  "results": [
+    {"fs": "ReFS", "alloc_bytes": 16777216, "written_bytes": 0, "child_exit_code": 99, "metadata_len": 0, "get_file_size_ex": 0, "pass": true},
+    {"fs": "ReFS", "alloc_bytes": 16777216, "written_bytes": 4096, "child_exit_code": 99, "metadata_len": 4096, "get_file_size_ex": 4096, "pass": true},
+    {"fs": "NTFS", "alloc_bytes": 16777216, "written_bytes": 0, "child_exit_code": 99, "metadata_len": 0, "get_file_size_ex": 0, "pass": true},
+    {"fs": "NTFS", "alloc_bytes": 16777216, "written_bytes": 4096, "child_exit_code": 99, "metadata_len": 4096, "get_file_size_ex": 4096, "pass": true}
+  ]
+}

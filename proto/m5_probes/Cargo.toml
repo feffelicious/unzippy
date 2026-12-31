@@ -1,0 +1,28 @@
+[package]
+name = "m5_probes"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone kill-gate probes for unzippy Plan v3 (M5.1, M5.2, M5.4, M5.5)"
+
+[dependencies]
+libdeflate-sys = "1"
+zlib-rs = "0.6"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

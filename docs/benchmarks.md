@@ -455,6 +455,35 @@ Runtime-dispatched BMI2 hot Deflate decoder/scanner, `4 MiB` unhinted L3 chunk c
 | **`3C`** | `small-nested` / `many-dirs` `-t -j 1` | Windows | 237.0 / 132.2 ms | **148.4 / 97.0 ms** | **+37.4% (1.60×) / +26.7% (1.36×)** | **PASS** — **`0.004` / `0.003` read calls/file** (~250×–366× coalescing!) |
 | **`3C`** | `small-nested` / `many-dirs` `-t` (`-j 1`) | Linux `ext4` | 32.1 / 26.4 (155.4 / 100.5) ms | **29.7 / 24.1 (134.8 / 87.4) ms** | **+7.3% / +8.8% (+13.2% / +13.1%)** | **PASS** — `0.016` (`0.003–0.004` `-j 1`) read calls/file; `dir-ordered-tree` & core controls FLAT (`mixed-tree` `11.9→12.9 ms`) |
 
+### Low-Ratio `>= 512 MiB` L3-Cap Exemption (Apple M2 `sksTradhojd04.zip` Fix)
+
+Wave 3A-2's `4 MiB` `UNHINTED_L3_CHUNK_CAP_BYTES` halved nominal chunks to `2 MiB` on `sksTradhojd04.zip` (`5.32 GiB`, `2%`-compressed), doubling splits (`1,361 → 2,722`), `find_cpu_ms` (`2.76s` CPU), early-handoff marker warmup (`478 MiB` vs `~240 MiB`), and `--seek-index` size (`85 MiB` vs `42.5 MiB`), slowing `-t` on Apple M2 from `2.31s` to `2.51s`.
+
+| Variant | Target Workload | OS / Threads | Baseline (`4 MiB` cap) | Candidate | Delta | Notes |
+|---|---|---|---:|---:|---:|---|
+| `16 MiB` limit (`4 MiB` nom.) | `huge-incompressible` (`256 MiB`) | Win / Linux `-j 8` | 33.7 / 29.1 ms | 40.7 / 33.3 ms | −21.0% / −14.4% | `cap=10.3 MiB` inflated RSS `2.57× / 1.73×` & faults `2.40× / 1.78×` |
+| `16 MiB` limit (`4 MiB` nom.) | `huge-incompressible` (`256 MiB`) | Win / Linux `-j 16` | 34.9 / 38.7 ms | 47.4 / 51.2 ms | −36.1% / −32.4% | `cap=7.3 MiB` gave `3.65 MiB` nominal, dropping `stored_bypass` |
+| Exact `8 MiB` cap (`4 MiB` nom.) | `sks-proxy-1g` (`1.0 GiB`, `1.019×`) | Linux `-j 8` | 102.4 ms *(dbg 87.2 ms)* | 109.7 ms *(dbg 80.4 ms)* | −7.1% FLAT *(dbg +7.8%)* | `find_cpu_ms` **−43%** (`28.3→16.1 ms`), `marker_mib` **−46%** (`1.3→0.7 MiB`), `splits` halved (`512→256`) |
+| Exact `8 MiB` cap | `sks-proxy-1g` (`1.0 GiB`, `1.019×`) | Linux `-j 16` | 76.7 ms | 109.8 ms | −43.1% | `cap=7.3 MiB < 8 MiB` gave `3.65 MiB` nominal, dropping `stored_bypass` (`470→126`) |
+| Exact `8 MiB` cap | `huge-incompressible` (`256 MiB`) | Win `-j 8` / `-j 16` | 34.2 / 35.7 ms | 39.9 / 47.9 ms | −16.7% / −34.0% | Startup page faults dominate `256 MiB` (`35 ms`) runs |
+
+**Final shipped rule:** Exempt `low_ratio && comp_size >= 512 * 1024 * 1024` (`uncomp_size * 2 < comp_size * 3`) to exact `8 MiB` cap / `4 MiB` nominal **only when `cap >= 8 MiB` fits inside the joint memory budget** (shrinking `ring_size` by 2-slot steps toward `wave_workers` in extract mode when needed). Preserves `256 MiB` `huge-incompressible` (`4 MiB` cap), compressible streams (`4 MiB` cap), and `16T` `512 MiB`-budget runs where `8 MiB` cannot fit (`4 MiB` cap), while restoring `sksTradhojd04.zip` on 8-core Apple M2 to `max_chunk_out_bytes = 8 MiB`, `4 MiB` nominal (`~1,361` splits, `42.5 MiB` `--seek-index`) in both `-t` and extract.
+
+## Plan v3 — Experimental Kill-Gate Probes (`M5.1`–`M5.7`)
+
+All runnable standalone probes live under [`proto/m5_probes/`](../proto/m5_probes/README.md) and [`proto/apfs_pos_probe/`](../proto/apfs_pos_probe/README.md). Only probes clearing their `docs/plan-v3.md` §4 kill-gates are integrated into `src/`; **0 of 7** cleared cross-corpus integration gates (all temporary `src/` prototypes were reverted cleanly).
+
+| Probe | Target & Hypothesis | Measured Result | Kill-Gate | Verdict |
+|---|---|---|---|---|
+| **`M5.1`** | Bounded `W=16` macro-segment `-t` mode (`4/8/16 MiB` prefix caps) | `sync-flush-binary-512m`, `single-huge-real`, `single-huge`: **`0/15` cleared** even at `16 MiB` (`100%` fallback). Synthetic repeating `uneven-binary-512m` hit `15/15` `stored_indep` (`46.4 ms`) only via phase-alignment onto `12 MiB` Stored sections (not marker clearance). | `>= +15 pp` direct via marker clearance on binary-heavy stream inside `--max-mem` | **FAIL** |
+| **`M5.2`** | Bijective dual-dict `libdeflate` oracle + AVX2 `_mm256_cmpeq_epi8` patch | Bijection + `0/1/32,767/32,768 B` edge tests PASS. Single-thread vs Wave 3C BMI2: `single-huge-real` **`0.60×`**, `single-huge` **`0.36×`**, `uneven-binary-512m` **`0.55×`**, `0%`-marker subset **`0.47×`**. Two `libdeflate` passes alone match/exceed baseline before patching. | `>= 1.25×` vs BMI2 marker+resolve on same chunks | **HARD FAIL** |
+| **`M5.3`** | macOS APFS positioned writes (`renameatx_np(RENAME_EXCL)`) | Standalone C probe written at [`proto/apfs_pos_probe/main.c`](../proto/apfs_pos_probe/main.c); cannot run APFS benchmark on Windows/WSL2 host. | APFS `K=4 >= 1.30×` + **explicit owner approval** for `.tmp` on `SIGKILL` | **DEFERRED** |
+| **`M5.4`** | AVX2 Stage A header prefilter + `pcmpeqw` Stored prefilter | `0` parity mismatches across all 4 corpora. `find_cpu_ms` cut: `single-huge-real` **−8.0%**, `single-huge` **−9.1%**, `uneven-binary-512m` **−15.2%**, `sync-flush-binary-512m` **−11.8%**. Rejection instrumentation showed ~70% of Stage A CPU is `ClTable::build`/`parse_dynamic_lengths` (`454k` candidates on `single-huge-real`). | `>= 20%` `find_cpu_ms` cut + `-t` wall-time win | **FAIL** |
+| **`M5.5`** | Windows `NtCreateFile` `AllocationSize` + stack `[u16; 260]` UTF-16 | Hard-kill EOF probe (`TerminateProcess` before `CloseHandle`): **4/4 PASS** on ReFS & NTFS (`0→0`, `4096→4096`). End-to-end A/B (`n=11`): **0/6** `GAIN` on ReFS (`FLAT` across all 6 corpora) and `+0.77% / −1.12% / +0.39%` `FLAT` on NTFS (`C:\`). | Hard-kill PASS + `>= 5%` end-to-end gain | **FAIL** |
+| **`M5.6a`** | `256 KiB` L2-hot tile-fused resolve + CRC + positioned write | Windows ReFS (`n=15`): `single-huge-real` **−11.5%**, `uneven-binary-512m` **−10.7%**, `sync-flush-binary-512m` **+2.2% FLAT**. Linux `ext4` vs `POS=off`: `+19.5% / +3.1%` **FLAT**. Linux `ext4` vs `POS=on`: `single-huge-real` **`+30.9% GAIN`** (`cpu −24.2%`, `pf −16.0%`), but `uneven-binary-512m` **−18.5% REGRESS**! *(Noted as future Linux-only follow-up if coalesced with larger/vectored writes.)* | `>= 8%` over Wave 2/3 without regressions | **FAIL** |
+| **`M5.6b`** | Linux `MADV_HUGEPAGE` on `>= 2 MiB` ring buffers | WSL 2 `ext4` (`n=15`): `single-huge-real` **−4.9% FLAT**, `single-huge` **−5.1% REGRESS**, `uneven-binary-512m` **−1.1% FLAT**, `sync-flush-binary-512m` **+0.6% FLAT**. `maxrss_kb` rose `131→154 MiB`, `minflt` rose `32k→58k`. | `>= 5%` on `-t` and RSS within cap | **FAIL** |
+| **`M5.7`** | Linux sliding `16 MiB` `POSIX_FADV_WILLNEED` cold readahead | WSL 2 `--cold-fadvise` (`n=9`): `-t` `−14.2% / −5.0% / −7.8%` **FLAT**; extract `+25.2%` **FLAT** / **−19.9% REGRESS** / **−10.2% REGRESS** (synchronous `WILLNEED` stalled coordinator). | `>= 10%` in `--cold-fadvise` lane | **FAIL** |
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |
@@ -555,6 +584,26 @@ Runtime-dispatched BMI2 hot Deflate decoder/scanner, `4 MiB` unhinted L3 chunk c
 | [`wave3c-verify-linux.json`](./benchmarks/wave3c-verify-linux.json) | `2026-12-31` | Wave `3C` global LFH-ordered `-t` gate + `read_calls` telemetry (Linux `ext4`) |
 | [`wave3c-j1-verify-linux.json`](./benchmarks/wave3c-j1-verify-linux.json) | `2026-12-31` | Wave `3C` `-j 1 -t` cross-directory coalescing gate (Linux `ext4`) |
 | [`wave3c-extract-control-linux.json`](./benchmarks/wave3c-extract-control-linux.json) | `2026-12-31` | Wave `3C` extract non-regression control (Linux `ext4`) |
+| [`m5-1-macro-segment.json`](./benchmarks/m5-1-macro-segment.json) | `2026-12-31` | Probe `M5.1` bounded `W=16` macro-segment `-t` probe (FAIL) |
+| [`m5-2-dual-dict-oracle.json`](./benchmarks/m5-2-dual-dict-oracle.json) | `2026-12-31` | Probe `M5.2` bijective dual-dict `libdeflate` oracle + AVX2 patch (HARD FAIL) |
+| [`m5-4-stage-a-prefilter.json`](./benchmarks/m5-4-stage-a-prefilter.json) | `2026-12-31` | Probe `M5.4` Stage A rejection stats + AVX2 header/Stored prefilter (FAIL) |
+| [`m5-5-win-ntcreate-hardkill.json`](./benchmarks/m5-5-win-ntcreate-hardkill.json) | `2026-12-31` | Probe `M5.5` Windows `NtCreateFile` `AllocationSize` hard-kill EOF safety (4/4 PASS) |
+| [`m5-5-win-refs.json`](./benchmarks/m5-5-win-refs.json) | `2026-12-31` | Probe `M5.5` Windows `ReFS` end-to-end A/B gate (0/6 GAIN, FAIL) |
+| [`m5-5-win-ntfs.json`](./benchmarks/m5-5-win-ntfs.json) | `2026-12-31` | Probe `M5.5` Windows `NTFS` (`C:\`) end-to-end A/B gate (0/3 GAIN, FAIL) |
+| [`m5-6a-tile-fused-win.json`](./benchmarks/m5-6a-tile-fused-win.json) | `2026-12-31` | Probe `M5.6a` `256 KiB` tile-fused resolve+CRC+write on Windows `ReFS` (FAIL) |
+| [`m5-6a-tile-fused-linux.json`](./benchmarks/m5-6a-tile-fused-linux.json) | `2026-12-31` | Probe `M5.6a` on Linux `ext4` vs `POS=off` (FLAT, FAIL) |
+| [`m5-6a-tile-fused-linux-vs-pos.json`](./benchmarks/m5-6a-tile-fused-linux-vs-pos.json) | `2026-12-31` | Probe `M5.6a` on Linux `ext4` vs `POS=on` (`+30.9%` `single-huge-real`, `−18.5%` `uneven-binary-512m`) |
+| [`m5-6b-thp-linux.json`](./benchmarks/m5-6b-thp-linux.json) | `2026-12-31` | Probe `M5.6b` Linux `MADV_HUGEPAGE` ring buffers (FAIL) |
+| [`m5-7-cold-readahead-verify-linux.json`](./benchmarks/m5-7-cold-readahead-verify-linux.json) | `2026-12-31` | Probe `M5.7` Linux `--cold-fadvise` `POSIX_FADV_WILLNEED` `-t` (FAIL) |
+| [`m5-7-cold-readahead-linux.json`](./benchmarks/m5-7-cold-readahead-linux.json) | `2026-12-31` | Probe `M5.7` Linux `--cold-fadvise` `POSIX_FADV_WILLNEED` extract (FAIL) |
+| [`low-ratio-varA-t-j8-win.json`](./benchmarks/low-ratio-varA-t-j8-win.json) | `2026-12-31` | Low-ratio `16 MiB` limit probe on `huge-incompressible -t -j 8` (Windows) |
+| [`low-ratio-varA-t-j16-win.json`](./benchmarks/low-ratio-varA-t-j16-win.json) | `2026-12-31` | Low-ratio `16 MiB` limit probe on `huge-incompressible -t` (Windows `16T`) |
+| [`low-ratio-varA-t-j8-linux.json`](./benchmarks/low-ratio-varA-t-j8-linux.json) | `2026-12-31` | Low-ratio `16 MiB` limit probe on `huge-incompressible -t -j 8` (Linux) |
+| [`low-ratio-varA-t-j16-linux.json`](./benchmarks/low-ratio-varA-t-j16-linux.json) | `2026-12-31` | Low-ratio `16 MiB` limit probe on `huge-incompressible -t` (Linux `16T`) |
+| [`low-ratio-8m-win-j8.json`](./benchmarks/low-ratio-8m-win-j8.json) | `2026-12-31` | Low-ratio exact `8 MiB` cap probe on `huge-incompressible -t -j 8` (Windows) |
+| [`low-ratio-8m-win-j16.json`](./benchmarks/low-ratio-8m-win-j16.json) | `2026-12-31` | Low-ratio exact `8 MiB` cap probe on `huge-incompressible -t` (Windows `16T`) |
+| [`low-ratio-8m-proxy-j8-linux.json`](./benchmarks/low-ratio-8m-proxy-j8-linux.json) | `2026-12-31` | Low-ratio exact `8 MiB` cap probe on `1 GiB` `1.019×` proxy `-t -j 8` (Linux) |
+| [`low-ratio-8m-proxy-j16-linux.json`](./benchmarks/low-ratio-8m-proxy-j16-linux.json) | `2026-12-31` | Low-ratio exact `8 MiB` cap probe on `1 GiB` `1.019×` proxy `-t` (Linux `16T`) |
 
 ## Reproducing
 

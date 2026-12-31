@@ -1,0 +1,59 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-31T13:14:57.954460+00:00",
+    "os": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "cpu_count_logical": 16,
+    "tool_versions": {
+      "unzippy-base-t": "unzippy 0.3.0",
+      "unzippy-t": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal",
+    "args_a": [
+      "-j",
+      "8"
+    ],
+    "args_b": [
+      "-j",
+      "8"
+    ]
+  },
+  "results": {
+    "huge-incompressible": {
+      "unzippy-base-t": {
+        "n": 25,
+        "median_s": 0.029074385000001257,
+        "p95_s": 0.03407255100000128,
+        "min_s": 0.026419824000001313,
+        "max_s": 0.04433159099999884,
+        "mad_s": 0.0012013580000029833,
+        "rel_sigma": 0.06126125697256695,
+        "noise": 0.015355746672743633,
+        "peak_rss_max": 44032000,
+        "page_faults_med": 10081,
+        "cpu_s_med": 0.17454199999999997
+      },
+      "unzippy-t": {
+        "n": 25,
+        "median_s": 0.03326869900000062,
+        "p95_s": 0.050902636,
+        "min_s": 0.02914957700000187,
+        "max_s": 0.06297697099999766,
+        "mad_s": 0.0020509490000009123,
+        "rel_sigma": 0.09139933567589449,
+        "noise": 0.022910157480519715,
+        "peak_rss_max": 76218368,
+        "page_faults_med": 17984,
+        "cpu_s_med": 0.194857
+      },
+      "delta": -0.14426148652840584,
+      "combined_noise": 0.0275803239948281,
+      "gain_threshold": 0.0827409719844843,
+      "regress_threshold": 0.0551606479896562,
+      "verdict": "REGRESS",
+      "errors": {}
+    }
+  }
+}
