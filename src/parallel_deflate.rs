@@ -7805,7 +7805,22 @@ mod tests {
                 c.store(true, Ordering::Relaxed);
             }
             if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
+                // Wait deterministically for at least one higher-offset chunk to finish so
+                // slow debug CI runners never flake, while fast runs proceed in <= 2 ms.
+                let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                while Instant::now() < deadline {
+                    if self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .extents
+                        .iter()
+                        .any(|&(off, _)| off > 0)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
             let mut st = self.state.lock().unwrap();
             let end = offset.saturating_add(data.len() as u64);
@@ -7890,13 +7905,13 @@ mod tests {
         let archive = ArchiveFile::open(&tmp_path).unwrap();
         let cancel = AtomicBool::new(false);
 
-        // 1) Unhinted (with marker resolution + 30 ms delay on offset==0 so later chunks finish first).
+        // 1) Unhinted (with marker resolution + deterministic wait on offset==0 so later chunks finish first).
         let st1 = std::sync::Arc::new(Mutex::new(MockPosState {
             buf: Vec::new(),
             extents: Vec::new(),
             max_end_seen: 0,
             fail_after_bytes: None,
-            delay_zero_ms: 30,
+            delay_zero_ms: 2_000,
             wrote_bytes: 0,
             cancel_on_first_write: None,
         }));
@@ -7948,7 +7963,7 @@ mod tests {
             extents: Vec::new(),
             max_end_seen: 0,
             fail_after_bytes: None,
-            delay_zero_ms: 30,
+            delay_zero_ms: 2_000,
             wrote_bytes: 0,
             cancel_on_first_write: None,
         }));
