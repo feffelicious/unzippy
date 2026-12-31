@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "unzippy"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Fast, safe, multi-threaded .zip extractor"
 

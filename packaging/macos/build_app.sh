@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.4.0"
+VERSION="0.5.0"
 CLI_PATH=""
 OUT_DIR="dist"
 UNIVERSAL=0
@@ -79,10 +79,11 @@ if [[ "${MAKE_DMG}" -eq 1 ]]; then
   ln -s /Applications "${DMG_STAGE}/Applications"
   SUFFIX="native"
   [[ "${UNIVERSAL}" -eq 1 ]] && SUFFIX="universal"
-  DMG_PATH="${OUT_DIR}/Unzippy-v${VERSION}-${SUFFIX}.dmg"
+  DMG_NAME="Unzippy-v${VERSION}-${SUFFIX}.dmg"
+  DMG_PATH="${OUT_DIR}/${DMG_NAME}"
   rm -f "${DMG_PATH}"
   hdiutil create -volname "Unzippy" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}" >/dev/null
-  shasum -a 256 "${DMG_PATH}" > "${DMG_PATH}.sha256"
+  (cd "${OUT_DIR}" && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
   rm -rf "${DMG_STAGE}"
   echo "Created ${DMG_PATH}"
 fi

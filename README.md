@@ -33,19 +33,19 @@ Download the latest archive from [Releases](https://github.com/feffelicious/unzi
 **macOS (Apple Silicon / Intel):**
 ```sh
 ARCH=$([ "$(uname -m)" = "arm64" ] && echo "aarch64" || echo "x86_64")
-curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.4.0-${ARCH}-apple-darwin.tar.gz" | tar -xz
-./unzippy-v0.4.0-${ARCH}-apple-darwin/unzippy --version
+curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.5.0-${ARCH}-apple-darwin.tar.gz" | tar -xz
+./unzippy-v0.5.0-${ARCH}-apple-darwin/unzippy --version
 ```
 
 **Linux (`x86_64`):**
 ```sh
-curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.4.0-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
-./unzippy-v0.4.0-x86_64-unknown-linux-gnu/unzippy --version
+curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.5.0-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
+./unzippy-v0.5.0-x86_64-unknown-linux-gnu/unzippy --version
 ```
 
 **Windows (PowerShell `x86_64`):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.4.0-x86_64-pc-windows-msvc.zip" -OutFile unzippy.zip
+Invoke-WebRequest -Uri "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.5.0-x86_64-pc-windows-msvc.zip" -OutFile unzippy.zip
 Expand-Archive unzippy.zip -DestinationPath .\unzippy-bin -Force
 .\unzippy-bin\unzippy.exe --version
 ```
