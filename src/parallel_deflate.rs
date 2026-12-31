@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -7,8 +8,20 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::codec::{LibdeflateDecoder, RawDecompressStatus, crc32_update, crc32_whole};
 use crate::error::{Result, UnzippyError};
+use crate::fs::AsyncPositionedHandle;
 use crate::io::{ArchiveFile, ArchiveReader};
 use crate::seek_index::{MAX_SIDECAR_BYTES, MAX_SPLITS_PER_ENTRY, SeekIndexStore, SeekSplit};
+
+pub(crate) trait PositionedSink: Send {
+    fn write_all_at(&mut self, offset: u64, data: &[u8], entry_display: &str) -> Result<()>;
+}
+
+impl PositionedSink for AsyncPositionedHandle {
+    #[inline]
+    fn write_all_at(&mut self, offset: u64, data: &[u8], entry_display: &str) -> Result<()> {
+        AsyncPositionedHandle::write_all_at(self, offset, data, entry_display)
+    }
+}
 
 const WINDOW_SIZE: usize = 32 * 1024;
 const INPLACE_HEADROOM: usize = WINDOW_SIZE + 64; // 5-byte Stored dict header + 32 KiB dict + align prefix
@@ -2439,6 +2452,12 @@ struct WaveSlot {
     used_hint_idx: Option<usize>,
     tried_with_known_tail: bool,
     overflow: bool,
+    /// Wave 2: verified logical output byte offset reserved at `k_tail` (explicitly distinct
+    /// from buffer-internal `out_offset` / `body_offset`).
+    file_offset: u64,
+    /// Wave 2: exact chunk byte length computed at `k_tail` (`out_len + body_len` or
+    /// `prefix.len() + body_len`), asserted equal at `k_commit`.
+    expected_chunk_bytes: u64,
 }
 
 impl WaveSlot {
@@ -2468,6 +2487,8 @@ impl WaveSlot {
             used_hint_idx: None,
             tried_with_known_tail: false,
             overflow: false,
+            file_offset: 0,
+            expected_chunk_bytes: 0,
         }
     }
 
@@ -2493,6 +2514,8 @@ impl WaveSlot {
         self.used_hint_idx = None;
         self.tried_with_known_tail = false;
         self.overflow = false;
+        self.file_offset = 0;
+        self.expected_chunk_bytes = 0;
     }
 
     fn extract_tail_u16_from(&mut self, body_slice: &[u8]) {
@@ -3100,6 +3123,13 @@ enum SlotState {
         k: usize,
         epoch: u64,
     },
+    /// Wave 2: verified bytes are ready to dispatch out-of-order to the K-handle positioned
+    /// writer pool at exact logical `offset` (reserved by `tail_out_offset` at `k_tail`).
+    ReadyToWrite {
+        k: usize,
+        epoch: u64,
+        offset: u64,
+    },
     ReadyToCommit {
         k: usize,
         epoch: u64,
@@ -3167,6 +3197,13 @@ struct WriteChunk {
     out_off: usize,
     body: Vec<u8>,
     body_off: usize,
+    file_offset: u64,
+}
+
+struct PosWriteQueueInner {
+    queue: VecDeque<WriteChunk>,
+    closed: bool,
+    err: Option<UnzippyError>,
 }
 
 /// M2.3: Require `ratio * MIN_CHUNK_COMP_BYTES <= granted_cap / 2` in exact integer arithmetic.
@@ -3342,9 +3379,26 @@ fn compute_deflate_joint_plan(
     skip_write: bool,
     hint_splits: &[SeekSplit],
     high_ratio_verify: bool,
+    pos_writers: usize,
 ) -> Option<DeflateJointPlan> {
     let has_hints = !hint_splits.is_empty();
     let total_comp_bits = usize::try_from(comp_size.saturating_mul(8)).ok()?;
+    // Wave 2: Carve positioned writer threads out of the granted worker budget so
+    // `compute_workers + pos_writers <= workers` (at least 2 compute workers when eligible).
+    let effective_workers = if !skip_write && pos_writers > 0 {
+        workers.saturating_sub(pos_writers).max(2)
+    } else {
+        workers
+    };
+    let desired_wq = |w: usize| -> usize {
+        if skip_write {
+            0
+        } else if pos_writers > 0 {
+            (pos_writers + 2).clamp(4, 8)
+        } else {
+            w.clamp(2, 6)
+        }
+    };
 
     // Carve an overflow retry reserve when the pool has comfortable headroom (`0.2` / `0.2b`).
     let mut overflow_reserve_bytes = if shared_pool_cap >= 96 * 1024 * 1024 {
@@ -3392,7 +3446,7 @@ fn compute_deflate_joint_plan(
             .clamp(MIN_COMP_READ_CAP_BYTES, MAX_CHUNK_COMP_BYTES as usize);
 
         for &reserve in &[overflow_reserve_bytes, 0usize] {
-            let mut wave_workers = workers.clamp(1, max_ring);
+            let mut wave_workers = effective_workers.clamp(1, max_ring);
             loop {
                 let comp_cap_limit = (shared_pool_cap / 4)
                     .checked_div(wave_workers.max(1))
@@ -3405,7 +3459,7 @@ fn compute_deflate_joint_plan(
                     let min_r = (wave_workers + 4).min(max_ring);
                     ((wave_workers * 2).clamp(min_r, max_ring), 0usize)
                 } else {
-                    let wq = wave_workers.clamp(2, 6);
+                    let wq = desired_wq(wave_workers);
                     let min_r = (wave_workers + 2).min(max_ring);
                     ((wave_workers * 2).clamp(min_r, max_ring), wq)
                 };
@@ -3485,7 +3539,7 @@ fn compute_deflate_joint_plan(
     .clamp(MIN_CHUNK_COMP_BYTES, MAX_CHUNK_COMP_BYTES);
 
     let mut chunk_comp_bytes = initial_chunk_comp;
-    let mut wave_workers = workers.clamp(1, MAX_RING_SLOTS);
+    let mut wave_workers = effective_workers.clamp(1, MAX_RING_SLOTS);
     let mut final_plan: Option<DeflateJointPlan> = None;
 
     for _iter in 0..4 {
@@ -3535,7 +3589,7 @@ fn compute_deflate_joint_plan(
                 );
                 (r, 0, cap)
             } else {
-                let wq = w_clamped.clamp(2, 6);
+                let wq = desired_wq(w_clamped);
                 let min_r = (w_clamped + 2).min(max_r);
                 let mut r = (w_clamped * 2).clamp(min_r, max_r);
                 while r > w_clamped
@@ -3626,7 +3680,13 @@ fn compute_deflate_joint_plan(
             while wave_workers > 2 && cap < expected_out.saturating_mul(2) {
                 wave_workers = (wave_workers - 1).max(2);
                 ring_size = ring_size.min(wave_workers);
-                wq = if skip_write { 0 } else { wave_workers.clamp(2, 4) };
+                wq = if skip_write {
+                    0
+                } else if pos_writers > 0 {
+                    (pos_writers + 2).clamp(2, 8).min(wq)
+                } else {
+                    wave_workers.clamp(2, 4)
+                };
                 cap = max_chunk_cap_for_joint_budget(
                     shared_pool_cap,
                     wave_workers,
@@ -3692,7 +3752,8 @@ fn compute_deflate_joint_plan(
     final_plan
 }
 
-/// per-chunk overlapped writer.
+/// Parallel DEFLATE decode with single ordered output callback (used for `-t`,
+/// small files, macOS, and fallback when positioned writes are unavailable).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_deflate_parallel<F>(
     archive: &ArchiveFile,
@@ -3708,15 +3769,138 @@ pub fn decode_deflate_parallel<F>(
     entry_name: &str,
     cancel: &AtomicBool,
     progress: Option<&AtomicU64>,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<ParallelDeflateOutcome>
 where
     F: FnMut(&[u8]) -> Result<()> + Send,
+{
+    decode_deflate_parallel_inner::<F, AsyncPositionedHandle>(
+        archive,
+        data_offset,
+        comp_size,
+        uncomp_size,
+        expected_crc,
+        workers,
+        shared_pool_cap,
+        skip_write,
+        seek_hints,
+        record_seek_max_bytes,
+        entry_name,
+        cancel,
+        progress,
+        Some(on_chunk),
+        None,
+    )
+}
+
+/// Wave 2: Parallel DEFLATE decode with K-handle out-of-order positioned writes
+/// (`pwrite` on Linux `O_TMPFILE`, `FILE_FLAG_OVERLAPPED` on Windows).
+/// Logical offsets are reserved strictly in order via `tail_out_offset` at `k_tail`,
+/// asserted equal to `total_written` at `k_commit`, and any sequential recovery after a
+/// positioned write emits strictly via `write_all_at` starting at verified `total_written`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_deflate_parallel_positioned(
+    archive: &ArchiveFile,
+    data_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
+    workers: usize,
+    shared_pool_cap: usize,
+    seek_hints: Option<&[SeekSplit]>,
+    record_seek_max_bytes: usize,
+    handles: &mut [AsyncPositionedHandle],
+    entry_name: &str,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicU64>,
+) -> Result<ParallelDeflateOutcome> {
+    decode_deflate_parallel_with_positioned(
+        archive,
+        data_offset,
+        comp_size,
+        uncomp_size,
+        expected_crc,
+        workers,
+        shared_pool_cap,
+        seek_hints,
+        record_seek_max_bytes,
+        handles,
+        entry_name,
+        cancel,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_deflate_parallel_with_positioned<S: PositionedSink>(
+    archive: &ArchiveFile,
+    data_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
+    workers: usize,
+    shared_pool_cap: usize,
+    seek_hints: Option<&[SeekSplit]>,
+    record_seek_max_bytes: usize,
+    handles: &mut [S],
+    entry_name: &str,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicU64>,
+) -> Result<ParallelDeflateOutcome> {
+    if handles.is_empty() {
+        return Ok(ParallelDeflateOutcome::FallbackToSerial);
+    }
+    decode_deflate_parallel_inner::<fn(&[u8]) -> Result<()>, S>(
+        archive,
+        data_offset,
+        comp_size,
+        uncomp_size,
+        expected_crc,
+        workers,
+        shared_pool_cap,
+        false,
+        seek_hints,
+        record_seek_max_bytes,
+        entry_name,
+        cancel,
+        progress,
+        None,
+        Some(handles),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_deflate_parallel_inner<F, S>(
+    archive: &ArchiveFile,
+    data_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
+    workers: usize,
+    shared_pool_cap: usize,
+    skip_write: bool,
+    seek_hints: Option<&[SeekSplit]>,
+    record_seek_max_bytes: usize,
+    entry_name: &str,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicU64>,
+    mut on_chunk: Option<F>,
+    mut positioned_handles: Option<&mut [S]>,
+) -> Result<ParallelDeflateOutcome>
+where
+    F: FnMut(&[u8]) -> Result<()> + Send,
+    S: PositionedSink,
 {
     if workers < 2 || shared_pool_cap < MIN_SHARED_POOL_BYTES || comp_size < MIN_CHUNK_COMP_BYTES * 2
     {
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
+    let pos_writers = if !skip_write {
+        positioned_handles.as_ref().map_or(0, |h| h.len())
+    } else {
+        0
+    };
+    let is_positioned = pos_writers > 0;
     let total_comp_bits = usize::try_from(comp_size.saturating_mul(8)).unwrap_or(usize::MAX);
     if total_comp_bits == usize::MAX {
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
@@ -3742,7 +3926,7 @@ where
     };
     let has_hints = !hint_splits.is_empty();
 
-    // Wave 0.1 + 0.2 + 0.2b + 0.3: Joint live-memory planning across ALL buffers.
+    // Wave 0.1 + 0.2 + 0.2b + 0.3 + Wave 2: Joint live-memory planning across ALL buffers.
     let Some(DeflateJointPlan {
         wave_workers,
         ring_size,
@@ -3760,6 +3944,7 @@ where
         skip_write,
         hint_splits,
         high_ratio_verify,
+        pos_writers,
     )
     else {
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
@@ -3880,6 +4065,12 @@ where
     let mut tail_len = 0usize;
     let mut running_crc = 0u32;
     let mut total_written = 0u64;
+    // Wave 2: Dedicated logical output offset reservation cursor maintained strictly inside
+    // `k_tail` (and synced on `pending_oversize_kt` once `k_commit == kt`); never derived
+    // from `total_written`, which advances later in `k_commit`.
+    let mut tail_out_offset = 0u64;
+    let mut pos_bytes_queued = 0u64;
+    let pos_bytes_written = AtomicU64::new(0);
     let mut parallel_bytes = 0u64;
     let mut committed_chunks = 0usize;
     let mut recoveries = 0usize;
@@ -3898,7 +4089,8 @@ where
     let mut overflow_comp_buf: Vec<u8> = Vec::new();
     let mut overflow_out_buf: Vec<u8> = Vec::new();
 
-    // Per-chunk streaming writer channel (`!skip_write`).
+    // Per-chunk streaming writer channel (`!skip_write`, ordered mode) + shared recycled buffer pool
+    // (used identically by ordered and Wave 2 positioned writers to enforce strict `--max-mem`).
     let writer_chan_cap = writer_queue_cap.max(1);
     let (to_writer_tx, to_writer_rx) = std::sync::mpsc::sync_channel::<WriteChunk>(writer_chan_cap);
     let (recycled_tx, recycled_rx) =
@@ -3908,33 +4100,119 @@ where
             let _ = recycled_tx.send((Vec::new(), Vec::new()));
         }
     }
+    let pos_queue = (
+        Mutex::new(PosWriteQueueInner {
+            queue: VecDeque::with_capacity(writer_chan_cap),
+            closed: false,
+            err: None,
+        }),
+        Condvar::new(),
+    );
 
     let mut fallback_writer: Option<F> = None;
     let mut writer_err: Option<UnzippyError> = None;
 
     std::thread::scope(|s| {
-        let writer_handle = if !skip_write {
+        let writer_handle = if !skip_write && !is_positioned {
+            let mut cb = on_chunk.take().expect("ordered callback required when !is_positioned");
+            let r_tx = recycled_tx.clone();
             Some(s.spawn(move || -> (F, Option<UnzippyError>) {
                 while let Ok(mut wc) = to_writer_rx.recv() {
                     if wc.out_off < wc.out.len()
-                        && let Err(e) = on_chunk(&wc.out[wc.out_off..])
+                        && let Err(e) = cb(&wc.out[wc.out_off..])
                     {
-                        return (on_chunk, Some(e));
+                        return (cb, Some(e));
                     }
                     if wc.body_off < wc.body.len()
-                        && let Err(e) = on_chunk(&wc.body[wc.body_off..])
+                        && let Err(e) = cb(&wc.body[wc.body_off..])
                     {
-                        return (on_chunk, Some(e));
+                        return (cb, Some(e));
                     }
                     wc.out.clear();
                     wc.body.clear();
-                    let _ = recycled_tx.send((wc.out, wc.body));
+                    let _ = r_tx.send((wc.out, wc.body));
                 }
-                (on_chunk, None)
+                (cb, None)
             }))
         } else {
             None
         };
+
+        let mut pos_writer_handles = Vec::with_capacity(pos_writers);
+        if is_positioned
+            && let Some(handles) = positioned_handles.as_deref_mut()
+        {
+            for handle in handles.iter_mut() {
+                let (pq_mu, pq_cv) = &pos_queue;
+                let (s_mu, s_cv) = &sched_state;
+                let r_tx = recycled_tx.clone();
+                let written_ref = &pos_bytes_written;
+                pos_writer_handles.push(s.spawn(move || {
+                    loop {
+                        let wc = {
+                            let mut q = pq_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if q.err.is_some() {
+                                    return;
+                                }
+                                if let Some(wc) = q.queue.pop_front() {
+                                    break wc;
+                                }
+                                if q.closed {
+                                    return;
+                                }
+                                q = pq_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let mut off = wc.file_offset;
+                        let mut wrote_this = 0u64;
+                        let mut res: Result<()> = Ok(());
+                        if wc.out_off < wc.out.len() {
+                            let slice = &wc.out[wc.out_off..];
+                            res = handle.write_all_at(off, slice, entry_name);
+                            if res.is_ok() {
+                                off += slice.len() as u64;
+                                wrote_this += slice.len() as u64;
+                            }
+                        }
+                        if res.is_ok() && wc.body_off < wc.body.len() {
+                            let slice = &wc.body[wc.body_off..];
+                            res = handle.write_all_at(off, slice, entry_name);
+                            if res.is_ok() {
+                                wrote_this += slice.len() as u64;
+                            }
+                        }
+                        let mut out_buf = wc.out;
+                        let mut body_buf = wc.body;
+                        out_buf.clear();
+                        body_buf.clear();
+                        if let Err(e) = res {
+                            {
+                                let mut q = pq_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                if q.err.is_none() {
+                                    q.err = Some(e);
+                                }
+                                q.closed = true;
+                                while let Some(mut rem) = q.queue.pop_front() {
+                                    rem.out.clear();
+                                    rem.body.clear();
+                                    let _ = r_tx.send((rem.out, rem.body));
+                                }
+                                pq_cv.notify_all();
+                            }
+                            let _ = r_tx.send((out_buf, body_buf));
+                            let mut sched = s_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            sched.aborted = true;
+                            s_cv.notify_all();
+                            return;
+                        }
+                        written_ref.fetch_add(wrote_this, Ordering::Release);
+                        let _ = r_tx.send((out_buf, body_buf));
+                        s_cv.notify_all();
+                    }
+                }));
+            }
+        }
 
         let mut worker_handles = Vec::with_capacity(wave_workers);
         for reader in readers {
@@ -4134,7 +4412,7 @@ where
                             } else {
                                 None
                             };
-                            let ok = {
+                            let (ok, file_offset, has_bytes) = {
                                 let mut slot_guard =
                                     slots_ref[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
                                 let slot = &mut *slot_guard;
@@ -4191,7 +4469,7 @@ where
                                         }
                                     }
                                 }
-                                slot.ok
+                                (slot.ok, slot.file_offset, slot.out_len > 0 || slot.body_len > 0)
                             };
                             if let Some(t) = t0 {
                                 res_ns_ref.fetch_add(
@@ -4201,7 +4479,15 @@ where
                             }
                             let mut sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
                             sched.slot_states[k % ring_size] = if ok {
-                                SlotState::ReadyToCommit { k, epoch }
+                                if is_positioned && has_bytes {
+                                    SlotState::ReadyToWrite {
+                                        k,
+                                        epoch,
+                                        offset: file_offset,
+                                    }
+                                } else {
+                                    SlotState::ReadyToCommit { k, epoch }
+                                }
                             } else {
                                 SlotState::Failed {
                                     k,
@@ -4583,6 +4869,7 @@ where
                             tried_known,
                             used_hint_idx,
                             tail_copy,
+                            chunk_len,
                         ) = {
                             let slot =
                                 slots[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
@@ -4596,6 +4883,7 @@ where
                             } else {
                                 0
                             };
+                            let clen = (slot.out_len as u64).saturating_add(slot.body_len as u64);
                             (
                                 ok,
                                 slot.start_bit,
@@ -4604,6 +4892,7 @@ where
                                 slot.tried_with_known_tail,
                                 slot.used_hint_idx,
                                 tc,
+                                clen,
                             )
                         };
                         let _ = start_bit;
@@ -4617,6 +4906,38 @@ where
                             }
                         };
                         if ok && hint_tail_valid {
+                            // Wave 2 pre-write bounds check BEFORE reserving `tail_out_offset`
+                            // or queueing any positioned write.
+                            let Some(next_tail_off) = tail_out_offset.checked_add(chunk_len) else {
+                                outcome = Err(UnzippyError::runtime_entry(
+                                    entry_name,
+                                    "output size overflow",
+                                ));
+                                sched.aborted = true;
+                                sched_cv.notify_all();
+                                break;
+                            };
+                            if next_tail_off > uncomp_size {
+                                outcome = Err(UnzippyError::runtime_entry(
+                                    entry_name,
+                                    format!(
+                                        "DEFLATE stream exceeds declared uncompressed size {uncomp_size}"
+                                    ),
+                                ));
+                                sched.aborted = true;
+                                sched_cv.notify_all();
+                                break;
+                            }
+                            let chunk_offset = tail_out_offset;
+                            tail_out_offset = next_tail_off;
+                            {
+                                let mut slot = slots[k % ring_size]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                slot.file_offset = chunk_offset;
+                                slot.expected_chunk_bytes = chunk_len;
+                            }
+
                             if used_hint_idx.is_some() {
                                 hint_chunks_verified += 1;
                                 consecutive_hint_retries = 0;
@@ -4643,8 +4964,15 @@ where
                                     record_seek_max_bytes,
                                 );
                             }
-                            sched.slot_states[k % ring_size] =
-                                SlotState::ReadyToCommit { k, epoch };
+                            sched.slot_states[k % ring_size] = if is_positioned && chunk_len > 0 {
+                                SlotState::ReadyToWrite {
+                                    k,
+                                    epoch,
+                                    offset: chunk_offset,
+                                }
+                            } else {
+                                SlotState::ReadyToCommit { k, epoch }
+                            };
                             if saw_bfinal {
                                 sched.bfinal_at_k = Some(k);
                             }
@@ -4714,14 +5042,14 @@ where
                         }
                     }
                     SlotState::DecodedMarkers { k, epoch } if k == kt && epoch == cur_gen => {
-                        let (ok, end_bit, saw_bfinal, prefix_empty) = {
+                        let (ok, end_bit, saw_bfinal, prefix_empty, chunk_len) = {
                             let mut slot =
                                 slots[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
                             if !slot.ok
                                 || slot.start_bit != verified_bit
                                 || (slot.max_win_dist as usize) > tail_len
                             {
-                                (false, 0, false, false)
+                                (false, 0, false, false, 0u64)
                             } else {
                                 let tlen_u16 = slot.tail_u16.len();
                                 let mut marker_ok = true;
@@ -4740,23 +5068,58 @@ where
                                     }
                                 }
                                 if !marker_ok {
-                                    (false, 0, false, false)
+                                    (false, 0, false, false, 0u64)
                                 } else {
+                                    // Wave 2 invariant: for marker chunks, `slot.out_len` stays 0
+                                    // until Resolve completes; always use `prefix.len() + body_len`.
+                                    let clen = (slot.prefix.len() as u64)
+                                        .saturating_add(slot.body_len as u64);
                                     if tail_len > 0 {
                                         slot.win_before[..tail_len]
                                             .copy_from_slice(&tail_window[..tail_len]);
                                     }
                                     slot.win_before_len = tail_len;
-                                    update_tail_window(
-                                        &mut tail_window,
-                                        &mut tail_len,
-                                        &resolve_tmp[..tlen_u16],
-                                    );
-                                    (true, slot.end_bit, slot.saw_bfinal, slot.prefix.is_empty())
+                                    (true, slot.end_bit, slot.saw_bfinal, slot.prefix.is_empty(), clen)
                                 }
                             }
                         };
                         if ok {
+                            // Wave 2 pre-write bounds check BEFORE updating tail or queueing resolve/write.
+                            let Some(next_tail_off) = tail_out_offset.checked_add(chunk_len) else {
+                                outcome = Err(UnzippyError::runtime_entry(
+                                    entry_name,
+                                    "output size overflow",
+                                ));
+                                sched.aborted = true;
+                                sched_cv.notify_all();
+                                break;
+                            };
+                            if next_tail_off > uncomp_size {
+                                outcome = Err(UnzippyError::runtime_entry(
+                                    entry_name,
+                                    format!(
+                                        "DEFLATE stream exceeds declared uncompressed size {uncomp_size}"
+                                    ),
+                                ));
+                                sched.aborted = true;
+                                sched_cv.notify_all();
+                                break;
+                            }
+                            let chunk_offset = tail_out_offset;
+                            tail_out_offset = next_tail_off;
+                            let tlen_u16 = {
+                                let mut slot = slots[k % ring_size]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                slot.file_offset = chunk_offset;
+                                slot.expected_chunk_bytes = chunk_len;
+                                slot.tail_u16.len()
+                            };
+                            update_tail_window(
+                                &mut tail_window,
+                                &mut tail_len,
+                                &resolve_tmp[..tlen_u16],
+                            );
                             verified_bit = end_bit;
                             if record_seek_max_bytes > 0
                                 && !has_hints
@@ -4773,7 +5136,15 @@ where
                                 );
                             }
                             sched.slot_states[k % ring_size] = if prefix_empty {
-                                SlotState::ReadyToCommit { k, epoch }
+                                if is_positioned && chunk_len > 0 {
+                                    SlotState::ReadyToWrite {
+                                        k,
+                                        epoch,
+                                        offset: chunk_offset,
+                                    }
+                                } else {
+                                    SlotState::ReadyToCommit { k, epoch }
+                                }
                             } else {
                                 SlotState::ReadyToResolve { k, epoch }
                             };
@@ -4993,6 +5364,99 @@ where
                 }
             }
 
+            // Wave 2: Dispatch any verified ready chunks in `k_commit..k_tail` out-of-order
+            // to the K-handle positioned writer pool (never holding `sched` while blocking on I/O).
+            if is_positioned && !sched.aborted && !sched.done {
+                let kc_start = sched.k_commit;
+                let kt_end = sched.k_tail;
+                for j in kc_start..kt_end {
+                    if let SlotState::ReadyToWrite { k, epoch, offset } =
+                        sched.slot_states[j % ring_size]
+                        && k == j
+                    {
+                        let recycled_pair = match recycled_rx.try_recv() {
+                            Ok(p) => Some(p),
+                            Err(std::sync::mpsc::TryRecvError::Empty) if j == sched.k_commit => {
+                                drop(sched);
+                                let ww_t0 = if debug_enabled {
+                                    Some(Instant::now())
+                                } else {
+                                    None
+                                };
+                                let p = recycled_rx.recv().ok();
+                                if let Some(t) = ww_t0 {
+                                    writer_wait_ms += t.elapsed().as_secs_f64() * 1000.0;
+                                }
+                                sched = sched_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                p
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                sched.aborted = true;
+                                sched_cv.notify_all();
+                                break;
+                            }
+                        };
+                        let Some((mut empty_out, mut empty_body)) = recycled_pair else {
+                            sched.aborted = true;
+                            sched_cv.notify_all();
+                            break;
+                        };
+                        let (wc, wc_bytes) = {
+                            let mut slot = slots[k % ring_size]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            assert_eq!(
+                                slot.file_offset, offset,
+                                "positioned slot offset invariant violated"
+                            );
+                            std::mem::swap(&mut empty_out, &mut slot.out);
+                            let out_off = slot.out_offset;
+                            slot.out_offset = 0;
+                            std::mem::swap(&mut empty_body, &mut slot.body);
+                            let body_off = slot.body_offset;
+                            slot.body_offset = 0;
+                            let bytes = empty_out.len().saturating_sub(out_off) as u64
+                                + empty_body.len().saturating_sub(body_off) as u64;
+                            (
+                                WriteChunk {
+                                    out: empty_out,
+                                    out_off,
+                                    body: empty_body,
+                                    body_off,
+                                    file_offset: offset,
+                                },
+                                bytes,
+                            )
+                        };
+                        let pushed = {
+                            let (pq_mu, pq_cv) = &pos_queue;
+                            let mut q = pq_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            if q.closed || q.err.is_some() {
+                                drop(q);
+                                let _ = recycled_tx.send((wc.out, wc.body));
+                                false
+                            } else {
+                                q.queue.push_back(wc);
+                                pq_cv.notify_one();
+                                true
+                            }
+                        };
+                        if !pushed {
+                            sched.aborted = true;
+                            sched_cv.notify_all();
+                            break;
+                        }
+                        pos_bytes_queued = pos_bytes_queued.saturating_add(wc_bytes);
+                        sched.slot_states[j % ring_size] = SlotState::ReadyToCommit { k, epoch };
+                        made_progress = true;
+                        if sched.aborted || sched.done {
+                            break;
+                        }
+                    }
+                }
+            }
+
             // Advance `k_commit` as far as possible.
             while sched.k_commit < sched.k_tail {
                 let kc = sched.k_commit;
@@ -5009,6 +5473,8 @@ where
                             used_cascade_direct,
                             is_bfinal,
                             end_bit,
+                            slot_file_offset,
+                            slot_expected_bytes,
                         ) = {
                             let slot =
                                 slots[k % ring_size].lock().unwrap_or_else(|e| e.into_inner());
@@ -5023,6 +5489,8 @@ where
                                 slot.used_cascade_direct,
                                 slot.saw_bfinal,
                                 slot.end_bit,
+                                slot.file_offset,
+                                slot.expected_chunk_bytes,
                             )
                         };
                         if !ok {
@@ -5035,6 +5503,16 @@ where
                             break;
                         }
                         let chunk_bytes = out_len as u64 + body_len as u64;
+                        // Wave 2 invariant: logical offset reserved at `k_tail` MUST match
+                        // exact `total_written` at `k_commit`, and resolved length MUST match.
+                        assert_eq!(
+                            slot_file_offset, total_written,
+                            "Wave 2 commit offset mismatch: slot_file_offset={slot_file_offset} != total_written={total_written}"
+                        );
+                        assert_eq!(
+                            chunk_bytes, slot_expected_bytes,
+                            "Wave 2 commit length mismatch: chunk_bytes={chunk_bytes} != expected={slot_expected_bytes}"
+                        );
                         let Some(next_total) = total_written.checked_add(chunk_bytes) else {
                             outcome =
                                 Err(UnzippyError::runtime_entry(entry_name, "output size overflow"));
@@ -5086,7 +5564,7 @@ where
                             p.fetch_add(chunk_bytes, Ordering::Relaxed);
                         }
 
-                        let has_write = !skip_write && (out_len > 0 || body_len > 0);
+                        let has_write = !skip_write && !is_positioned && (out_len > 0 || body_len > 0);
                         if has_write {
                             drop(sched);
                             let ww_t0 = if debug_enabled {
@@ -5118,6 +5596,7 @@ where
                                     out_off,
                                     body: empty_body,
                                     body_off,
+                                    file_offset: slot_file_offset,
                                 }
                             };
                             let send_err = to_writer_tx.send(wc).is_err();
@@ -5181,7 +5660,12 @@ where
                 let was_hinted = sched.hints_active;
                 drop(sched);
 
+                assert_eq!(
+                    tail_out_offset, total_written,
+                    "Wave 2 oversize retry offset invariant violated"
+                );
                 let rem_uncomp = uncomp_size.saturating_sub(total_written);
+                let mut retry_write_off = total_written;
                 let mut send_verified_slice = |mut slice: &[u8]| -> Result<()> {
                     while !slice.is_empty() {
                         let take = slice.len().min(max_chunk_out_bytes);
@@ -5207,20 +5691,38 @@ where
                             empty_out.reserve_exact(take);
                         }
                         empty_out.extend_from_slice(&slice[..take]);
-                        if to_writer_tx
-                            .send(WriteChunk {
-                                out: empty_out,
-                                out_off: 0,
-                                body: empty_body,
-                                body_off: 0,
-                            })
-                            .is_err()
-                        {
+                        let wc = WriteChunk {
+                            out: empty_out,
+                            out_off: 0,
+                            body: empty_body,
+                            body_off: 0,
+                            file_offset: retry_write_off,
+                        };
+                        if is_positioned {
+                            let (pq_mu, pq_cv) = &pos_queue;
+                            let mut q = pq_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            if q.closed || q.err.is_some() {
+                                drop(q);
+                                let _ = recycled_tx.send((wc.out, wc.body));
+                                return Err(UnzippyError::runtime_entry(
+                                    entry_name,
+                                    "positioned writer queue closed during oversize chunk commit",
+                                ));
+                            }
+                            q.queue.push_back(wc);
+                            pq_cv.notify_one();
+                            pos_bytes_queued = pos_bytes_queued.saturating_add(take as u64);
+                        } else if to_writer_tx.send(wc).is_err() {
                             return Err(UnzippyError::runtime_entry(
                                 entry_name,
                                 "writer channel send failed during oversize chunk commit",
                             ));
                         }
+                        retry_write_off = retry_write_off
+                            .checked_add(take as u64)
+                            .ok_or_else(|| {
+                                UnzippyError::runtime_entry(entry_name, "output offset overflow")
+                            })?;
                         slice = &slice[take..];
                     }
                     Ok(())
@@ -5392,6 +5894,7 @@ where
                     } => {
                         overflow_retries += 1;
                         total_written += bytes;
+                        tail_out_offset = total_written;
                         running_crc = crc32_combine(running_crc, crc, bytes);
                         committed_chunks += 1;
                         parallel_bytes += bytes;
@@ -5560,6 +6063,29 @@ where
             fallback_writer = Some(cb);
             writer_err = werr;
         }
+        if is_positioned {
+            {
+                let (pq_mu, pq_cv) = &pos_queue;
+                let mut q = pq_mu.lock().unwrap_or_else(|e| e.into_inner());
+                q.closed = true;
+                pq_cv.notify_all();
+            }
+            for pwh in pos_writer_handles {
+                if pwh.join().is_err() && writer_err.is_none() {
+                    writer_err = Some(UnzippyError::runtime_entry(
+                        entry_name,
+                        "parallel DEFLATE positioned writer thread panicked",
+                    ));
+                }
+            }
+            let (pq_mu, _) = &pos_queue;
+            if let Some(e) = pq_mu.lock().unwrap_or_else(|e| e.into_inner()).err.take()
+                && writer_err.is_none()
+            {
+                writer_err = Some(e);
+            }
+        }
+        drop(recycled_tx);
         drop(recycled_rx);
     });
 
@@ -5572,13 +6098,44 @@ where
         return Ok(ParallelDeflateOutcome::FallbackToSerial);
     }
 
+    if is_positioned {
+        let written_disk = pos_bytes_written.load(Ordering::Acquire);
+        assert_eq!(
+            written_disk, pos_bytes_queued,
+            "Wave 2 positioned coverage mismatch: written={written_disk} != queued={pos_bytes_queued}"
+        );
+        assert_eq!(
+            pos_bytes_queued, total_written,
+            "Wave 2 positioned extent mismatch: queued={pos_bytes_queued} != total_written={total_written}"
+        );
+    }
+
     // If recovery or hint rejection stopped early, finish cleanly from `verified_bit` to real EOF.
     // On hint rejection with recording enabled (`0.2b`), scan & record fresh verified splits
     // in one pass so the stale/tampered sidecar is replaced instead of repeating rejection.
+    //
+    // Wave 2 mandatory recovery invariant: after ANY positioned write, sequential recovery MUST
+    // emit strictly via positioned I/O (`write_all_at`) starting at exact verified `total_written`
+    // (never appending at the OS file cursor, which `pwrite` leaves at 0).
     let seq_before = total_written;
+    let mut seq_pos_offset = total_written;
     if !saw_real_stream_end {
+        let mut seq_pos_handle = if is_positioned {
+            positioned_handles.and_then(|hs| hs.first_mut())
+        } else {
+            None
+        };
         let mut emit_fallback = |slice: &[u8]| -> Result<()> {
-            if skip_write {
+            if skip_write || slice.is_empty() {
+                Ok(())
+            } else if let Some(h) = seq_pos_handle.as_deref_mut() {
+                h.write_all_at(seq_pos_offset, slice, entry_name)?;
+                seq_pos_offset = seq_pos_offset
+                    .checked_add(slice.len() as u64)
+                    .ok_or_else(|| {
+                        UnzippyError::runtime_entry(entry_name, "sequential recovery offset overflow")
+                    })?;
+                pos_bytes_written.fetch_add(slice.len() as u64, Ordering::Release);
                 Ok(())
             } else {
                 fallback_writer
@@ -5727,18 +6284,26 @@ where
         )?;
     }
     let seq_bytes = total_written.saturating_sub(seq_before);
+    let pos_written_total = pos_bytes_written.load(Ordering::Acquire);
+    if is_positioned && !skip_write {
+        assert_eq!(
+            pos_written_total, total_written,
+            "Wave 2 final positioned coverage mismatch: written={pos_written_total} != total={total_written}"
+        );
+    }
 
     if debug_enabled {
         let mib = 1024.0 * 1024.0;
         let wall_ms = entry_t0.elapsed().as_secs_f64() * 1000.0;
         eprint!("\r\x1b[K");
         eprintln!(
-            "par_deflate: profile={} targets={} splits={} ring={} workers={} recoveries={} rec_overflow={} rec_false_split={} overflow_retries={} empty_stored_skipped={} cascade={} stored_bypass={} hints_ok={} hint_rejected={} par_mib={:.1} seq_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
+            "par_deflate: profile={} targets={} splits={} ring={} workers={} pos_writers={} recoveries={} rec_overflow={} rec_false_split={} overflow_retries={} empty_stored_skipped={} cascade={} stored_bypass={} hints_ok={} hint_rejected={} par_mib={:.1} seq_mib={:.1} pos_mib={:.1} max_chunk_mib={:.1} wall_ms={:.1} find_cpu_ms={:.1} decode_cpu_ms={:.1} resolve_cpu_ms={:.1} writer_wait_ms={:.1} marker_mib={:.1} direct_mib={:.1}",
             stream_profile.as_str(),
             num_targets_total,
             final_splits,
             ring_size,
             wave_workers,
+            pos_writers,
             recoveries,
             recoveries_overflow,
             recoveries_false_split,
@@ -5750,6 +6315,7 @@ where
             hint_rejected,
             parallel_bytes as f64 / mib,
             seq_bytes as f64 / mib,
+            pos_written_total as f64 / mib,
             max_chunk_out_bytes as f64 / mib,
             wall_ms,
             find_cpu_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
@@ -5775,7 +6341,7 @@ where
     }
     Ok(ParallelDeflateOutcome::Completed {
         workers_used: if committed_chunks >= 2 {
-            wave_workers
+            (wave_workers + pos_writers).min(workers)
         } else {
             1
         },
@@ -6795,54 +7361,59 @@ mod tests {
         for workers in 2..=256usize {
             for &pool_cap in &pool_caps {
                 for skip_write in [false, true] {
-                    // Unhinted sweep across ratios & chunk counts
-                    for &(comp_mib, ratio) in &[(4u64, 3u64), (60, 34), (275, 4), (512, 1)] {
-                        let comp = comp_mib * 1024 * 1024;
-                        let uncomp = comp * ratio;
-                        let high_ratio = skip_write && ratio > 16;
-                        if let Some(plan) = compute_deflate_joint_plan(
-                            workers,
-                            comp,
-                            uncomp,
-                            pool_cap,
-                            skip_write,
-                            &[],
-                            high_ratio,
-                        ) {
-                            assert!(plan.wave_workers >= 1 && plan.wave_workers <= MAX_RING_SLOTS);
-                            assert!(plan.ring_size >= plan.wave_workers && plan.ring_size <= MAX_RING_SLOTS);
-                            assert!(
-                                plan.budgeted_total_bytes <= pool_cap,
-                                "over budget: {} > {} (w={workers} cap={pool_cap})",
-                                plan.budgeted_total_bytes,
-                                pool_cap
-                            );
-                            if skip_write {
-                                assert_eq!(plan.writer_queue_cap, 0);
-                            } else {
-                                assert!(plan.writer_queue_cap >= 2);
+                    let pos_set: &[usize] = if skip_write { &[0] } else { &[0, 2, 4, 8] };
+                    for &pos_w in pos_set {
+                        // Unhinted sweep across ratios & chunk counts
+                        for &(comp_mib, ratio) in &[(4u64, 3u64), (60, 34), (275, 4), (512, 1)] {
+                            let comp = comp_mib * 1024 * 1024;
+                            let uncomp = comp * ratio;
+                            let high_ratio = skip_write && ratio > 16;
+                            if let Some(plan) = compute_deflate_joint_plan(
+                                workers,
+                                comp,
+                                uncomp,
+                                pool_cap,
+                                skip_write,
+                                &[],
+                                high_ratio,
+                                pos_w,
+                            ) {
+                                assert!(plan.wave_workers >= 1 && plan.wave_workers <= MAX_RING_SLOTS);
+                                assert!(plan.ring_size >= plan.wave_workers && plan.ring_size <= MAX_RING_SLOTS);
+                                assert!(
+                                    plan.budgeted_total_bytes <= pool_cap,
+                                    "over budget: {} > {} (w={workers} pos_w={pos_w} cap={pool_cap})",
+                                    plan.budgeted_total_bytes,
+                                    pool_cap
+                                );
+                                if skip_write {
+                                    assert_eq!(plan.writer_queue_cap, 0);
+                                } else {
+                                    assert!(plan.writer_queue_cap >= 2);
+                                }
                             }
                         }
-                    }
-                    // Hinted sweep
-                    for &(_nc, comp, ref hs) in &hint_sets {
-                        if let Some(plan) = compute_deflate_joint_plan(
-                            workers,
-                            comp,
-                            comp * 4,
-                            pool_cap,
-                            skip_write,
-                            hs,
-                            false,
-                        ) {
-                            assert!(plan.wave_workers >= 1 && plan.wave_workers <= MAX_RING_SLOTS);
-                            assert!(plan.ring_size >= plan.wave_workers && plan.ring_size <= MAX_RING_SLOTS);
-                            assert!(
-                                plan.budgeted_total_bytes <= pool_cap,
-                                "hinted over budget: {} > {}",
-                                plan.budgeted_total_bytes,
-                                pool_cap
-                            );
+                        // Hinted sweep
+                        for &(_nc, comp, ref hs) in &hint_sets {
+                            if let Some(plan) = compute_deflate_joint_plan(
+                                workers,
+                                comp,
+                                comp * 4,
+                                pool_cap,
+                                skip_write,
+                                hs,
+                                false,
+                                pos_w,
+                            ) {
+                                assert!(plan.wave_workers >= 1 && plan.wave_workers <= MAX_RING_SLOTS);
+                                assert!(plan.ring_size >= plan.wave_workers && plan.ring_size <= MAX_RING_SLOTS);
+                                assert!(
+                                    plan.budgeted_total_bytes <= pool_cap,
+                                    "hinted over budget: {} > {} (pos_w={pos_w})",
+                                    plan.budgeted_total_bytes,
+                                    pool_cap
+                                );
+                            }
                         }
                     }
                 }
@@ -7203,6 +7774,552 @@ mod tests {
         .unwrap();
         assert!(matches!(res, ParallelDeflateOutcome::Completed { .. }));
         assert_eq!(got, plain);
+        drop(archive);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    struct MockPosState {
+        buf: Vec<u8>,
+        extents: Vec<(u64, usize)>,
+        max_end_seen: u64,
+        fail_after_bytes: Option<u64>,
+        delay_zero_ms: u64,
+        wrote_bytes: u64,
+        cancel_on_first_write: Option<std::sync::Arc<AtomicBool>>,
+    }
+
+    struct MockPosSink {
+        state: std::sync::Arc<Mutex<MockPosState>>,
+    }
+
+    impl PositionedSink for MockPosSink {
+        fn write_all_at(&mut self, offset: u64, data: &[u8], entry_display: &str) -> Result<()> {
+            let (delay_ms, cancel_flag) = {
+                let st = self.state.lock().unwrap();
+                (
+                    if offset == 0 { st.delay_zero_ms } else { 0 },
+                    st.cancel_on_first_write.clone(),
+                )
+            };
+            if let Some(c) = cancel_flag {
+                c.store(true, Ordering::Relaxed);
+            }
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            let mut st = self.state.lock().unwrap();
+            let end = offset.saturating_add(data.len() as u64);
+            st.max_end_seen = st.max_end_seen.max(end);
+            if let Some(limit) = st.fail_after_bytes
+                && st.wrote_bytes.saturating_add(data.len() as u64) > limit
+            {
+                return Err(UnzippyError::runtime_entry(
+                    entry_display,
+                    "simulated ENOSPC / short positioned write",
+                ));
+            }
+            let off_u = offset as usize;
+            let end_u = off_u + data.len();
+            if st.buf.len() < end_u {
+                st.buf.resize(end_u, 0);
+            }
+            st.buf[off_u..end_u].copy_from_slice(data);
+            st.extents.push((offset, data.len()));
+            st.wrote_bytes = st.wrote_bytes.saturating_add(data.len() as u64);
+            Ok(())
+        }
+    }
+
+    fn make_wave2_test_stream(plain_mib: usize) -> (Vec<u8>, Vec<u8>, u32) {
+        let plain_len = plain_mib * 1024 * 1024;
+        let mut plain = Vec::with_capacity(plain_len);
+        let mut rng = 0xCAFE_BABE_1357_2468u64;
+        let mut template = vec![0u8; 4096];
+        for b in &mut template {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (rng >> 56) as u8;
+        }
+        // Mix low-ratio (markers + direct) and slightly higher-ratio blocks so marker
+        // resolution AND multiple chunks happen reliably.
+        let mut block = 0usize;
+        while plain.len() < plain_len {
+            let dense = (block / 256) % 2 == 0;
+            let stride = if dense { 3 } else { 11 };
+            for i in 0..4096 {
+                if i % stride == 0 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    plain.push((rng >> 56) as u8);
+                } else {
+                    plain.push(template[(i + block * 7) & 4095]);
+                }
+            }
+            block += 1;
+        }
+        plain.truncate(plain_len);
+        let mut comp = Vec::with_capacity(plain_len / 2);
+        let mut enc = flate2::write::DeflateEncoder::new(&mut comp, flate2::Compression::new(4));
+        std::io::Write::write_all(&mut enc, &plain).unwrap();
+        enc.finish().unwrap();
+        let crc = crc32_whole(&plain);
+        (plain, comp, crc)
+    }
+
+    fn assert_exact_contiguous_coverage(extents: &[(u64, usize)], expected_total: u64) {
+        let mut sorted: Vec<(u64, u64)> = extents
+            .iter()
+            .filter(|&&(_, len)| len > 0)
+            .map(|&(off, len)| (off, off + len as u64))
+            .collect();
+        sorted.sort_by_key(|&(s, _)| s);
+        let mut cursor = 0u64;
+        for (s, e) in sorted {
+            assert_eq!(s, cursor, "gap or overlap in positioned writes: expected {cursor}, got {s}..{e}");
+            cursor = e;
+        }
+        assert_eq!(cursor, expected_total, "total covered bytes {cursor} != {expected_total}");
+    }
+
+    #[test]
+    fn wave2_positioned_out_of_order_writes_and_lagging_commit_exact_bytes() {
+        let (plain, comp, crc) = make_wave2_test_stream(14);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unzippy_wave2_ooo_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &comp).unwrap();
+        let archive = ArchiveFile::open(&tmp_path).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1) Unhinted (with marker resolution + 30 ms delay on offset==0 so later chunks finish first).
+        let st1 = std::sync::Arc::new(Mutex::new(MockPosState {
+            buf: Vec::new(),
+            extents: Vec::new(),
+            max_end_seen: 0,
+            fail_after_bytes: None,
+            delay_zero_ms: 30,
+            wrote_bytes: 0,
+            cancel_on_first_write: None,
+        }));
+        let mut sinks1: Vec<MockPosSink> = (0..4)
+            .map(|_| MockPosSink {
+                state: std::sync::Arc::clone(&st1),
+            })
+            .collect();
+        let res1 = decode_deflate_parallel_with_positioned(
+            &archive,
+            0,
+            comp.len() as u64,
+            plain.len() as u64,
+            crc,
+            8,
+            64 * 1024 * 1024,
+            None,
+            1024 * 1024,
+            &mut sinks1,
+            "ooo_unhinted.bin",
+            &cancel,
+            None,
+        )
+        .unwrap();
+        let splits = match res1 {
+            ParallelDeflateOutcome::Completed {
+                recorded_splits: Some(sp),
+                ..
+            } => sp,
+            other => panic!("expected Completed with recorded splits, got {other:?}"),
+        };
+        assert!(splits.len() >= 2, "expected >= 2 splits, got {}", splits.len());
+        {
+            let g = st1.lock().unwrap();
+            assert_exact_contiguous_coverage(&g.extents, plain.len() as u64);
+            assert_eq!(g.buf, plain, "unhinted out-of-order bytes mismatch");
+            // Verify out-of-order completion occurred (offset==0 finished after a higher offset).
+            let zero_pos = g.extents.iter().position(|&(off, _)| off == 0).unwrap();
+            assert!(
+                zero_pos > 0,
+                "expected offset==0 to complete after a higher offset (extents={:?})",
+                &g.extents[..g.extents.len().min(6)]
+            );
+        }
+
+        // 2) Hinted mode with out-of-order completion.
+        let st2 = std::sync::Arc::new(Mutex::new(MockPosState {
+            buf: Vec::new(),
+            extents: Vec::new(),
+            max_end_seen: 0,
+            fail_after_bytes: None,
+            delay_zero_ms: 30,
+            wrote_bytes: 0,
+            cancel_on_first_write: None,
+        }));
+        let mut sinks2: Vec<MockPosSink> = (0..4)
+            .map(|_| MockPosSink {
+                state: std::sync::Arc::clone(&st2),
+            })
+            .collect();
+        let res2 = decode_deflate_parallel_with_positioned(
+            &archive,
+            0,
+            comp.len() as u64,
+            plain.len() as u64,
+            crc,
+            8,
+            64 * 1024 * 1024,
+            Some(&splits),
+            0,
+            &mut sinks2,
+            "ooo_hinted.bin",
+            &cancel,
+            None,
+        )
+        .unwrap();
+        match res2 {
+            ParallelDeflateOutcome::Completed {
+                hint_chunks_verified,
+                hint_rejected,
+                ..
+            } => {
+                assert!(!hint_rejected);
+                assert!(hint_chunks_verified >= 1);
+            }
+            other => panic!("expected hinted Completed, got {other:?}"),
+        }
+        {
+            let g = st2.lock().unwrap();
+            assert_exact_contiguous_coverage(&g.extents, plain.len() as u64);
+            assert_eq!(g.buf, plain, "hinted out-of-order bytes mismatch");
+        }
+
+        drop(archive);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn wave2_positioned_mid_stream_recovery_writes_at_verified_offset_not_cursor_zero() {
+        let (plain, comp, crc) = make_wave2_test_stream(14);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unzippy_wave2_recover_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &comp).unwrap();
+        let archive = ArchiveFile::open(&tmp_path).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // First record valid splits via `-t`.
+        let res_rec = decode_deflate_parallel(
+            &archive,
+            0,
+            comp.len() as u64,
+            plain.len() as u64,
+            crc,
+            4,
+            64 * 1024 * 1024,
+            true,
+            None,
+            1024 * 1024,
+            "rec.bin",
+            &cancel,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut bad_splits = match res_rec {
+            ParallelDeflateOutcome::Completed {
+                recorded_splits: Some(sp),
+                ..
+            } => sp,
+            other => panic!("expected recorded splits, got {other:?}"),
+        };
+        assert!(bad_splits.len() >= 2);
+        // Corrupt the 2nd hint tail so chunk 0 & chunk 1 write via positioned writers and
+        // chunk 2 triggers hint rejection + mid-stream sequential recovery!
+        let corrupt_idx = bad_splits.len().min(2) - 1;
+        if let Some(b) = bad_splits[corrupt_idx].tail.first_mut() {
+            *b ^= 0xFF;
+        }
+
+        for record_budget in [0usize, 1024 * 1024] {
+            let st = std::sync::Arc::new(Mutex::new(MockPosState {
+                buf: Vec::new(),
+                extents: Vec::new(),
+                max_end_seen: 0,
+                fail_after_bytes: None,
+                delay_zero_ms: 0,
+                wrote_bytes: 0,
+                cancel_on_first_write: None,
+            }));
+            let mut sinks: Vec<MockPosSink> = (0..3)
+                .map(|_| MockPosSink {
+                    state: std::sync::Arc::clone(&st),
+                })
+                .collect();
+            let res = decode_deflate_parallel_with_positioned(
+                &archive,
+                0,
+                comp.len() as u64,
+                plain.len() as u64,
+                crc,
+                6,
+                64 * 1024 * 1024,
+                Some(&bad_splits),
+                record_budget,
+                &mut sinks,
+                "recover.bin",
+                &cancel,
+                None,
+            )
+            .unwrap();
+            match res {
+                ParallelDeflateOutcome::Completed { hint_rejected, .. } => {
+                    assert!(hint_rejected, "corrupt hint must trigger hint_rejected");
+                }
+                other => panic!("expected Completed after recovery, got {other:?}"),
+            }
+            let g = st.lock().unwrap();
+            assert_exact_contiguous_coverage(&g.extents, plain.len() as u64);
+            assert_eq!(g.buf, plain, "recovered on-disk bytes must match plaintext byte-for-byte");
+        }
+
+        drop(archive);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn wave2_positioned_error_cancel_trailing_and_prewrite_bounds_reject() {
+        let (plain, comp, crc) = make_wave2_test_stream(16);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unzippy_wave2_err_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &comp).unwrap();
+        let archive = ArchiveFile::open(&tmp_path).unwrap();
+
+        // 1) Simulated ENOSPC / short write after 2 MiB -> clean Err, zero hang.
+        {
+            let cancel = AtomicBool::new(false);
+            let st = std::sync::Arc::new(Mutex::new(MockPosState {
+                buf: Vec::new(),
+                extents: Vec::new(),
+                max_end_seen: 0,
+                fail_after_bytes: Some(2 * 1024 * 1024),
+                delay_zero_ms: 0,
+                wrote_bytes: 0,
+                cancel_on_first_write: None,
+            }));
+            let mut sinks: Vec<MockPosSink> = (0..4)
+                .map(|_| MockPosSink {
+                    state: std::sync::Arc::clone(&st),
+                })
+                .collect();
+            let err = decode_deflate_parallel_with_positioned(
+                &archive,
+                0,
+                comp.len() as u64,
+                plain.len() as u64,
+                crc,
+                8,
+                64 * 1024 * 1024,
+                None,
+                0,
+                &mut sinks,
+                "enospc.bin",
+                &cancel,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("ENOSPC") || err.to_string().contains("closed"));
+        }
+
+        // 2) External cancellation mid-write -> clean Err, zero hang.
+        {
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let st = std::sync::Arc::new(Mutex::new(MockPosState {
+                buf: Vec::new(),
+                extents: Vec::new(),
+                max_end_seen: 0,
+                fail_after_bytes: None,
+                delay_zero_ms: 0,
+                wrote_bytes: 0,
+                cancel_on_first_write: Some(std::sync::Arc::clone(&cancel)),
+            }));
+            let mut sinks: Vec<MockPosSink> = (0..4)
+                .map(|_| MockPosSink {
+                    state: std::sync::Arc::clone(&st),
+                })
+                .collect();
+            let _ = decode_deflate_parallel_with_positioned(
+                &archive,
+                0,
+                comp.len() as u64,
+                plain.len() as u64,
+                crc,
+                8,
+                64 * 1024 * 1024,
+                None,
+                0,
+                &mut sinks,
+                "cancel.bin",
+                &cancel,
+                None,
+            );
+            assert!(cancel.load(Ordering::Relaxed));
+        }
+
+        // 3) Pre-write bounds check: declared uncomp_size smaller than actual stream MUST
+        //    abort BEFORE queueing any write extending past declared uncomp_size!
+        {
+            let declared_small = (plain.len() as u64) - 2 * 1024 * 1024;
+            let cancel = AtomicBool::new(false);
+            let st = std::sync::Arc::new(Mutex::new(MockPosState {
+                buf: Vec::new(),
+                extents: Vec::new(),
+                max_end_seen: 0,
+                fail_after_bytes: None,
+                delay_zero_ms: 0,
+                wrote_bytes: 0,
+                cancel_on_first_write: None,
+            }));
+            let mut sinks: Vec<MockPosSink> = (0..4)
+                .map(|_| MockPosSink {
+                    state: std::sync::Arc::clone(&st),
+                })
+                .collect();
+            let res = decode_deflate_parallel_with_positioned(
+                &archive,
+                0,
+                comp.len() as u64,
+                declared_small,
+                crc,
+                8,
+                64 * 1024 * 1024,
+                None,
+                0,
+                &mut sinks,
+                "bounds.bin",
+                &cancel,
+                None,
+            );
+            assert!(res.is_err(), "stream exceeding declared uncomp_size must fail");
+            let max_end = st.lock().unwrap().max_end_seen;
+            assert!(
+                max_end <= declared_small,
+                "pre-write bounds check violated: wrote up to {max_end} > {declared_small}"
+            );
+        }
+
+        // 4) Trailing compressed byte after BFINAL=1 -> rejected.
+        {
+            let mut comp_trail = comp.clone();
+            comp_trail.push(0xAA);
+            let tmp_trail = std::env::temp_dir().join(format!(
+                "unzippy_wave2_trail_{}.bin",
+                std::process::id()
+            ));
+            std::fs::write(&tmp_trail, &comp_trail).unwrap();
+            let arc_t = ArchiveFile::open(&tmp_trail).unwrap();
+            let cancel = AtomicBool::new(false);
+            let st = std::sync::Arc::new(Mutex::new(MockPosState {
+                buf: Vec::new(),
+                extents: Vec::new(),
+                max_end_seen: 0,
+                fail_after_bytes: None,
+                delay_zero_ms: 0,
+                wrote_bytes: 0,
+                cancel_on_first_write: None,
+            }));
+            let mut sinks: Vec<MockPosSink> = (0..4)
+                .map(|_| MockPosSink {
+                    state: std::sync::Arc::clone(&st),
+                })
+                .collect();
+            let res = decode_deflate_parallel_with_positioned(
+                &arc_t,
+                0,
+                comp_trail.len() as u64,
+                plain.len() as u64,
+                crc,
+                8,
+                64 * 1024 * 1024,
+                None,
+                0,
+                &mut sinks,
+                "trailing.bin",
+                &cancel,
+                None,
+            );
+            assert!(res.is_err(), "trailing byte after BFINAL=1 must be rejected");
+            drop(arc_t);
+            let _ = std::fs::remove_file(&tmp_trail);
+        }
+
+        drop(archive);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn wave2_positioned_oversize_chunk_retry_preserves_exact_offsets() {
+        // Uneven stream (low ratio then high ratio) under tight 28 MiB pool so an interior
+        // chunk overflows `max_chunk_out_bytes` and triggers `pending_oversize_kt` in positioned mode.
+        let mut plain = Vec::with_capacity(18 * 1024 * 1024);
+        let mut rng = 0x9988_7766_5544_3322u64;
+        for _ in 0..(6 * 1024 * 1024) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            plain.push((rng >> 56) as u8);
+        }
+        for i in 0..(6 * 1024 * 1024) {
+            plain.push((i & 0x1F) as u8);
+        }
+        for _ in 0..(6 * 1024 * 1024) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            plain.push((rng >> 56) as u8);
+        }
+        let mut comp = Vec::with_capacity(plain.len());
+        let mut enc = flate2::write::DeflateEncoder::new(&mut comp, flate2::Compression::new(4));
+        std::io::Write::write_all(&mut enc, &plain).unwrap();
+        enc.finish().unwrap();
+        let crc = crc32_whole(&plain);
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unzippy_wave2_oversize_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &comp).unwrap();
+        let archive = ArchiveFile::open(&tmp_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let st = std::sync::Arc::new(Mutex::new(MockPosState {
+            buf: Vec::new(),
+            extents: Vec::new(),
+            max_end_seen: 0,
+            fail_after_bytes: None,
+            delay_zero_ms: 0,
+            wrote_bytes: 0,
+            cancel_on_first_write: None,
+        }));
+        let mut sinks: Vec<MockPosSink> = (0..2)
+            .map(|_| MockPosSink {
+                state: std::sync::Arc::clone(&st),
+            })
+            .collect();
+        let res = decode_deflate_parallel_with_positioned(
+            &archive,
+            0,
+            comp.len() as u64,
+            plain.len() as u64,
+            crc,
+            6,
+            28 * 1024 * 1024,
+            None,
+            0,
+            &mut sinks,
+            "oversize_pos.bin",
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(res, ParallelDeflateOutcome::Completed { .. }));
+        let g = st.lock().unwrap();
+        assert_exact_contiguous_coverage(&g.extents, plain.len() as u64);
+        assert_eq!(g.buf, plain, "oversize retry positioned bytes mismatch");
         drop(archive);
         let _ = std::fs::remove_file(&tmp_path);
     }

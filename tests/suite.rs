@@ -2048,3 +2048,260 @@ fn wave1b_per_dir_active_cap_enforces_bound_and_completes_skewed_trees() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wave2a_linux_otmpfile_deflate_positioned_extract_and_overwrite_rollback() {
+    let td = temp_dir("wave2a_linux_pos_deflate");
+    let plain_len = 66 * 1024 * 1024usize; // >= POSITIONED_MIN_BYTES (64 MiB)
+    let mut plain = vec![0u8; plain_len];
+    let mut rng = 0x1122_3344_5566_7788u64;
+    let mut tile = vec![0u8; 4096];
+    for b in &mut tile {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (rng >> 56) as u8;
+    }
+    for (blk, chunk) in plain.chunks_mut(tile.len()).enumerate() {
+        chunk.copy_from_slice(&tile);
+        for i in (0..4096).step_by(5) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            chunk[i] = ((rng >> 56) as u8) ^ (blk as u8);
+        }
+    }
+    let comp = deflate_raw(&plain);
+    let expected_crc = crc32(&plain);
+    let make_zip = |crc_val: u32, path: &std::path::Path| {
+        let spec = ZipEntrySpec {
+            name: b"huge_pos.bin",
+            flags: 0x0800,
+            method: 8,
+            crc: crc_val,
+            comp: comp.clone(),
+            uncomp_size: plain_len as u64,
+            lfh_extra: Vec::new(),
+            cd_extra: Vec::new(),
+            creator_os: 3,
+            ext_attrs: 0o100644 << 16,
+            disk_start: 0,
+            lfh_sig: 0x0403_4B50,
+            cd_sig: 0x0201_4B50,
+            lfh_method_override: None,
+            lfh_flags_override: None,
+        };
+        fs::write(path, build_zip(&[spec], b"")).unwrap();
+    };
+
+    let z_ok = td.join("ok.zip");
+    let z_bad = td.join("bad.zip");
+    make_zip(expected_crc, &z_ok);
+    make_zip(expected_crc ^ 0xDEAD_BEEF, &z_bad);
+
+    let out = td.join("out");
+    let opts = ExtractOptions {
+        threads: Some(6),
+        max_mem: 256 * 1024 * 1024,
+        positioned_deflate: unzippy::extract::PositionedDeflateMode::On,
+        positioned_deflate_writers: 2,
+        parallel_deflate_min_comp: 4 * 1024 * 1024,
+        progress: unzippy::extract::ProgressMode::Never,
+        ..ExtractOptions::default()
+    };
+
+    // 1) Fresh positioned extraction on O_TMPFILE -> exact on-disk bytes.
+    let st = run(&z_ok, &out, &opts, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st.files, 1);
+    assert_eq!(st.bytes, plain_len as u64);
+    let extracted = fs::read(out.join("huge_pos.bin")).unwrap();
+    assert_eq!(extracted.len(), plain.len());
+    assert_eq!(crc32(&extracted), expected_crc);
+    assert_eq!(extracted, plain);
+
+    // 2) `-f` overwrite with bad-CRC archive MUST fail, preserve existing target byte-for-byte,
+    //    and leave zero `.unzippy.*.tmp` leftovers in `out`.
+    let sentinel = b"original-valuable-payload-must-survive";
+    fs::write(out.join("huge_pos.bin"), sentinel).unwrap();
+    let err = run(
+        &z_bad,
+        &out,
+        &ExtractOptions {
+            overwrite: true,
+            ..opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("CRC-32"), "unexpected err: {err}");
+    assert_eq!(fs::read(out.join("huge_pos.bin")).unwrap(), sentinel);
+    let leftovers: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+    // 3) `-f` overwrite with valid archive succeeds atomically.
+    run(
+        &z_ok,
+        &out,
+        &ExtractOptions {
+            overwrite: true,
+            ..opts
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(fs::read(out.join("huge_pos.bin")).unwrap(), plain);
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[cfg(windows)]
+#[test]
+fn wave2b_windows_positioned_deflate_extract_overwrite_rollback_and_auto_fs_gate() {
+    let td = temp_dir("wave2b_win_pos_deflate");
+    let plain_len = 66 * 1024 * 1024usize; // >= POSITIONED_MIN_BYTES (64 MiB)
+    let mut plain = vec![0u8; plain_len];
+    let mut rng = 0x5566_7788_1122_3344u64;
+    let mut tile = vec![0u8; 4096];
+    for b in &mut tile {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (rng >> 56) as u8;
+    }
+    for (blk, chunk) in plain.chunks_mut(tile.len()).enumerate() {
+        chunk.copy_from_slice(&tile);
+        for i in (0..4096).step_by(5) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            chunk[i] = ((rng >> 56) as u8) ^ (blk as u8);
+        }
+    }
+    let comp = deflate_raw(&plain);
+    let expected_crc = crc32(&plain);
+    let make_zip = |crc_val: u32, path: &std::path::Path| {
+        let spec = ZipEntrySpec {
+            name: b"huge_pos_win.bin",
+            flags: 0x0800,
+            method: 8,
+            crc: crc_val,
+            comp: comp.clone(),
+            uncomp_size: plain_len as u64,
+            lfh_extra: Vec::new(),
+            cd_extra: Vec::new(),
+            creator_os: 0,
+            ext_attrs: 0,
+            disk_start: 0,
+            lfh_sig: 0x0403_4B50,
+            cd_sig: 0x0201_4B50,
+            lfh_method_override: None,
+            lfh_flags_override: None,
+        };
+        fs::write(path, build_zip(&[spec], b"")).unwrap();
+    };
+
+    let z_ok = td.join("ok.zip");
+    let z_bad = td.join("bad.zip");
+    make_zip(expected_crc, &z_ok);
+    make_zip(expected_crc ^ 0xDEAD_BEEF, &z_bad);
+
+    let opts = ExtractOptions {
+        threads: Some(6),
+        max_mem: 256 * 1024 * 1024,
+        positioned_deflate: unzippy::extract::PositionedDeflateMode::On,
+        positioned_deflate_writers: 2,
+        parallel_deflate_min_comp: 4 * 1024 * 1024,
+        progress: unzippy::extract::ProgressMode::Never,
+        ..ExtractOptions::default()
+    };
+
+    // 1) Fresh positioned extraction on bad-CRC archive must leave ZERO files (`FileDispositionInfo(1)`).
+    let out_bad = td.join("out_bad");
+    let err = run(&z_bad, &out_bad, &opts, Arc::new(AtomicBool::new(false))).unwrap_err();
+    assert!(err.to_string().contains("CRC-32"), "unexpected err: {err}");
+    let entries_after_bad: Vec<_> = fs::read_dir(&out_bad)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries_after_bad.is_empty(),
+        "failed fresh positioned extract left files behind: {entries_after_bad:?}"
+    );
+
+    // 2) Fresh positioned extraction on valid archive produces exact on-disk bytes.
+    let out = td.join("out_ok");
+    let st = run(&z_ok, &out, &opts, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(st.files, 1);
+    assert_eq!(st.bytes, plain_len as u64);
+    let extracted = fs::read(out.join("huge_pos_win.bin")).unwrap();
+    assert_eq!(extracted.len(), plain.len());
+    assert_eq!(crc32(&extracted), expected_crc);
+    assert_eq!(extracted, plain);
+
+    // 3) `-f` overwrite with bad-CRC archive preserves original target and leaves zero `.tmp` leftovers.
+    let sentinel = b"windows-original-payload-must-survive";
+    fs::write(out.join("huge_pos_win.bin"), sentinel).unwrap();
+    let err2 = run(
+        &z_bad,
+        &out,
+        &ExtractOptions {
+            overwrite: true,
+            ..opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert!(err2.to_string().contains("CRC-32"), "unexpected err: {err2}");
+    assert_eq!(fs::read(out.join("huge_pos_win.bin")).unwrap(), sentinel);
+    let leftovers: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+    // 4) `-f` overwrite with valid archive succeeds atomically.
+    run(
+        &z_ok,
+        &out,
+        &ExtractOptions {
+            overwrite: true,
+            ..opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(fs::read(out.join("huge_pos_win.bin")).unwrap(), plain);
+
+    // 5) Default `Auto` mode extracts cleanly on both NTFS and ReFS.
+    let out_auto = td.join("out_auto");
+    let st_auto = run(
+        &z_ok,
+        &out_auto,
+        &ExtractOptions {
+            positioned_deflate: unzippy::extract::PositionedDeflateMode::Auto,
+            ..opts.clone()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_auto.files, 1);
+    assert_eq!(fs::read(out_auto.join("huge_pos_win.bin")).unwrap(), plain);
+
+    // 6) `-j 1` stays strictly single-threaded even if `PositionedDeflateMode::On` is requested.
+    let out_j1 = td.join("out_j1");
+    let st_j1 = run(
+        &z_ok,
+        &out_j1,
+        &ExtractOptions {
+            threads: Some(1),
+            ..opts
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_j1.workers_used, 1);
+    assert_eq!(fs::read(out_j1.join("huge_pos_win.bin")).unwrap(), plain);
+
+    let _ = fs::remove_dir_all(&td);
+}

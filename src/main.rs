@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use unzippy::error::{ExitCode, Result, UnzippyError};
 use unzippy::extract::{
-    ExtractOptions, ProgressMode, SchedMode, format_list_table, list_archive, run,
+    ExtractOptions, PositionedDeflateMode, ProgressMode, SchedMode, format_list_table,
+    list_archive, run,
 };
 use unzippy::plan::validate_default_dest_stem;
 
@@ -131,6 +132,25 @@ fn parse_args() -> Result<Option<CliArgs>> {
             .map_err(|_| UnzippyError::usage(format!("invalid UNZIPPY_PAR_DEFLATE_MAX_RATIO='{v}'")))?;
         opts.parallel_deflate_max_ratio = ratio;
         opts.parallel_deflate_verify_max_ratio = ratio;
+    }
+    if let Ok(v) = std::env::var("UNZIPPY_POS_DEFLATE") {
+        opts.positioned_deflate = match v.to_ascii_lowercase().as_str() {
+            "auto" => PositionedDeflateMode::Auto,
+            "0" | "false" | "no" | "off" => PositionedDeflateMode::Off,
+            "1" | "true" | "yes" | "on" => PositionedDeflateMode::On,
+            _ => return Err(UnzippyError::usage(format!("invalid UNZIPPY_POS_DEFLATE='{v}'"))),
+        };
+    }
+    if let Ok(v) = std::env::var("UNZIPPY_POS_DEFLATE_WRITERS") {
+        let k: usize = v.trim().parse().map_err(|_| {
+            UnzippyError::usage(format!("invalid UNZIPPY_POS_DEFLATE_WRITERS='{v}'"))
+        })?;
+        if k == 0 || k > 16 {
+            return Err(UnzippyError::usage(format!(
+                "UNZIPPY_POS_DEFLATE_WRITERS must be 1..=16, got {k}"
+            )));
+        }
+        opts.positioned_deflate_writers = k;
     }
     let mut stats = false;
     let mut list_only = false;

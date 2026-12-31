@@ -381,6 +381,14 @@ impl DestFs {
         }
     }
 
+    /// Wave 2A: Linux `ext4` buffered `pwrite` serializes on `i_rwsem` (1.03×–1.07×, below the
+    /// 1.30× gate), so automatic positioned Deflate stays off on Unix (`UNZIPPY_POS_DEFLATE=1`
+    /// still enables Linux `O_TMPFILE` positioned writes for testing or future filesystems).
+    #[inline]
+    pub fn supports_auto_positioned_deflate(&self) -> bool {
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn write_entry_file(
         &self,

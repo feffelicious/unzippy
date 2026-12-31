@@ -1,0 +1,133 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-31T07:33:40.655263+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7",
+    "cpu_count_logical": 16,
+    "windows_info": [
+      "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+      "33190932480",
+      "DefenderRT=True OnAccess=True",
+      "Excl=N/A: Must be an administrator to view exclusions"
+    ],
+    "tool_versions": {
+      "unzippy-base": "unzippy 0.3.0",
+      "unzippy": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal",
+    "env_a": {
+      "UNZIPPY_POS_DEFLATE": "0"
+    },
+    "env_b": {
+      "UNZIPPY_POS_DEFLATE": "1"
+    }
+  },
+  "results": {
+    "single-huge-real": {
+      "unzippy-base": {
+        "n": 5,
+        "median_s": 0.7526941999094561,
+        "p95_s": 1.197095400071703,
+        "min_s": 0.3692861000308767,
+        "max_s": 1.197095400071703,
+        "mad_s": 0.35881229990627617,
+        "rel_sigma": 0.7067612795542174,
+        "noise": 0.3961346079718563,
+        "peak_rss_max": 294072320,
+        "page_faults_med": 147444,
+        "cpu_s_med": 2.625,
+        "diag": {
+          "files": 1,
+          "dirs_checked": 0,
+          "bytes": 1073741824,
+          "elapsed": 0.3727,
+          "throughput": 2747.8,
+          "workers": 16,
+          "whole": 0,
+          "stream": 1,
+          "pool_peak": 524288000,
+          "index_peak": 374,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false,
+          "par_deflate_entries": 1,
+          "par_recoveries": 0,
+          "par_rec_overflow": 0,
+          "par_rec_false_split": 0,
+          "par_empty_stored_skipped": 0,
+          "par_pos_writers": 0,
+          "par_pos_mib": 0.0,
+          "par_hints_ok": 0,
+          "par_seq_mib": 0.0,
+          "par_par_mib": 1024.0,
+          "par_find_cpu_ms": 199.8,
+          "par_decode_cpu_ms": 1007.8,
+          "par_resolve_cpu_ms": 866.9,
+          "par_writer_wait_ms": 265.1,
+          "par_marker_mib": 1013.6,
+          "par_direct_mib": 10.4,
+          "par_hint_rejected": false,
+          "par_ring": 20,
+          "par_max_chunk_mib": 6.9
+        }
+      },
+      "unzippy": {
+        "n": 5,
+        "median_s": 1.015603099949658,
+        "p95_s": 1.7425865000113845,
+        "min_s": 0.3471797000383958,
+        "max_s": 1.7425865000113845,
+        "mad_s": 0.6613263000035658,
+        "rel_sigma": 0.965418845643429,
+        "noise": 0.5411103112338289,
+        "peak_rss_max": 282726400,
+        "page_faults_med": 151236,
+        "cpu_s_med": 1.65625,
+        "diag": {
+          "files": 1,
+          "dirs_checked": 0,
+          "bytes": 1073741824,
+          "elapsed": 1.5792,
+          "throughput": 648.4,
+          "workers": 16,
+          "whole": 0,
+          "stream": 1,
+          "pool_peak": 524288000,
+          "index_peak": 374,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false,
+          "par_deflate_entries": 1,
+          "par_recoveries": 0,
+          "par_rec_overflow": 0,
+          "par_rec_false_split": 0,
+          "par_empty_stored_skipped": 0,
+          "par_pos_writers": 4,
+          "par_pos_mib": 1024.0,
+          "par_hints_ok": 0,
+          "par_seq_mib": 0.0,
+          "par_par_mib": 1024.0,
+          "par_find_cpu_ms": 187.1,
+          "par_decode_cpu_ms": 738.9,
+          "par_resolve_cpu_ms": 156.3,
+          "par_writer_wait_ms": 1149.7,
+          "par_marker_mib": 334.0,
+          "par_direct_mib": 690.0,
+          "par_hint_rejected": false,
+          "par_ring": 20,
+          "par_max_chunk_mib": 7.0
+        }
+      },
+      "delta": -0.34929045563500816,
+      "combined_noise": 0.6706138952904178,
+      "gain_threshold": 2.0118416858712536,
+      "regress_threshold": 1.3412277905808356,
+      "verdict": "FLAT",
+      "errors": {}
+    }
+  }
+}

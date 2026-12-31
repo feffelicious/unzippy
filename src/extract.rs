@@ -20,7 +20,9 @@ use crate::parallel_codecs::{
     ParallelCodecOutcome, decode_stored_parallel, decode_stored_parallel_positioned,
     decode_zstd_multiframe_parallel, decode_zstd_multiframe_parallel_positioned,
 };
-use crate::parallel_deflate::{ParallelDeflateOutcome, decode_deflate_parallel};
+use crate::parallel_deflate::{
+    ParallelDeflateOutcome, decode_deflate_parallel, decode_deflate_parallel_positioned,
+};
 use crate::plan::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan,
     collision_key, entry_matches_any, filter_plan, normalize_match_path,
@@ -349,6 +351,17 @@ pub enum ProgressMode {
     Never,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionedDeflateMode {
+    /// Enable automatically only on destination filesystems that cleared the Wave 2 gate
+    /// (currently Windows ReFS; stays off on Windows NTFS and Linux `ext4`).
+    Auto,
+    /// Force positioned multi-writer Deflate whenever the file guard supports positioned I/O.
+    On,
+    /// Always use ordered streaming writes for parallel Deflate.
+    Off,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     pub overwrite: bool,
@@ -370,6 +383,11 @@ pub struct ExtractOptions {
     pub parallel_stored_min_comp: u64,
     pub parallel_deflate_max_ratio: u64,
     pub parallel_deflate_verify_max_ratio: u64,
+    /// Wave 2: K-handle out-of-order positioned writes for huge Deflate entries
+    /// (`>= POSITIONED_MIN_BYTES`). Defaults to `Auto` (Windows ReFS only).
+    pub positioned_deflate: PositionedDeflateMode,
+    /// Number of positioned write handles/threads carved from the entry worker budget.
+    pub positioned_deflate_writers: usize,
     pub progress: ProgressMode,
     pub patterns: Vec<String>,
     pub seek_index: Option<PathBuf>,
@@ -400,6 +418,8 @@ impl Default for ExtractOptions {
             parallel_stored_min_comp: DEFAULT_PARALLEL_STORED_MIN_COMP,
             parallel_deflate_max_ratio: DEFAULT_PARALLEL_DEFLATE_MAX_RATIO,
             parallel_deflate_verify_max_ratio: DEFAULT_PARALLEL_DEFLATE_VERIFY_MAX_RATIO,
+            positioned_deflate: PositionedDeflateMode::Auto,
+            positioned_deflate_writers: POSITIONED_WRITER_HANDLES,
             progress: ProgressMode::Auto,
             patterns: Vec::new(),
             seek_index: None,
@@ -1129,19 +1149,6 @@ pub fn run(
         }
     }
 
-    // Wave 1C: Scale the default whole-buffer cap inversely with active worker count so
-    // high-core runs avoid multi-hundred-MiB page-fault bursts while `-j 1`/`-j 2` retain 16 MiB.
-    // Re-bind `opts` to a consistent effective snapshot so launch planning (`headroom`,
-    // `streaming_eligible`), progress accounting, and `process_entry` always agree.
-    let eff_whole_cap = effective_whole_buffer_cap(
-        opts.whole_buffer_cap,
-        opts.auto_scale_whole_buffer_cap,
-        workers,
-    );
-    let mut eff_opts = opts.clone();
-    eff_opts.whole_buffer_cap = eff_whole_cap;
-    let opts = &eff_opts;
-
     // Stage 3: Prepare destination root & upfront directories (skip in `-t` mode).
     let dest_fs = if opts.verify_only {
         None
@@ -1155,6 +1162,37 @@ pub fn run(
             workers,
         )?)
     };
+
+    // Wave 1C + Wave 2: Resolve effective whole-buffer cap and per-filesystem positioned Deflate
+    // mode once on the opened destination root so launch planning and `process_entry` agree.
+    let eff_whole_cap = effective_whole_buffer_cap(
+        opts.whole_buffer_cap,
+        opts.auto_scale_whole_buffer_cap,
+        workers,
+    );
+    let huge_entry_count = plan
+        .large_queue
+        .iter()
+        .filter(|&&i| plan.entries[i].uncomp_size >= POSITIONED_MIN_BYTES)
+        .count();
+    let allow_pos_multi =
+        cfg!(any(windows, target_os = "linux")) && !opts.verify_only && huge_entry_count < 4;
+    let pos_deflate_enabled = allow_pos_multi
+        && match opts.positioned_deflate {
+            PositionedDeflateMode::Auto => dest_fs
+                .as_ref()
+                .is_some_and(DestFs::supports_auto_positioned_deflate),
+            PositionedDeflateMode::On => true,
+            PositionedDeflateMode::Off => false,
+        };
+    let mut eff_opts = opts.clone();
+    eff_opts.whole_buffer_cap = eff_whole_cap;
+    eff_opts.positioned_deflate = if pos_deflate_enabled {
+        PositionedDeflateMode::On
+    } else {
+        PositionedDeflateMode::Off
+    };
+    let opts = &eff_opts;
 
     let pool = SharedBudgetPool::new(mem_plan.shared_pool_cap);
     let remaining_index_budget = opts.max_index_mem.saturating_sub(plan.planner_bytes);
@@ -1218,13 +1256,6 @@ pub fn run(
     } else {
         0
     };
-    let huge_entry_count = plan
-        .large_queue
-        .iter()
-        .filter(|&&i| plan.entries[i].uncomp_size >= POSITIONED_MIN_BYTES)
-        .count();
-    let allow_pos_multi =
-        cfg!(any(windows, target_os = "linux")) && !opts.verify_only && huge_entry_count < 4;
     let allow_stored_verify =
         opts.verify_only && !(cfg!(target_os = "linux") && huge_entry_count >= 4);
     let large_cands: Vec<LargeCandidate> = plan
@@ -2346,53 +2377,104 @@ pub(crate) fn process_entry(
                     if let Some(permit) =
                         pool.try_acquire_permit_range(MIN_PAR_DEFLATE_POOL_BYTES, par_max)
                     {
-                        let wrote_any = AtomicBool::new(false);
-                        let res = decode_deflate_parallel(
-                            archive,
-                            lfh.data_offset,
-                            entry.comp_size,
-                            entry.uncomp_size,
-                            entry.crc32,
-                            par_workers,
-                            permit.bytes(),
-                            false,
-                            entry_seek_hints,
-                            record_seek_max_bytes,
-                            &entry.display_name,
-                            cancel,
-                            live_progress,
-                            |chunk| {
-                                wrote_any.store(true, Ordering::Relaxed);
-                                guard.write_all(chunk, &entry.display_name)
-                            },
-                        )?;
-                        drop(permit);
-                        match res {
-                            ParallelDeflateOutcome::Completed {
-                                workers_used,
-                                recorded_splits,
-                                hint_chunks_verified,
-                                hint_rejected,
-                            } => {
-                                par_used = workers_used;
-                                entry_hint_verified = hint_chunks_verified;
-                                entry_hint_rejected = hint_rejected;
-                                entry_recorded_splits = recorded_splits;
-                                return Ok(());
-                            }
-                            ParallelDeflateOutcome::FallbackToSerial
-                                if !wrote_any.load(Ordering::Relaxed) =>
-                            {
-                                if entry_seek_hints.is_some() {
-                                    entry_hint_rejected = true;
+                        let desired_pos_k = opts
+                            .positioned_deflate_writers
+                            .min(par_workers.saturating_sub(2))
+                            .max(1);
+                        let try_pos = opts.positioned_deflate == PositionedDeflateMode::On
+                            && entry.uncomp_size >= POSITIONED_MIN_BYTES
+                            && par_workers >= 3
+                            && opts.positioned_deflate_writers >= 1;
+                        if try_pos
+                            && let Some(mut sess) = guard.try_begin_positioned(desired_pos_k)
+                        {
+                            let res = decode_deflate_parallel_positioned(
+                                archive,
+                                lfh.data_offset,
+                                entry.comp_size,
+                                entry.uncomp_size,
+                                entry.crc32,
+                                par_workers,
+                                permit.bytes(),
+                                entry_seek_hints,
+                                record_seek_max_bytes,
+                                sess.handles_mut(),
+                                &entry.display_name,
+                                cancel,
+                                live_progress,
+                            )?;
+                            drop(permit);
+                            match res {
+                                ParallelDeflateOutcome::Completed {
+                                    workers_used,
+                                    recorded_splits,
+                                    hint_chunks_verified,
+                                    hint_rejected,
+                                } => {
+                                    sess.finish_and_commit(&entry.display_name)?;
+                                    par_used = workers_used;
+                                    entry_hint_verified = hint_chunks_verified;
+                                    entry_hint_rejected = hint_rejected;
+                                    entry_recorded_splits = recorded_splits;
+                                    return Ok(());
                                 }
-                                eff_allow_overlap = opts.threads != Some(1);
+                                ParallelDeflateOutcome::FallbackToSerial => {
+                                    sess.cancel_and_restore_sync(&entry.display_name)?;
+                                    if entry_seek_hints.is_some() {
+                                        entry_hint_rejected = true;
+                                    }
+                                    eff_allow_overlap = opts.threads != Some(1);
+                                }
                             }
-                            ParallelDeflateOutcome::FallbackToSerial => {
-                                return Err(UnzippyError::runtime_entry(
-                                    &entry.display_name,
-                                    "parallel DEFLATE fell back after emitting bytes",
-                                ));
+                        } else {
+                            let wrote_any = AtomicBool::new(false);
+                            let res = decode_deflate_parallel(
+                                archive,
+                                lfh.data_offset,
+                                entry.comp_size,
+                                entry.uncomp_size,
+                                entry.crc32,
+                                par_workers,
+                                permit.bytes(),
+                                false,
+                                entry_seek_hints,
+                                record_seek_max_bytes,
+                                &entry.display_name,
+                                cancel,
+                                live_progress,
+                                |chunk| {
+                                    wrote_any.store(true, Ordering::Relaxed);
+                                    guard.write_all(chunk, &entry.display_name)
+                                },
+                            )?;
+                            drop(permit);
+                            match res {
+                                ParallelDeflateOutcome::Completed {
+                                    workers_used,
+                                    recorded_splits,
+                                    hint_chunks_verified,
+                                    hint_rejected,
+                                } => {
+                                    par_used = workers_used;
+                                    entry_hint_verified = hint_chunks_verified;
+                                    entry_hint_rejected = hint_rejected;
+                                    entry_recorded_splits = recorded_splits;
+                                    return Ok(());
+                                }
+                                ParallelDeflateOutcome::FallbackToSerial
+                                    if !wrote_any.load(Ordering::Relaxed) =>
+                                {
+                                    if entry_seek_hints.is_some() {
+                                        entry_hint_rejected = true;
+                                    }
+                                    eff_allow_overlap = opts.threads != Some(1);
+                                }
+                                ParallelDeflateOutcome::FallbackToSerial => {
+                                    return Err(UnzippyError::runtime_entry(
+                                        &entry.display_name,
+                                        "parallel DEFLATE fell back after emitting bytes",
+                                    ));
+                                }
                             }
                         }
                     } else {

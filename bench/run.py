@@ -346,6 +346,8 @@ def _parse_unzippy_diag(stderr: str) -> dict[str, object]:
             "rec_overflow",
             "rec_false_split",
             "empty_stored_skipped",
+            "pos_writers",
+            "pos_mib",
             "hints_ok",
             "seq_mib",
             "par_mib",
@@ -567,7 +569,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--require-mechanism",
-        choices=("none", "path-change", "dos-time", "empty-stored", "hints"),
+        choices=("none", "path-change", "dos-time", "empty-stored", "hints", "positioned"),
         default="none",
         help="Scoped mechanism-exercise gate for --compare across target corpora.",
     )
@@ -929,6 +931,12 @@ def main() -> int:
                         mechanism_exercised = True
                 elif args.require_mechanism == "hints":
                     if int(db.get("hints_ok", db.get("par_hints_ok", 0)) or 0) > 0:
+                        mechanism_exercised = True
+                elif args.require_mechanism == "positioned":
+                    if (
+                        int(db.get("par_pos_writers", 0) or 0) > 0
+                        and float(db.get("par_pos_mib", 0.0) or 0.0) > 0.0
+                    ):
                         mechanism_exercised = True
 
             sa, sb = _stats(samples[a_key]), _stats(samples[b_key])
