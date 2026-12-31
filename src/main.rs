@@ -177,6 +177,7 @@ fn parse_args() -> Result<Option<CliArgs>> {
                      \x20 -l, --list            List archive contents without extracting\n\
                      \x20 -t, --test            Verify integrity (CRC-32 + stream end) without writing\n\
                      \x20 -f, --overwrite       Overwrite existing regular files atomically\n\
+                     \x20 -P, --password <PW>   Password for encrypted archives (or UNZIPPY_PASSWORD)\n\
                      \x20 -j <N>                Worker thread count (0 = auto, 1 = strictly single-threaded)\n\
                      \x20 -q, --quiet           Suppress progress output\n\
                      \x20 --progress            Force progress output even when stderr is not a TTY\n\
@@ -209,6 +210,12 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 dest = Some(PathBuf::from(v));
             }
             "-f" | "--overwrite" => opts.overwrite = true,
+            "-P" | "--password" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| UnzippyError::usage("-P/--password requires a value"))?;
+                opts.password = Some(v.to_string_lossy().into_owned());
+            }
             "-j" => {
                 let v = args.next().ok_or_else(|| UnzippyError::usage("-j requires a thread count"))?;
                 let n: usize = v
@@ -286,6 +293,12 @@ fn parse_args() -> Result<Option<CliArgs>> {
     }
 
     let archive = archive.ok_or_else(|| UnzippyError::usage("missing <ARCHIVE> argument"))?;
+    if opts.password.is_none()
+        && let Ok(pw) = std::env::var("UNZIPPY_PASSWORD")
+        && !pw.is_empty()
+    {
+        opts.password = Some(pw);
+    }
     Ok(Some(CliArgs {
         archive,
         dest,
@@ -322,7 +335,37 @@ fn main_inner(json_mode: &mut bool) -> Result<()> {
     install_ctrl_c_handler();
     let cancel_for_run = global_cancel();
 
-    let res = run(&cli.archive, &dest, &cli.opts, cancel_for_run)?;
+    let mut opts = cli.opts;
+    let can_prompt = !*json_mode && {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    };
+    let mut attempts = 0usize;
+    let res = loop {
+        match run(&cli.archive, &dest, &opts, cancel_for_run.clone()) {
+            Ok(stats) => break stats,
+            Err(err) => {
+                let msg = err.to_string();
+                let needs_pw = msg.contains("password required") || msg.contains("wrong password");
+                if can_prompt && needs_pw && attempts < 3 {
+                    attempts += 1;
+                    let prompt = if msg.contains("wrong password") {
+                        "Wrong password. Try again: "
+                    } else {
+                        "Password: "
+                    };
+                    match read_password_tty(prompt) {
+                        Some(pw) if !pw.is_empty() => {
+                            opts.password = Some(pw);
+                            continue;
+                        }
+                        _ => return Err(err),
+                    }
+                }
+                return Err(err);
+            }
+        }
+    };
     if *json_mode {
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
@@ -361,6 +404,63 @@ fn main_inner(json_mode: &mut bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn read_password_tty(prompt: &str) -> Option<String> {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(stderr, "{prompt}");
+    let _ = stderr.flush();
+    drop(stderr);
+
+    #[cfg(windows)]
+    let line = {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut orig_mode: u32 = 0;
+        let restored = unsafe { GetConsoleMode(handle, &mut orig_mode) != 0 };
+        if restored {
+            unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) };
+        }
+        let mut s = String::new();
+        let ok = std::io::stdin().read_line(&mut s).is_ok();
+        if restored {
+            unsafe { SetConsoleMode(handle, orig_mode) };
+        }
+        eprintln!();
+        if !ok {
+            return None;
+        }
+        s
+    };
+
+    #[cfg(unix)]
+    let line = {
+        use std::os::unix::io::AsRawFd;
+        let fd = std::io::stdin().as_raw_fd();
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        let restored = unsafe { libc::tcgetattr(fd, &mut orig) == 0 };
+        if restored {
+            let mut no_echo = orig;
+            no_echo.c_lflag &= !libc::ECHO;
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) };
+        }
+        let mut s = String::new();
+        let ok = std::io::stdin().read_line(&mut s).is_ok();
+        if restored {
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
+        }
+        eprintln!();
+        if !ok {
+            return None;
+        }
+        s
+    };
+
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+    Some(trimmed)
 }
 
 fn main() -> StdExitCode {

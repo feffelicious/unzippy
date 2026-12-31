@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::codec::{
     DEFAULT_WHOLE_BUFFER_CAP, LibdeflateDecoder, SharedBudgetPool, ZstdDecoder,
     compute_memory_plan, crc32_whole, effective_whole_buffer_cap, stream_deflate_entry,
-    stream_deflate_entry_overlapped, stream_stored_entry, stream_stored_entry_overlapped,
-    stream_zstd_entry, stream_zstd_entry_overlapped,
+    stream_deflate_entry_overlapped, stream_extended_entry, stream_stored_entry,
+    stream_stored_entry_overlapped, stream_zstd_entry, stream_zstd_entry_overlapped,
 };
 use crate::error::{Result, UnzippyError};
 use crate::fs::{
@@ -33,8 +33,9 @@ use crate::seek_index::{
 };
 use crate::zip::{
     CREATOR_MACOS, CREATOR_UNIX, DosTimeCache, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED,
-    FLAG_STRONG_ENCRYPT, METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD, decode_entry_name,
-    parse_index, read_and_verify_lfh, verify_lfh_in_slice,
+    FLAG_STRONG_ENCRYPT, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
+    METHOD_STORED, METHOD_ZSTD, decode_entry_name, parse_index, read_and_verify_lfh,
+    verify_lfh_in_slice,
 };
 
 pub const TINY_MAX_FILES: usize = 8;
@@ -436,6 +437,7 @@ pub struct ExtractOptions {
     pub auto_rename: bool,
     pub patterns: Vec<String>,
     pub seek_index: Option<PathBuf>,
+    pub password: Option<String>,
 }
 
 impl Default for ExtractOptions {
@@ -470,6 +472,7 @@ impl Default for ExtractOptions {
             auto_rename: false,
             patterns: Vec::new(),
             seek_index: None,
+            password: None,
         }
     }
 }
@@ -533,10 +536,11 @@ pub fn list_archive(archive_path: &Path, opts: &ExtractOptions) -> Result<ListSu
             total_comp_bytes = total_comp_bytes.saturating_add(raw.comp_size);
             total_uncomp_bytes = total_uncomp_bytes.saturating_add(raw.uncomp_size);
         }
+        let eff_method = raw.aes_extra.map_or(raw.method, |ae| ae.actual_method);
         entries.push(ListedEntry {
             name,
             is_dir,
-            method: raw.method,
+            method: eff_method,
             encrypted,
             crc32: raw.crc32,
             comp_size: raw.comp_size,
@@ -606,9 +610,10 @@ fn format_method(method: u16, encrypted: bool) -> String {
     let base = match method {
         METHOD_STORED => "Stored".to_owned(),
         METHOD_DEFLATE => "Defl".to_owned(),
+        METHOD_DEFLATE64 => "Defl64".to_owned(),
+        METHOD_BZIP2 => "BZip2".to_owned(),
+        METHOD_LZMA => "LZMA".to_owned(),
         METHOD_ZSTD => "Zstd".to_owned(),
-        12 => "BZip2".to_owned(),
-        14 => "LZMA".to_owned(),
         other => format!("M{other}"),
     };
     if encrypted {
@@ -1264,6 +1269,12 @@ pub fn run_with_progress(
         .total_files
         .store(plan.total_files as u64, Ordering::Relaxed);
 
+    if plan.has_encrypted_entries && opts.password.is_none() {
+        return Err(UnzippyError::runtime(
+            "archive is password-protected (password required; use -P or UNZIPPY_PASSWORD)",
+        ));
+    }
+
     if is_json {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(
@@ -1441,7 +1452,8 @@ pub fn run_with_progress(
             let has_seek_cand = loaded_seek_index.as_ref().is_some_and(|s| {
                 s.has_candidate(e.comp_size, e.uncomp_size, e.crc32, &e.display_name)
             });
-            let par_eligible = opts.threads != Some(1)
+            let par_eligible = !e.encryption.is_encrypted()
+                && opts.threads != Some(1)
                 && match e.method {
                     METHOD_DEFLATE => deflate_entry_par_eligible(
                         e.comp_size,
@@ -2294,6 +2306,10 @@ pub(crate) fn process_entry(
     mut inline_prog: Option<&mut InlineProgress>,
     ws: &mut WorkerState,
 ) -> Result<()> {
+    let is_extended = entry.encryption.is_encrypted()
+        || !matches!(entry.method, METHOD_STORED | METHOD_DEFLATE | METHOD_ZSTD);
+    let pw_bytes = opts.password.as_deref().map(str::as_bytes).unwrap_or(&[]);
+
     // Explicit directory entry: read-time LFH + empty payload + CRC check (O7/O31).
     if entry.is_dir {
         let cached = if ws.lfh_cache_len > 0 {
@@ -2302,7 +2318,8 @@ pub(crate) fn process_entry(
                 ws.lfh_cache_start,
                 entry.lfh_offset,
                 entry.next_lfh_offset,
-                entry.method,
+                entry.raw_method,
+                entry.encryption.is_encrypted(),
                 entry.comp_size,
                 &entry.display_name,
             )?
@@ -2317,13 +2334,33 @@ pub(crate) fn process_entry(
                 &ws.reader,
                 entry.lfh_offset,
                 entry.next_lfh_offset,
-                entry.method,
+                entry.raw_method,
+                entry.encryption.is_encrypted(),
                 entry.comp_size,
                 &entry.display_name,
                 Some(&mut ws.small_comp),
             )?
         };
-        if entry.method == METHOD_DEFLATE || entry.method == METHOD_ZSTD {
+        if is_extended {
+            ws.lfh_cache_len = 0;
+            stream_extended_entry(
+                &ws.reader,
+                _lfh.data_offset,
+                entry.comp_size,
+                0,
+                0,
+                entry.method,
+                entry.flags,
+                entry.dos_time,
+                entry.encryption,
+                pw_bytes,
+                opts.max_mem,
+                &mut ws.small_out[..16],
+                &entry.display_name,
+                cancel,
+                |_| Ok(()),
+            )?;
+        } else if entry.method == METHOD_DEFLATE || entry.method == METHOD_ZSTD {
             let mut empty_out = [0u8; 0];
             let mut tmp = Vec::new();
             let comp_slice: &[u8] = if let Some((start, end)) = coalesced {
@@ -2360,7 +2397,8 @@ pub(crate) fn process_entry(
     }
 
     // Regular file entry: check small-scratch whole-buffer path first.
-    let fits_small = entry.comp_size <= ws.small_comp.len() as u64
+    let fits_small = !is_extended
+        && entry.comp_size <= ws.small_comp.len() as u64
         && entry.uncomp_size <= ws.small_out.len() as u64
         && entry.uncomp_size <= opts.whole_buffer_cap as u64;
 
@@ -2371,7 +2409,8 @@ pub(crate) fn process_entry(
                 ws.lfh_cache_start,
                 entry.lfh_offset,
                 entry.next_lfh_offset,
-                entry.method,
+                entry.raw_method,
+                entry.encryption.is_encrypted(),
                 entry.comp_size,
                 &entry.display_name,
             )?
@@ -2386,7 +2425,8 @@ pub(crate) fn process_entry(
                 &ws.reader,
                 entry.lfh_offset,
                 entry.next_lfh_offset,
-                entry.method,
+                entry.raw_method,
+                entry.encryption.is_encrypted(),
                 entry.comp_size,
                 &entry.display_name,
                 Some(&mut ws.small_comp),
@@ -2519,14 +2559,16 @@ pub(crate) fn process_entry(
         &ws.reader,
         entry.lfh_offset,
         entry.next_lfh_offset,
-        entry.method,
+        entry.raw_method,
+        entry.encryption.is_encrypted(),
         entry.comp_size,
         &entry.display_name,
         None,
     )?;
 
     // Medium whole-buffer path via SharedBudgetPool (if <= whole_buffer_cap).
-    if entry.uncomp_size <= opts.whole_buffer_cap as u64
+    if !is_extended
+        && entry.uncomp_size <= opts.whole_buffer_cap as u64
         && let Ok(comp_len) = usize::try_from(entry.comp_size)
         && let Ok(uncomp_len) = usize::try_from(entry.uncomp_size)
         && let Some(mut pair) = pool.try_acquire(
@@ -2646,7 +2688,8 @@ pub(crate) fn process_entry(
         .as_ref()
         .and_then(|k| seek_store.and_then(|s| s.find(k)))
         .map(|h| h.splits.as_slice());
-    let try_par_deflate = par_workers >= 2
+    let try_par_deflate = !is_extended
+        && par_workers >= 2
         && entry.method == METHOD_DEFLATE
         && deflate_entry_par_eligible(
             entry.comp_size,
@@ -2654,13 +2697,15 @@ pub(crate) fn process_entry(
             entry_seek_hints_for_par.is_some(),
             opts,
         );
-    let try_par_stored = (opts.verify_only
-        || (cfg!(any(windows, target_os = "linux")) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
+    let try_par_stored = !is_extended
+        && (opts.verify_only
+            || (cfg!(any(windows, target_os = "linux")) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
         && par_workers >= 2
         && entry.method == METHOD_STORED
         && entry.comp_size >= opts.parallel_stored_min_comp;
-    let try_par_zstd = (opts.verify_only
-        || (cfg!(any(windows, target_os = "linux")) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
+    let try_par_zstd = !is_extended
+        && (opts.verify_only
+            || (cfg!(any(windows, target_os = "linux")) && entry.uncomp_size >= POSITIONED_MIN_BYTES))
         && par_workers >= 2
         && entry.method == METHOD_ZSTD
         && entry.comp_size >= 8 * 1024 * 1024;
@@ -2869,7 +2914,10 @@ pub(crate) fn process_entry(
                     }
                     eff_allow_overlap = opts.threads != Some(1);
                 }
-                let overlap = if eff_allow_overlap && entry.uncomp_size >= OVERLAP_MIN_ENTRY_BYTES {
+                let overlap = if !is_extended
+                    && eff_allow_overlap
+                    && entry.uncomp_size >= OVERLAP_MIN_ENTRY_BYTES
+                {
                     pool.try_acquire_overlap_chunks(OVERLAP_CHUNK_COUNT, OVERLAP_CHUNK_BYTES)
                         .or_else(|| {
                             pool.try_acquire_overlap_chunks(
@@ -2888,7 +2936,34 @@ pub(crate) fn process_entry(
                     false,
                     ws.small_comp.len().min(ws.small_out.len()),
                 );
-                if let Some(mut ov) = overlap {
+                if is_extended {
+                    stream_extended_entry(
+                        &ws.reader,
+                        lfh.data_offset,
+                        entry.comp_size,
+                        entry.uncomp_size,
+                        entry.crc32,
+                        entry.method,
+                        entry.flags,
+                        entry.dos_time,
+                        entry.encryption,
+                        pw_bytes,
+                        opts.max_mem,
+                        &mut ws.small_out[..sout_len.min(64 * 1024)],
+                        &entry.display_name,
+                        cancel,
+                        |chunk| {
+                            guard.write_all(chunk, &entry.display_name)?;
+                            if let Some(p) = live_progress {
+                                p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            }
+                            if let Some(ip) = inline_prog.as_mut() {
+                                ip.add(chunk.len() as u64);
+                            }
+                            Ok(())
+                        },
+                    )
+                } else if let Some(mut ov) = overlap {
                     let chunks = std::mem::take(&mut ov.chunks);
                     match entry.method {
                         METHOD_DEFLATE => stream_deflate_entry_overlapped(
@@ -3185,7 +3260,34 @@ pub(crate) fn process_entry(
                 true,
                 ws.small_comp.len().min(ws.small_out.len()),
             );
-            match entry.method {
+            if is_extended {
+                stream_extended_entry(
+                    &ws.reader,
+                    lfh.data_offset,
+                    entry.comp_size,
+                    entry.uncomp_size,
+                    entry.crc32,
+                    entry.method,
+                    entry.flags,
+                    entry.dos_time,
+                    entry.encryption,
+                    pw_bytes,
+                    opts.max_mem,
+                    &mut ws.small_out[..sout_len.min(64 * 1024)],
+                    &entry.display_name,
+                    cancel,
+                    |chunk| {
+                        if let Some(p) = live_progress {
+                            p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }
+                        if let Some(ip) = inline_prog.as_mut() {
+                            ip.add(chunk.len() as u64);
+                        }
+                        Ok(())
+                    },
+                )?;
+            } else {
+                match entry.method {
                 METHOD_DEFLATE => stream_deflate_entry(
                     &ws.reader,
                     lfh.data_offset,
@@ -3255,6 +3357,7 @@ pub(crate) fn process_entry(
                     )?
                 }
                 _ => unreachable!(),
+            }
             }
         }
     }

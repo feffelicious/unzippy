@@ -24,20 +24,21 @@ use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows_sys::Win32::UI::Shell::{
     FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MB_ICONERROR,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CW_USEDEFAULT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
+    GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MB_ICONERROR,
     MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL, MSG, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SendMessageW, SetTimer,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_sys::core::{GUID, PWSTR};
 
@@ -781,6 +782,247 @@ enum ConflictChoice {
     Cancel,
 }
 
+const ID_PW_EDIT: isize = 301;
+const ID_PW_OK: isize = 1;
+const ID_PW_CANCEL: isize = 2;
+
+struct PasswordState {
+    dark: bool,
+    bg_brush: HBRUSH,
+    edit: HWND,
+    accepted: Option<String>,
+}
+
+unsafe extern "system" fn password_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PasswordState;
+    if msg == WM_COMMAND && !ptr.is_null() {
+        let st = unsafe { &mut *ptr };
+        let id = (wparam & 0xFFFF) as isize;
+        if id == ID_PW_OK {
+            let len = unsafe { GetWindowTextLengthW(st.edit) };
+            let mut buf = vec![0u16; (len as usize).saturating_add(1)];
+            let copied = unsafe { GetWindowTextW(st.edit, buf.as_mut_ptr(), buf.len() as i32) };
+            let pw = String::from_utf16_lossy(&buf[..copied.max(0) as usize]);
+            buf.fill(0);
+            st.accepted = Some(pw);
+            unsafe { DestroyWindow(hwnd) };
+            return 0;
+        }
+        if id == ID_PW_CANCEL {
+            st.accepted = None;
+            unsafe { DestroyWindow(hwnd) };
+            return 0;
+        }
+    }
+    if msg == WM_CLOSE {
+        unsafe { DestroyWindow(hwnd) };
+        return 0;
+    }
+    if msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0) };
+        return 0;
+    }
+    if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) && !ptr.is_null() {
+        let st = unsafe { &*ptr };
+        if st.dark {
+            let hdc = wparam as HDC;
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, rgb(240, 244, 250));
+            }
+            return st.bg_brush as LRESULT;
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn ask_password(archive_name: &str, retry: bool) -> Option<String> {
+    init_common_controls();
+    let dark = is_dark_mode();
+    let bg_color = if dark { rgb(32, 34, 42) } else { rgb(245, 246, 250) };
+    let bg_brush = unsafe { CreateSolidBrush(bg_color) };
+    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+    let class_name = wide_null("UnzippyPasswordWindow");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(password_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: ptr::null_mut(),
+        hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+        hbrBackground: bg_brush,
+        lpszMenuName: ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: ptr::null_mut(),
+    };
+    unsafe { RegisterClassExW(&wc) };
+
+    let win_w = 410;
+    let win_h = 172;
+    let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let x = (sx - win_w) / 2;
+    let y = (sy - win_h) / 2;
+    let title = wide_null("Unzippy - Password Required");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            win_w,
+            win_h,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        unsafe { DeleteObject(bg_brush as _) };
+        return None;
+    }
+    if dark {
+        let on: i32 = 1;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                &on as *const _ as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
+    let font_body = unsafe {
+        CreateFontW(
+            -(13 * dpi as i32 / 96),
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            wide_null("Segoe UI").as_ptr(),
+        )
+    };
+    let prompt_text = if retry {
+        format!("Wrong password for '{archive_name}'. Try again:")
+    } else {
+        format!("Enter password for '{archive_name}':")
+    };
+    let static_cls = wide_null("STATIC");
+    let edit_cls = wide_null("EDIT");
+    let btn_cls = wide_null("BUTTON");
+    let lbl = unsafe {
+        CreateWindowExW(
+            0,
+            static_cls.as_ptr(),
+            wide_null(&prompt_text).as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            18,
+            16,
+            356,
+            24,
+            hwnd,
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        )
+    };
+    let edit = unsafe {
+        CreateWindowExW(
+            0,
+            edit_cls.as_ptr(),
+            wide_null("").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32,
+            18,
+            46,
+            356,
+            26,
+            hwnd,
+            ID_PW_EDIT as _,
+            hinst,
+            ptr::null(),
+        )
+    };
+    let ok_btn = unsafe {
+        CreateWindowExW(
+            0,
+            btn_cls.as_ptr(),
+            wide_null("Unlock").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            196,
+            88,
+            84,
+            28,
+            hwnd,
+            ID_PW_OK as _,
+            hinst,
+            ptr::null(),
+        )
+    };
+    let cancel_btn = unsafe {
+        CreateWindowExW(
+            0,
+            btn_cls.as_ptr(),
+            wide_null("Cancel").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            290,
+            88,
+            84,
+            28,
+            hwnd,
+            ID_PW_CANCEL as _,
+            hinst,
+            ptr::null(),
+        )
+    };
+    for ctrl in [lbl, edit, ok_btn, cancel_btn] {
+        unsafe { SendMessageW(ctrl, WM_SETFONT, font_body as WPARAM, 1) };
+    }
+
+    let mut state = Box::new(PasswordState {
+        dark,
+        bg_brush,
+        edit,
+        accepted: None,
+    });
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut _ as isize);
+        ShowWindow(hwnd, SW_SHOW);
+        SetFocus(edit);
+    }
+
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    unsafe {
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        DeleteObject(font_body as _);
+        DeleteObject(bg_brush as _);
+    }
+    state.accepted
+}
+
 pub fn run_extract_queue(
     archives: &[PathBuf],
     mode: ExtractMode,
@@ -830,12 +1072,14 @@ pub fn run_extract_queue(
 
         let mut cur_overwrite = overwrite;
         let mut cur_auto_rename = auto_rename;
+        let mut cur_password: Option<String> = None;
         loop {
             let opts = ExtractOptions {
                 overwrite: cur_overwrite,
                 auto_rename: cur_auto_rename,
                 smart_dest,
                 progress: ProgressMode::Never,
+                password: cur_password.clone(),
                 ..ExtractOptions::default()
             };
             let (res, checked) =
@@ -852,6 +1096,16 @@ pub fn run_extract_queue(
                     let msg = e.to_string();
                     if msg == "cancelled" || msg.ends_with(": cancelled") {
                         return 0;
+                    }
+                    if msg.contains("password required") || msg.contains("wrong password") {
+                        let retry = msg.contains("wrong password");
+                        match ask_password(name, retry) {
+                            Some(pw) if !pw.is_empty() => {
+                                cur_password = Some(pw);
+                                continue;
+                            }
+                            _ => return 0,
+                        }
                     }
                     if !cur_overwrite
                         && !cur_auto_rename

@@ -400,10 +400,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isProcessing = true
         let (archiveURL, parentOverride) = queue.removeFirst()
         let parentURL = parentOverride ?? archiveURL.deletingLastPathComponent()
-        runArchive(archiveURL, parentURL: parentURL, autoRename: false, overwrite: false)
+        runArchive(archiveURL, parentURL: parentURL, autoRename: false, overwrite: false, password: nil)
     }
 
-    private func runArchive(_ archiveURL: URL, parentURL: URL, autoRename: Bool, overwrite: Bool) {
+    private func askPassword(archiveName: String, retry: Bool) -> String? {
+        let alert = NSAlert()
+        alert.messageText = retry ? "Wrong Password" : "Password Required"
+        alert.informativeText = retry
+            ? "The password for \"\(archiveName)\" was incorrect. Please try again."
+            : "Enter the password to extract \"\(archiveName)\":"
+        let input = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        alert.accessoryView = input
+        alert.addButton(withTitle: "Unlock")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = input
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            return input.stringValue
+        }
+        return nil
+    }
+
+    private func runArchive(_ archiveURL: URL, parentURL: URL, autoRename: Bool, overwrite: Bool, password: String?) {
         let name = archiveURL.lastPathComponent
         let stem = archiveURL.deletingPathExtension().lastPathComponent
         progressController.prepare(header: "Extracting \(name)…", dest: parentURL.path)
@@ -421,6 +439,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let proc = Process()
         proc.executableURL = cliURL()
         proc.arguments = args
+        if let pw = password, !pw.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            env["UNZIPPY_PASSWORD"] = pw
+            proc.environment = env
+        }
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
@@ -520,6 +543,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self.progressController.hide()
                 let message = jsonErrorMsg ?? (errText.isEmpty ? "Extraction failed (exit \(finished.terminationStatus))." : errText)
+                if message.contains("password required") || message.contains("wrong password") {
+                    let retry = message.contains("wrong password")
+                    if let pw = self.askPassword(archiveName: name, retry: retry), !pw.isEmpty {
+                        self.runArchive(archiveURL, parentURL: parentURL, autoRename: autoRename, overwrite: overwrite, password: pw)
+                        return
+                    }
+                    self.queue.removeAll()
+                    self.processNext()
+                    return
+                }
                 if !autoRename && !overwrite && message.contains("already exists") {
                     let alert = NSAlert()
                     alert.messageText = "Destination Already Exists"
@@ -529,10 +562,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     alert.addButton(withTitle: "Cancel")
                     let resp = alert.runModal()
                     if resp == .alertFirstButtonReturn {
-                        self.runArchive(archiveURL, parentURL: parentURL, autoRename: true, overwrite: false)
+                        self.runArchive(archiveURL, parentURL: parentURL, autoRename: true, overwrite: false, password: password)
                         return
                     } else if resp == .alertSecondButtonReturn {
-                        self.runArchive(archiveURL, parentURL: parentURL, autoRename: false, overwrite: true)
+                        self.runArchive(archiveURL, parentURL: parentURL, autoRename: false, overwrite: true, password: password)
                         return
                     }
                     self.queue.removeAll()

@@ -1274,7 +1274,7 @@ fn zstd_integrity_truncation_trailing_multiframe_overflow_and_rejection() {
         assert!(!dst.join("bad.bin").exists());
     }
 
-    // 3. Upfront rejection (exit 3) for Zstd comp_size < 4 and unsupported method 12 (Bzip2).
+    // 3. Upfront rejection (exit 3) for Zstd comp_size < 4 and unsupported method 98 (PPMd).
     let mut tiny_z = ZipEntrySpec::zstd("tiny.bin", &[]);
     tiny_z.comp = vec![0x28, 0xB5, 0x2F];
     tiny_z.uncomp_size = 0;
@@ -1285,13 +1285,13 @@ fn zstd_integrity_truncation_trailing_multiframe_overflow_and_rejection() {
     assert_eq!(run_serial(&z_tiny, &d_tiny, ExtractOptions::default()).unwrap_err().code, ExitCode::Rejected);
     assert!(!d_tiny.exists());
 
-    let mut bz2 = ZipEntrySpec::stored("bz2.bin", b"not actually bzip2");
-    bz2.method = 12;
-    let z_bz2 = td.join("bz2.zip");
-    fs::write(&z_bz2, build_zip(&[bz2], b"")).unwrap();
-    let d_bz2 = td.join("out_bz2");
-    assert_eq!(run_serial(&z_bz2, &d_bz2, ExtractOptions::default()).unwrap_err().code, ExitCode::Rejected);
-    assert!(!d_bz2.exists());
+    let mut ppmd = ZipEntrySpec::stored("ppmd.bin", b"not actually ppmd");
+    ppmd.method = 98;
+    let z_ppmd = td.join("ppmd.zip");
+    fs::write(&z_ppmd, build_zip(&[ppmd], b"")).unwrap();
+    let d_ppmd = td.join("out_ppmd");
+    assert_eq!(run_serial(&z_ppmd, &d_ppmd, ExtractOptions::default()).unwrap_err().code, ExitCode::Rejected);
+    assert!(!d_ppmd.exists());
 
     let _ = fs::remove_dir_all(&td);
 }
@@ -2697,6 +2697,349 @@ fn smart_dest_auto_rename_and_progress_json() {
     assert_eq!(prog.files_done.load(std::sync::atomic::Ordering::Relaxed), 2);
     assert_eq!(prog.total_files.load(std::sync::atomic::Ordering::Relaxed), 2);
     assert_eq!(prog.phase.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+fn encrypt_zipcrypto(password: &[u8], check_byte: u8, payload: &[u8]) -> Vec<u8> {
+    let mut keys = unzippy::crypto::ZipCryptoKeys::new(password);
+    let mut out = Vec::with_capacity(12 + payload.len());
+    for i in 0..11u8 {
+        out.push(keys.encrypt_byte(i.wrapping_mul(17).wrapping_add(3)));
+    }
+    out.push(keys.encrypt_byte(check_byte));
+    for &b in payload {
+        out.push(keys.encrypt_byte(b));
+    }
+    out
+}
+
+fn build_winzip_aes_entry<'a>(
+    name: &'a str,
+    plain: &[u8],
+    password: &[u8],
+    version: u16,
+    strength: u8,
+    actual_method: u16,
+) -> ZipEntrySpec<'a> {
+    use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+
+    let (salt, key_len): (Vec<u8>, usize) = match strength {
+        1 => (vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88], 16),
+        2 => (
+            vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0],
+            24,
+        ),
+        _ => ((1u8..=16).collect(), 32),
+    };
+    let raw_comp = match actual_method {
+        0 => plain.to_vec(),
+        8 => deflate_raw(plain),
+        _ => panic!("unsupported test actual_method"),
+    };
+    let mut dk = vec![0u8; 2 * key_len + 2];
+    pbkdf2::pbkdf2_hmac::<Sha1>(password, &salt, 1000, &mut dk);
+    let enc_key = &dk[..key_len];
+    let mac_key = &dk[key_len..2 * key_len];
+    let pw_verify = [dk[2 * key_len], dk[2 * key_len + 1]];
+
+    let mut ct = raw_comp;
+    let mut counter = [0u8; 16];
+    counter[0] = 1;
+    let mut ks = [0u8; 16];
+    let mut ks_pos = 16usize;
+    let encrypt_block = |blk: &mut [u8; 16]| {
+        let ga = GenericArray::from_mut_slice(blk);
+        match key_len {
+            16 => aes::Aes128::new_from_slice(enc_key).unwrap().encrypt_block(ga),
+            24 => aes::Aes192::new_from_slice(enc_key).unwrap().encrypt_block(ga),
+            _ => aes::Aes256::new_from_slice(enc_key).unwrap().encrypt_block(ga),
+        }
+    };
+    for b in &mut ct {
+        if ks_pos == 16 {
+            ks = counter;
+            encrypt_block(&mut ks);
+            for c in &mut counter {
+                let (next, ov) = c.overflowing_add(1);
+                *c = next;
+                if !ov {
+                    break;
+                }
+            }
+            ks_pos = 0;
+        }
+        *b ^= ks[ks_pos];
+        ks_pos += 1;
+    }
+
+    let mut hmac = <Hmac<Sha1> as Mac>::new_from_slice(mac_key).unwrap();
+    hmac.update(&ct);
+    let mac = hmac.finalize().into_bytes();
+
+    let mut comp = Vec::with_capacity(salt.len() + 2 + ct.len() + 10);
+    comp.extend_from_slice(&salt);
+    comp.extend_from_slice(&pw_verify);
+    comp.extend_from_slice(&ct);
+    comp.extend_from_slice(&mac[..10]);
+
+    let mut extra = Vec::with_capacity(11);
+    extra.extend_from_slice(&0x9901u16.to_le_bytes());
+    extra.extend_from_slice(&7u16.to_le_bytes());
+    extra.extend_from_slice(&version.to_le_bytes());
+    extra.extend_from_slice(b"AE");
+    extra.push(strength);
+    extra.extend_from_slice(&actual_method.to_le_bytes());
+
+    ZipEntrySpec {
+        name: name.as_bytes(),
+        flags: 0x0801, // UTF-8 + encrypted
+        method: 99,
+        crc: if version == 2 { 0 } else { crc32(plain) },
+        comp,
+        uncomp_size: plain.len() as u64,
+        lfh_extra: extra.clone(),
+        cd_extra: extra,
+        creator_os: 3,
+        ext_attrs: 0o100644 << 16,
+        disk_start: 0,
+        lfh_sig: 0x0403_4B50,
+        cd_sig: 0x0201_4B50,
+        lfh_method_override: None,
+        lfh_flags_override: None,
+    }
+}
+
+#[test]
+fn extended_codecs_bzip2_lzma_deflate64_round_trip_and_tamper() {
+    use std::io::Write;
+
+    let td = temp_dir("ext_codecs");
+    let bin = env!("CARGO_BIN_EXE_unzippy");
+    let payload: Vec<u8> = b"unzippy extended codecs test payload 0123456789!\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(8192)
+        .collect();
+
+    // 1) BZip2 (method 12)
+    let mut bz_enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    bz_enc.write_all(&payload).unwrap();
+    let bz_comp = bz_enc.finish().unwrap();
+    let mut e_bz = ZipEntrySpec::stored("data.bz2.txt", &payload);
+    e_bz.method = 12;
+    e_bz.comp = bz_comp;
+
+    // 2) LZMA (method 14) with 4-byte ZIP header + 5-byte props + raw LZMA stream (no EOS)
+    let opts = lzma_rust2::LzmaOptions::with_preset(1);
+    let props_byte = opts.get_props();
+    let dict_size = opts.dict_size;
+    let mut lz_raw = Vec::new();
+    {
+        let mut w = lzma_rust2::LzmaWriter::new_no_header(
+            &mut lz_raw,
+            &opts,
+            false,
+        )
+        .unwrap();
+        w.write_all(&payload).unwrap();
+        w.finish().unwrap();
+    }
+    let mut lz_comp = Vec::with_capacity(9 + lz_raw.len());
+    lz_comp.extend_from_slice(&[9, 20, 5, 0]);
+    lz_comp.push(props_byte);
+    lz_comp.extend_from_slice(&dict_size.to_le_bytes());
+    lz_comp.extend_from_slice(&lz_raw);
+    let mut e_lz = ZipEntrySpec::stored("data.lzma.txt", &payload);
+    e_lz.method = 14;
+    e_lz.comp = lz_comp;
+
+    // 3) Deflate64 (method 9) — Huffman+LZ77 stream without DEFLATE symbol 285 (len 258 differs in Deflate64).
+    let d64_payload: Vec<u8> = (0..1024usize)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)).wrapping_add(13)) as u8)
+        .collect();
+    let mut e_d64 = ZipEntrySpec::deflated("data.d64.txt", &d64_payload);
+    e_d64.method = 9;
+
+    let zpath = td.join("ext.zip");
+    fs::write(&zpath, build_zip(&[e_bz.clone(), e_lz, e_d64], b"")).unwrap();
+
+    // Listing shows human-readable names without decompression.
+    let list_out = Command::new(bin)
+        .args(["-l", zpath.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success(), "{}", String::from_utf8_lossy(&list_out.stderr));
+    let listing = String::from_utf8(list_out.stdout).unwrap();
+    assert!(listing.contains("BZip2"), "listing: {listing}");
+    assert!(listing.contains("LZMA"), "listing: {listing}");
+    assert!(listing.contains("Defl64"), "listing: {listing}");
+
+    // Verify (-t) passes.
+    let test_out = Command::new(bin)
+        .args(["-t", zpath.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(test_out.status.success(), "{}", String::from_utf8_lossy(&test_out.stderr));
+
+    // Full extraction matches byte-for-byte.
+    let dst = td.join("out");
+    let ext_out = Command::new(bin)
+        .args([zpath.to_str().unwrap(), "-d", dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ext_out.status.success(), "{}", String::from_utf8_lossy(&ext_out.stderr));
+    assert_eq!(fs::read(dst.join("data.bz2.txt")).unwrap(), payload, "mismatch for data.bz2.txt");
+    assert_eq!(fs::read(dst.join("data.lzma.txt")).unwrap(), payload, "mismatch for data.lzma.txt");
+    assert_eq!(fs::read(dst.join("data.d64.txt")).unwrap(), d64_payload, "mismatch for data.d64.txt");
+
+    // Tampered BZip2 payload fails cleanly and leaves no partial file.
+    let mut bad_bz = e_bz;
+    let mid = bad_bz.comp.len() / 2;
+    bad_bz.comp[mid] ^= 0xFF;
+    let bad_zip = td.join("bad_bz.zip");
+    fs::write(&bad_zip, build_zip(&[bad_bz], b"")).unwrap();
+    let bad_dst = td.join("bad_out");
+    let bad_res = Command::new(bin)
+        .args([bad_zip.to_str().unwrap(), "-d", bad_dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_res.status.success());
+    assert!(!bad_dst.join("data.bz2.txt").exists());
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn encrypted_zipcrypto_and_winzip_aes_round_trip_and_wrong_password() {
+    let td = temp_dir("enc_zip");
+    let bin = env!("CARGO_BIN_EXE_unzippy");
+    let pw = b"s3cr3t-unzippy!";
+    let plain_a = b"Hello ZipCrypto Stored World! ".repeat(20);
+    let plain_b = b"Hello ZipCrypto Deflate World! ".repeat(80);
+    let plain_c = b"Hello WinZip AES-128 AE-1 World! ".repeat(60);
+    let plain_d = b"Hello WinZip AES-256 AE-2 World! ".repeat(120);
+
+    let mut e_zc_stored = ZipEntrySpec::stored("zc_stored.txt", &plain_a);
+    e_zc_stored.flags |= 1;
+    e_zc_stored.comp = encrypt_zipcrypto(pw, (e_zc_stored.crc >> 24) as u8, &plain_a);
+
+    let mut e_zc_defl = ZipEntrySpec::deflated("zc_defl.txt", &plain_b);
+    let raw_defl = e_zc_defl.comp.clone();
+    e_zc_defl.flags |= 1;
+    e_zc_defl.comp = encrypt_zipcrypto(pw, (e_zc_defl.crc >> 24) as u8, &raw_defl);
+
+    let e_aes128 = build_winzip_aes_entry("aes128.txt", &plain_c, pw, 1, 1, 0);
+    let e_aes256 = build_winzip_aes_entry("aes256.txt", &plain_d, pw, 2, 3, 8);
+
+    let zpath = td.join("encrypted.zip");
+    fs::write(
+        &zpath,
+        build_zip(&[e_zc_stored, e_zc_defl, e_aes128, e_aes256.clone()], b""),
+    )
+    .unwrap();
+
+    // 1) Listing works without password and marks encrypted methods with '*'.
+    let list_out = Command::new(bin)
+        .args(["-l", zpath.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success(), "{}", String::from_utf8_lossy(&list_out.stderr));
+    let listing = String::from_utf8(list_out.stdout).unwrap();
+    assert!(listing.contains("Stored*"), "listing: {listing}");
+    assert!(listing.contains("Defl*"), "listing: {listing}");
+
+    // 2) Missing password fails cleanly (exit 1) with zero dirs created & single JSON error.
+    let no_pw_dst = td.join("no_pw");
+    let no_pw = Command::new(bin)
+        .args([
+            zpath.to_str().unwrap(),
+            "-d",
+            no_pw_dst.to_str().unwrap(),
+            "--progress-json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_pw.status.code(), Some(1));
+    assert!(!no_pw_dst.exists());
+    let no_pw_stdout = String::from_utf8(no_pw.stdout).unwrap();
+    let no_pw_lines: Vec<&str> = no_pw_stdout.lines().collect();
+    assert_eq!(no_pw_lines.len(), 1, "expected single JSON error line, got: {no_pw_stdout}");
+    assert!(
+        no_pw_lines[0].contains("\"event\":\"error\"") && no_pw_lines[0].contains("password required"),
+        "stdout: {no_pw_stdout}"
+    );
+
+    // 3) Wrong password fails with "wrong password" and leaves zero files.
+    let bad_pw_dst = td.join("bad_pw");
+    let bad_pw = Command::new(bin)
+        .args([
+            zpath.to_str().unwrap(),
+            "-d",
+            bad_pw_dst.to_str().unwrap(),
+            "-P",
+            "wrong",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_pw.status.code(), Some(1));
+    let bad_pw_err = String::from_utf8_lossy(&bad_pw.stderr);
+    assert!(bad_pw_err.contains("wrong password"), "stderr: {bad_pw_err}");
+    assert!(!bad_pw_dst.join("aes256.txt").exists());
+
+    // 4) Correct password via -P extracts all 4 entries bit-identically.
+    let dst1 = td.join("out_flag");
+    let ok1 = Command::new(bin)
+        .args([
+            zpath.to_str().unwrap(),
+            "-d",
+            dst1.to_str().unwrap(),
+            "-P",
+            "s3cr3t-unzippy!",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok1.status.success(), "stderr: {}", String::from_utf8_lossy(&ok1.stderr));
+    assert_eq!(fs::read(dst1.join("zc_stored.txt")).unwrap(), plain_a);
+    assert_eq!(fs::read(dst1.join("zc_defl.txt")).unwrap(), plain_b);
+    assert_eq!(fs::read(dst1.join("aes128.txt")).unwrap(), plain_c);
+    assert_eq!(fs::read(dst1.join("aes256.txt")).unwrap(), plain_d);
+
+    // 5) Correct password via UNZIPPY_PASSWORD env var passes `-t`.
+    let ok_env = Command::new(bin)
+        .args(["-t", zpath.to_str().unwrap()])
+        .env("UNZIPPY_PASSWORD", "s3cr3t-unzippy!")
+        .output()
+        .unwrap();
+    assert!(ok_env.status.success(), "stderr: {}", String::from_utf8_lossy(&ok_env.stderr));
+
+    // 6) Tampered AES-256 auth tag fails with MAC error and leaves zero files on disk.
+    let mut tampered = e_aes256;
+    let last = tampered.comp.len() - 1;
+    tampered.comp[last] ^= 0x55;
+    let bad_mac_zip = td.join("bad_mac.zip");
+    fs::write(&bad_mac_zip, build_zip(&[tampered], b"")).unwrap();
+    let bad_mac_dst = td.join("bad_mac_out");
+    let bad_mac = Command::new(bin)
+        .args([
+            bad_mac_zip.to_str().unwrap(),
+            "-d",
+            bad_mac_dst.to_str().unwrap(),
+            "-P",
+            "s3cr3t-unzippy!",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_mac.status.code(), Some(1));
+    let bad_mac_err = String::from_utf8_lossy(&bad_mac.stderr);
+    assert!(
+        bad_mac_err.contains("authentication tag"),
+        "stderr: {bad_mac_err}"
+    );
+    assert!(!bad_mac_dst.join("aes256.txt").exists());
 
     let _ = fs::remove_dir_all(&td);
 }

@@ -1,12 +1,18 @@
 [workspace]
-members = [".", "crates/unzippy-gui"]
+members = [".", "crates/unzippy-gui", "crates/unzippy-shell"]
 default-members = ["."]
 
 [package]
 name = "unzippy"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 description = "Fast, safe, multi-threaded .zip extractor"
+license = "MIT"
+repository = "https://github.com/feffelicious/unzippy"
+readme = "README.md"
+keywords = ["zip", "unzip", "compression", "deflate", "parallel"]
+categories = ["command-line-utilities", "compression"]
+exclude = ["bench/", "proto/", "packaging/", "docs/", "crates/"]
 
 [lib]
 name = "unzippy"
@@ -17,11 +23,21 @@ name = "unzippy"
 path = "src/main.rs"
 
 [dependencies]
+aes = "0.8"
+bzip2 = "0.6"
 crc32fast = "1"
+deflate64 = "0.1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+hmac = "0.12"
 libdeflate-sys = "1"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "optimization"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
 zlib-rs = "0.6"
 zstd-safe = { version = "7", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "encoder", "optimization"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

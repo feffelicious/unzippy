@@ -34,9 +34,14 @@ const SFX64_SCAN_WINDOW: u64 = 64 * 1024 + EOCD64_MIN_LEN as u64;
 
 pub const METHOD_STORED: u16 = 0;
 pub const METHOD_DEFLATE: u16 = 8;
+pub const METHOD_DEFLATE64: u16 = 9;
+pub const METHOD_BZIP2: u16 = 12;
+pub const METHOD_LZMA: u16 = 14;
 pub const METHOD_ZSTD: u16 = 93;
+pub const METHOD_WINZIP_AES: u16 = 99;
 
 pub const FLAG_ENCRYPTED: u16 = 1 << 0;
+pub const FLAG_DATA_DESCRIPTOR: u16 = 1 << 3;
 pub const FLAG_PATCHED_DATA: u16 = 1 << 5;
 pub const FLAG_STRONG_ENCRYPT: u16 = 1 << 6;
 pub const FLAG_UTF8: u16 = 1 << 11;
@@ -44,6 +49,13 @@ pub const FLAG_CD_ENCRYPTED: u16 = 1 << 13;
 
 pub const CREATOR_UNIX: u8 = 3;
 pub const CREATOR_MACOS: u8 = 19;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AesExtra {
+    pub version: u16,
+    pub strength: u8,
+    pub actual_method: u16,
+}
 
 #[derive(Debug, Clone)]
 pub struct RawEntry {
@@ -62,6 +74,8 @@ pub struct RawEntry {
     /// Raw DOS date/time fields for lazy local-timezone conversion (Wave 1A-1).
     pub dos_date: u16,
     pub dos_time: u16,
+    /// Parsed WinZip AE-x (`0x9901`) extra field, if present.
+    pub aes_extra: Option<AesExtra>,
 }
 
 impl RawEntry {
@@ -589,6 +603,7 @@ fn load_and_validate_cd(
         let mut local_header_offset = u64::from(lh_off_32);
         let mut disk_start = u32::from(disk_start_16);
         let mut mtime = None;
+        let mut aes_extra = None;
 
         let mut ep = 0usize;
         while ep + 4 <= extra.len() {
@@ -662,6 +677,18 @@ fn load_and_validate_cd(
                         np += attr_len;
                     }
                 }
+                0x9901 if len == 7 && &data[2..4] == b"AE" => {
+                    let version = le_u16(data, 0);
+                    let strength = data[4];
+                    let actual_method = le_u16(data, 5);
+                    if (1..=2).contains(&version) && (1..=3).contains(&strength) {
+                        aes_extra = Some(AesExtra {
+                            version,
+                            strength,
+                            actual_method,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -697,6 +724,7 @@ fn load_and_validate_cd(
             utc_mtime: mtime,
             dos_date,
             dos_time,
+            aes_extra,
         });
         pos = rec_end;
     }
@@ -748,12 +776,14 @@ pub struct VerifiedLfh {
 /// covering `[buf_start_offset .. buf_start_offset + buf.len())`.
 /// Returns `Ok(Some((lfh, rel_data_start, rel_data_end)))` on hit, or `Ok(None)` if the entry
 /// extends past `buf` (caller falls back to `read_and_verify_lfh`).
+#[allow(clippy::too_many_arguments)]
 pub fn verify_lfh_in_slice(
     buf: &[u8],
     buf_start_offset: u64,
     lfh_offset: u64,
     next_lfh_offset: u64,
     cd_method: u16,
+    cd_encrypted: bool,
     comp_size: u64,
     entry_name: &str,
 ) -> Result<Option<(VerifiedLfh, usize, usize)>> {
@@ -783,6 +813,7 @@ pub fn verify_lfh_in_slice(
         lfh_offset,
         next_lfh_offset,
         cd_method,
+        cd_encrypted,
         comp_size,
         entry_name,
     )?;
@@ -805,11 +836,13 @@ pub fn verify_lfh_in_slice(
 /// Read and verify an LFH, optionally coalescing small LFH + compressed payload into `buf`.
 /// Returns `Ok((lfh, Some(payload_end_in_buf)))` if the entire payload is already in `buf`,
 /// or `Ok((lfh, None))` if caller should read `comp_size` bytes from `lfh.data_offset`.
+#[allow(clippy::too_many_arguments)]
 pub fn read_and_verify_lfh(
     reader: &ArchiveReader,
     lfh_offset: u64,
     next_lfh_offset: u64,
     cd_method: u16,
+    cd_encrypted: bool,
     comp_size: u64,
     entry_name: &str,
     coalesce_buf: Option<&mut [u8]>,
@@ -837,6 +870,7 @@ pub fn read_and_verify_lfh(
                 lfh_offset,
                 next_lfh_offset,
                 cd_method,
+                cd_encrypted,
                 comp_size,
                 entry_name,
             )?;
@@ -860,6 +894,7 @@ pub fn read_and_verify_lfh(
         lfh_offset,
         next_lfh_offset,
         cd_method,
+        cd_encrypted,
         comp_size,
         entry_name,
     )?;
@@ -871,6 +906,7 @@ fn parse_verify_lfh_bytes(
     lfh_offset: u64,
     next_lfh_offset: u64,
     cd_method: u16,
+    cd_encrypted: bool,
     comp_size: u64,
     entry_name: &str,
 ) -> Result<VerifiedLfh> {
@@ -885,10 +921,17 @@ fn parse_verify_lfh_bytes(
     let name_len = le_u16(hdr, 26) as u64;
     let extra_len = le_u16(hdr, 28) as u64;
 
-    if (flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPT | FLAG_CD_ENCRYPTED)) != 0 {
+    if (flags & (FLAG_STRONG_ENCRYPT | FLAG_CD_ENCRYPTED)) != 0 {
         return Err(UnzippyError::runtime_entry(
             entry_name,
-            "encrypted local file header is not supported",
+            "strong/central-directory encryption is not supported",
+        ));
+    }
+    let lfh_encrypted = (flags & FLAG_ENCRYPTED) != 0;
+    if lfh_encrypted != cd_encrypted {
+        return Err(UnzippyError::runtime_entry(
+            entry_name,
+            "LFH encryption flag disagrees with central directory",
         ));
     }
     if method != cd_method {
@@ -1140,25 +1183,25 @@ mod tests {
         let end2 = off2 + e2.len() as u64;
 
         let (lfh1, s1, e1_end) =
-            verify_lfh_in_slice(&buf, off1, off1, off2, METHOD_STORED, 5, "a.txt")
+            verify_lfh_in_slice(&buf, off1, off1, off2, METHOD_STORED, false, 5, "a.txt")
                 .unwrap()
                 .expect("entry 1 hit");
         assert_eq!(lfh1.data_offset, off1 + LFH_LEN as u64 + 5);
         assert_eq!(&buf[s1..e1_end], b"hello");
 
         let (lfh2, s2, e2_end) =
-            verify_lfh_in_slice(&buf, off1, off2, end2, METHOD_DEFLATE, 16, "b.txt")
+            verify_lfh_in_slice(&buf, off1, off2, end2, METHOD_DEFLATE, false, 16, "b.txt")
                 .unwrap()
                 .expect("entry 2 hit");
         assert_eq!(lfh2.method, METHOD_DEFLATE);
         assert_eq!(&buf[s2..e2_end], b"compressed_bytes");
 
         // Method mismatch on entry 2 must fail loudly.
-        assert!(verify_lfh_in_slice(&buf, off1, off2, end2, METHOD_STORED, 16, "b.txt").is_err());
+        assert!(verify_lfh_in_slice(&buf, off1, off2, end2, METHOD_STORED, false, 16, "b.txt").is_err());
 
         // Truncated buffer returns Ok(None) so caller falls back to direct read.
         assert!(
-            verify_lfh_in_slice(&buf[..buf.len() - 1], off1, off2, end2, METHOD_DEFLATE, 16, "b.txt")
+            verify_lfh_in_slice(&buf[..buf.len() - 1], off1, off2, end2, METHOD_DEFLATE, false, 16, "b.txt")
                 .unwrap()
                 .is_none()
         );
@@ -1166,10 +1209,10 @@ mod tests {
         // Corrupt signature on entry 2 must fail loudly.
         let mut bad = buf.clone();
         bad[e1.len()] ^= 0xFF;
-        assert!(verify_lfh_in_slice(&bad, off1, off2, end2, METHOD_DEFLATE, 16, "b.txt").is_err());
+        assert!(verify_lfh_in_slice(&bad, off1, off2, end2, METHOD_DEFLATE, false, 16, "b.txt").is_err());
 
         // Invalid next_lfh_offset < lfh_offset + LFH_LEN must fail loudly.
-        assert!(verify_lfh_in_slice(&buf, off1, off1, off1 + 10, METHOD_STORED, 5, "a.txt").is_err());
+        assert!(verify_lfh_in_slice(&buf, off1, off1, off1 + 10, METHOD_STORED, false, 5, "a.txt").is_err());
     }
 
     #[test]

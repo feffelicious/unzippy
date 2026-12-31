@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.5.2"
+VERSION="0.6.0"
 CLI_PATH=""
 OUT_DIR="dist"
 UNIVERSAL=0

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.2"
+  #define MyAppVersion "0.6.0"
 #endif
 
 [Setup]
@@ -32,6 +32,8 @@ Name: "addtopath"; Description: "Add unzippy CLI to your user PATH"; GroupDescri
 [Files]
 Source: "..\..\target\x86_64-pc-windows-msvc\release\unzippy.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\x86_64-pc-windows-msvc\release\unzippy-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\x86_64-pc-windows-msvc\release\unzippy_shell.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "win11\*"; DestDir: "{app}\win11"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

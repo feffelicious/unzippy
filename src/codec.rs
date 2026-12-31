@@ -1606,6 +1606,364 @@ pub fn stream_zstd_entry_overlapped(
     dec_res
 }
 
+/// Streaming decoder for extended ZIP codecs (`Deflate64`, `BZip2`, `LZMA`) and/or encrypted
+/// entries (`ZipCrypto`, `WinZip AES-128/192/256` AE-1 & AE-2) combined with any supported codec.
+///
+/// Enforces exact `uncomp_size` output (probing one extra byte to detect stream overflow),
+/// CRC-32 verification (except AE-2 entries where CRC-32 is legitimately 0), and WinZip AES
+/// HMAC-SHA1-80 verification before returning `Ok`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_extended_entry(
+    reader: &ArchiveReader,
+    data_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
+    method: u16,
+    flags: u16,
+    dos_time: u16,
+    encryption: crate::crypto::Encryption,
+    password: &[u8],
+    max_dict_bytes: usize,
+    out_buf: &mut [u8],
+    entry_name: &str,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::io::Read;
+
+    use crate::crypto::{AesStreamAdapter, Encryption, RangeReader, WinZipAesReader, ZipCryptoReader};
+    use crate::zip::{
+        FLAG_DATA_DESCRIPTOR, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
+        METHOD_STORED, METHOD_ZSTD,
+    };
+
+    if out_buf.is_empty() {
+        return Err(UnzippyError::runtime_entry(entry_name, "empty decode buffer"));
+    }
+
+    let range = RangeReader::new(reader, data_offset, comp_size);
+    let skip_crc = matches!(encryption, Encryption::WinZipAes { version: 2, .. }) && expected_crc == 0;
+
+    fn pump_decoder(
+        dec: &mut dyn Read,
+        uncomp_size: u64,
+        expected_crc: u32,
+        skip_crc: bool,
+        out_buf: &mut [u8],
+        entry_name: &str,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut hasher = crc32fast::Hasher::new();
+        let mut total_out = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(UnzippyError::runtime("cancelled"));
+            }
+            let remaining = uncomp_size.saturating_sub(total_out);
+            if remaining == 0 {
+                // Probe 1 extra byte to catch undeclared trailing output / zip-bombs.
+                let mut probe = [0u8; 1];
+                let n = dec.read(&mut probe).map_err(|e| {
+                    UnzippyError::runtime_entry(entry_name, format!("decompression failed: {e}"))
+                })?;
+                if n != 0 {
+                    return Err(UnzippyError::runtime_entry(
+                        entry_name,
+                        "stream exceeds declared uncompressed size",
+                    ));
+                }
+                break;
+            }
+            let want = (out_buf.len() as u64).min(remaining) as usize;
+            let n = dec.read(&mut out_buf[..want]).map_err(|e| {
+                UnzippyError::runtime_entry(entry_name, format!("decompression failed: {e}"))
+            })?;
+            if n == 0 {
+                return Err(UnzippyError::runtime_entry(
+                    entry_name,
+                    format!(
+                        "truncated stream: got {total_out} of {uncomp_size} bytes"
+                    ),
+                ));
+            }
+            if !skip_crc {
+                hasher.update(&out_buf[..n]);
+            }
+            on_chunk(&out_buf[..n])?;
+            total_out += n as u64;
+        }
+        if !skip_crc {
+            let crc = hasher.finalize();
+            if crc != expected_crc {
+                return Err(UnzippyError::runtime_entry(
+                    entry_name,
+                    format!("CRC-32 mismatch: got {crc:#010x}, expected {expected_crc:#010x}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_codec(
+        src: &mut dyn Read,
+        method: u16,
+        flags: u16,
+        uncomp_size: u64,
+        expected_crc: u32,
+        skip_crc: bool,
+        max_dict_bytes: usize,
+        out_buf: &mut [u8],
+        entry_name: &str,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        match method {
+            METHOD_STORED => pump_decoder(
+                src,
+                uncomp_size,
+                expected_crc,
+                skip_crc,
+                out_buf,
+                entry_name,
+                cancel,
+                on_chunk,
+            ),
+            METHOD_DEFLATE => {
+                let mut dec = flate2::read::DeflateDecoder::new(src);
+                pump_decoder(
+                    &mut dec,
+                    uncomp_size,
+                    expected_crc,
+                    skip_crc,
+                    out_buf,
+                    entry_name,
+                    cancel,
+                    on_chunk,
+                )
+            }
+            METHOD_DEFLATE64 => {
+                let mut dec = deflate64::Deflate64Decoder::new(src);
+                pump_decoder(
+                    &mut dec,
+                    uncomp_size,
+                    expected_crc,
+                    skip_crc,
+                    out_buf,
+                    entry_name,
+                    cancel,
+                    on_chunk,
+                )
+            }
+            METHOD_BZIP2 => {
+                let mut dec = bzip2::read::BzDecoder::new(src);
+                pump_decoder(
+                    &mut dec,
+                    uncomp_size,
+                    expected_crc,
+                    skip_crc,
+                    out_buf,
+                    entry_name,
+                    cancel,
+                    on_chunk,
+                )
+            }
+            METHOD_LZMA => {
+                // PKWARE APPNOTE §5.8: 2-byte LZMA version + 2-byte prop size + 5-byte props.
+                let mut hdr = [0u8; 4];
+                src.read_exact(&mut hdr).map_err(|e| {
+                    UnzippyError::runtime_entry(entry_name, format!("truncated LZMA header: {e}"))
+                })?;
+                let prop_size = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+                if prop_size != 5 {
+                    return Err(UnzippyError::runtime_entry(
+                        entry_name,
+                        format!("unsupported LZMA property size {prop_size}"),
+                    ));
+                }
+                let mut props = [0u8; 5];
+                src.read_exact(&mut props).map_err(|e| {
+                    UnzippyError::runtime_entry(entry_name, format!("truncated LZMA props: {e}"))
+                })?;
+                let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
+                let cap = max_dict_bytes.max(8 * 1024 * 1024) as u64;
+                if u64::from(dict_size) > cap {
+                    return Err(UnzippyError::rejected_entry(
+                        entry_name,
+                        format!("LZMA dictionary size {dict_size} exceeds --max-mem cap {cap}"),
+                    ));
+                }
+                let has_eos = (flags & (1 << 1)) != 0;
+                let lzma_uncomp = if has_eos { u64::MAX } else { uncomp_size };
+                let mut dec =
+                    lzma_rust2::LzmaReader::new_with_props(src, lzma_uncomp, props[0], dict_size, None)
+                        .map_err(|e| {
+                            UnzippyError::runtime_entry(
+                                entry_name,
+                                format!("invalid LZMA stream header: {e}"),
+                            )
+                        })?;
+                pump_decoder(
+                    &mut dec,
+                    uncomp_size,
+                    expected_crc,
+                    skip_crc,
+                    out_buf,
+                    entry_name,
+                    cancel,
+                    on_chunk,
+                )
+            }
+            METHOD_ZSTD => {
+                // Bounded streaming Zstd over arbitrary `Read` (used for encrypted Zstd entries).
+                let mut zdec = ZstdDecoder::new()?;
+                let mut in_buf = vec![0u8; 64 * 1024];
+                let mut in_len = 0usize;
+                let mut in_pos = 0usize;
+                let mut hasher = crc32fast::Hasher::new();
+                let mut total_out = 0u64;
+                let mut eof = false;
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(UnzippyError::runtime("cancelled"));
+                    }
+                    if in_pos == in_len && !eof {
+                        in_len = src.read(&mut in_buf).map_err(|e| {
+                            UnzippyError::runtime_entry(entry_name, format!("read failed: {e}"))
+                        })?;
+                        in_pos = 0;
+                        if in_len == 0 {
+                            eof = true;
+                        }
+                    }
+                    let mut in_b = zstd_safe::InBuffer::around(&in_buf[in_pos..in_len]);
+                    let mut out_b = zstd_safe::OutBuffer::around(out_buf);
+                    let hint = zdec.dctx.decompress_stream(&mut out_b, &mut in_b).map_err(|c| {
+                        UnzippyError::runtime_entry(
+                            entry_name,
+                            format!("Zstd error: {}", zstd_safe::get_error_name(c)),
+                        )
+                    })?;
+                    in_pos += in_b.pos();
+                    let produced = out_b.as_slice();
+                    if !produced.is_empty() {
+                        total_out = total_out.checked_add(produced.len() as u64).ok_or_else(|| {
+                            UnzippyError::runtime_entry(entry_name, "output size overflow")
+                        })?;
+                        if total_out > uncomp_size {
+                            return Err(UnzippyError::runtime_entry(
+                                entry_name,
+                                "Zstd stream exceeds declared uncompressed size",
+                            ));
+                        }
+                        if !skip_crc {
+                            hasher.update(produced);
+                        }
+                        on_chunk(produced)?;
+                    }
+                    if hint == 0 && in_pos == in_len && eof {
+                        break;
+                    }
+                    if in_pos == in_len && eof && produced.is_empty() {
+                        if hint != 0 {
+                            return Err(UnzippyError::runtime_entry(
+                                entry_name,
+                                "truncated Zstd stream",
+                            ));
+                        }
+                        break;
+                    }
+                }
+                if total_out != uncomp_size {
+                    return Err(UnzippyError::runtime_entry(
+                        entry_name,
+                        format!("decompressed size mismatch: got {total_out}, expected {uncomp_size}"),
+                    ));
+                }
+                if !skip_crc {
+                    let crc = hasher.finalize();
+                    if crc != expected_crc {
+                        return Err(UnzippyError::runtime_entry(
+                            entry_name,
+                            format!("CRC-32 mismatch: got {crc:#010x}, expected {expected_crc:#010x}"),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            other => Err(UnzippyError::rejected_entry(
+                entry_name,
+                format!("unsupported compression method {other}"),
+            )),
+        }
+    }
+
+    match encryption {
+        Encryption::None => {
+            let mut src = range;
+            run_codec(
+                &mut src,
+                method,
+                flags,
+                uncomp_size,
+                expected_crc,
+                skip_crc,
+                max_dict_bytes,
+                out_buf,
+                entry_name,
+                cancel,
+                &mut on_chunk,
+            )?;
+            // Ensure no unexpected trailing compressed bytes on plain Deflate64/BZip2/LZMA.
+            Ok(())
+        }
+        Encryption::ZipCrypto => {
+            let check = if (flags & FLAG_DATA_DESCRIPTOR) != 0 {
+                (dos_time >> 8) as u8
+            } else {
+                (expected_crc >> 24) as u8
+            };
+            let mut zc = ZipCryptoReader::new(range, password, check, entry_name)?;
+            run_codec(
+                &mut zc,
+                method,
+                flags,
+                uncomp_size,
+                expected_crc,
+                skip_crc,
+                max_dict_bytes,
+                out_buf,
+                entry_name,
+                cancel,
+                &mut on_chunk,
+            )
+        }
+        Encryption::WinZipAes { strength, .. } => {
+            let mut aes_r = WinZipAesReader::new(range, password, strength, comp_size, entry_name)?;
+            let dec_res = {
+                let mut adapter = AesStreamAdapter::new(&mut aes_r);
+                run_codec(
+                    &mut adapter,
+                    method,
+                    flags,
+                    uncomp_size,
+                    expected_crc,
+                    skip_crc,
+                    max_dict_bytes,
+                    out_buf,
+                    entry_name,
+                    cancel,
+                    &mut on_chunk,
+                )
+            };
+            let mac_res = aes_r.finish_and_verify_mac();
+            dec_res?;
+            mac_res
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

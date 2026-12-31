@@ -4,3 +4,5 @@
 /bench/out_bins/
 /bench/results/
 **/*.rs.bk
+__pycache__/
+*.pyc

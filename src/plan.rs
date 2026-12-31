@@ -2,10 +2,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::SystemTime;
 
+use crate::crypto::Encryption;
 use crate::error::{Result, UnzippyError};
 use crate::zip::{
     ArchiveIndex, CREATOR_MACOS, CREATOR_UNIX, DosTimeCache, FLAG_CD_ENCRYPTED, FLAG_ENCRYPTED,
-    FLAG_STRONG_ENCRYPT, METHOD_DEFLATE, METHOD_STORED, METHOD_ZSTD,
+    FLAG_STRONG_ENCRYPT, METHOD_BZIP2, METHOD_DEFLATE, METHOD_DEFLATE64, METHOD_LZMA,
+    METHOD_STORED, METHOD_WINZIP_AES, METHOD_ZSTD,
 };
 
 pub const MAX_COMPONENT_LEN: usize = 255;
@@ -48,6 +50,11 @@ pub struct PlannedEntry {
     pub is_dir: bool,
     pub is_root_marker: bool,
     pub method: u16,
+    /// Raw compression method recorded in CD/LFH (99 for WinZip AES, else same as `method`).
+    pub raw_method: u16,
+    pub flags: u16,
+    pub dos_time: u16,
+    pub encryption: Encryption,
     pub crc32: u32,
     pub comp_size: u64,
     pub uncomp_size: u64,
@@ -70,6 +77,7 @@ pub struct ExtractionPlan {
     /// Global LFH-ordered small/dir queue populated only in `-t` verify mode (Wave 3C).
     pub global_small_queue: Vec<usize>,
     pub verify_only: bool,
+    pub has_encrypted_entries: bool,
     pub total_files: usize,
     pub total_uncomp_bytes: u64,
     pub planner_bytes: usize,
@@ -175,6 +183,7 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
     let mut total_files = 0usize;
     let mut total_uncomp_bytes = 0u64;
     let mut root_marker_seen = false;
+    let mut has_encrypted_entries = false;
     let mut dos_time_cache = DosTimeCache::new(DosTimeCache::DEFAULT_MAX_ENTRIES);
     // Reusable scratch across entries (Wave 1E): avoids per-entry Vec/String churn while
     // retaining randomized HashMap hashing on `node_kind`.
@@ -186,19 +195,67 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
         let name = crate::zip::decode_entry_name_cow(index.name_bytes(raw), raw.flags)?;
         let display: &str = name.as_ref();
 
-        // Reject encrypted entries upfront.
-        if (raw.flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPT | FLAG_CD_ENCRYPTED)) != 0 {
+        // Reject strong / central-directory encryption upfront (ZipCrypto & WinZip AES supported).
+        if (raw.flags & (FLAG_STRONG_ENCRYPT | FLAG_CD_ENCRYPTED)) != 0 {
             return Err(UnzippyError::rejected_entry(
                 display,
-                "encrypted entries are not supported",
+                "strong/central-directory encryption is not supported",
             ));
         }
 
-        // Check compression method upfront.
-        if !matches!(raw.method, METHOD_STORED | METHOD_DEFLATE | METHOD_ZSTD) {
+        let (encryption, eff_method) = if (raw.flags & FLAG_ENCRYPTED) != 0 {
+            has_encrypted_entries = true;
+            if raw.method == METHOD_WINZIP_AES {
+                let ae = raw.aes_extra.ok_or_else(|| {
+                    UnzippyError::rejected_entry(
+                        display,
+                        "WinZip AES entry missing 0x9901 extra field",
+                    )
+                })?;
+                (
+                    Encryption::WinZipAes {
+                        version: ae.version,
+                        strength: ae.strength,
+                    },
+                    ae.actual_method,
+                )
+            } else {
+                (Encryption::ZipCrypto, raw.method)
+            }
+        } else {
+            if raw.method == METHOD_WINZIP_AES {
+                return Err(UnzippyError::rejected_entry(
+                    display,
+                    "method 99 (WinZip AES) entry is missing encryption flag",
+                ));
+            }
+            (Encryption::None, raw.method)
+        };
+
+        let enc_overhead = encryption.overhead_bytes().ok_or_else(|| {
+            UnzippyError::rejected_entry(display, "unsupported AES encryption strength")
+        })?;
+        if raw.comp_size < enc_overhead {
             return Err(UnzippyError::rejected_entry(
                 display,
-                format!("unsupported compression method {}", raw.method),
+                "encrypted entry compressed size smaller than encryption framing",
+            ));
+        }
+        let payload_comp_size = raw.comp_size - enc_overhead;
+
+        // Check compression method upfront.
+        if !matches!(
+            eff_method,
+            METHOD_STORED
+                | METHOD_DEFLATE
+                | METHOD_DEFLATE64
+                | METHOD_BZIP2
+                | METHOD_LZMA
+                | METHOD_ZSTD
+        ) {
+            return Err(UnzippyError::rejected_entry(
+                display,
+                format!("unsupported compression method {eff_method}"),
             ));
         }
 
@@ -243,9 +300,12 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
                     "directory entry has non-zero uncompressed size or CRC-32",
                 ));
             }
-            if (raw.method == METHOD_STORED && raw.comp_size != 0)
-                || (raw.method == METHOD_DEFLATE && raw.comp_size < 2)
-                || (raw.method == METHOD_ZSTD && raw.comp_size < 4)
+            if (eff_method == METHOD_STORED && payload_comp_size != 0)
+                || (eff_method == METHOD_DEFLATE && payload_comp_size < 2)
+                || (eff_method == METHOD_DEFLATE64 && payload_comp_size < 2)
+                || (eff_method == METHOD_BZIP2 && payload_comp_size < 14)
+                || (eff_method == METHOD_LZMA && payload_comp_size < 9)
+                || (eff_method == METHOD_ZSTD && payload_comp_size < 4)
             {
                 return Err(UnzippyError::rejected_entry(
                     display,
@@ -253,9 +313,9 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
                 ));
             }
         } else {
-            match raw.method {
+            match eff_method {
                 METHOD_STORED => {
-                    if raw.comp_size != raw.uncomp_size {
+                    if payload_comp_size != raw.uncomp_size {
                         return Err(UnzippyError::rejected_entry(
                             display,
                             "Stored entry compressed size differs from uncompressed size",
@@ -263,21 +323,51 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
                     }
                 }
                 METHOD_DEFLATE => {
-                    if raw.comp_size < 2 {
+                    if payload_comp_size < 2 {
                         return Err(UnzippyError::rejected_entry(
                             display,
                             "Deflate entry compressed size < 2 bytes",
                         ));
                     }
-                    if raw.uncomp_size > raw.comp_size.saturating_mul(1032) {
+                    if raw.uncomp_size > payload_comp_size.saturating_mul(1032) {
                         return Err(UnzippyError::rejected_entry(
                             display,
                             "Deflate entry exceeds theoretical 1032:1 compression limit",
                         ));
                     }
                 }
+                METHOD_DEFLATE64 => {
+                    if payload_comp_size < 2 {
+                        return Err(UnzippyError::rejected_entry(
+                            display,
+                            "Deflate64 entry compressed size < 2 bytes",
+                        ));
+                    }
+                    if raw.uncomp_size > payload_comp_size.saturating_mul(2048) {
+                        return Err(UnzippyError::rejected_entry(
+                            display,
+                            "Deflate64 entry exceeds safe compression ratio limit",
+                        ));
+                    }
+                }
+                METHOD_BZIP2 => {
+                    if payload_comp_size < 14 {
+                        return Err(UnzippyError::rejected_entry(
+                            display,
+                            "BZip2 entry compressed size < 14 bytes",
+                        ));
+                    }
+                }
+                METHOD_LZMA => {
+                    if payload_comp_size < 9 {
+                        return Err(UnzippyError::rejected_entry(
+                            display,
+                            "LZMA entry compressed size < 9 bytes",
+                        ));
+                    }
+                }
                 METHOD_ZSTD => {
-                    if raw.comp_size < 4 {
+                    if payload_comp_size < 4 {
                         return Err(UnzippyError::rejected_entry(
                             display,
                             "Zstd entry compressed size < 4 bytes",
@@ -435,7 +525,11 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
             file_name,
             is_dir,
             is_root_marker,
-            method: raw.method,
+            method: eff_method,
+            raw_method: raw.method,
+            flags: raw.flags,
+            dos_time: raw.dos_time,
+            encryption,
             crc32: raw.crc32,
             comp_size: raw.comp_size,
             uncomp_size: raw.uncomp_size,
@@ -518,6 +612,7 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
         dir_queues,
         global_small_queue,
         verify_only: limits.verify_only,
+        has_encrypted_entries,
         total_files,
         total_uncomp_bytes,
         planner_bytes: budget.used,
@@ -717,6 +812,7 @@ pub fn filter_plan(plan: ExtractionPlan, patterns: &[String]) -> ExtractionPlan 
         }
     }
 
+    let has_encrypted_entries = kept_entries.iter().any(|e| e.encryption.is_encrypted());
     ExtractionPlan {
         dirs: new_dirs,
         entries: kept_entries,
@@ -724,6 +820,7 @@ pub fn filter_plan(plan: ExtractionPlan, patterns: &[String]) -> ExtractionPlan 
         dir_queues,
         global_small_queue,
         verify_only: plan.verify_only,
+        has_encrypted_entries,
         total_files,
         total_uncomp_bytes,
         planner_bytes: plan.planner_bytes,

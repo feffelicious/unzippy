@@ -37,12 +37,31 @@ Ultra-fast, safe, multi-threaded `.zip` extractor for Windows, Linux, and macOS 
 
 ### Desktop App (Recommended for Daily Use)
 
-- **Windows:** Download and run `unzippy-v0.5.2-x86_64-windows-setup.exe` from [Releases](https://github.com/feffelicious/unzippy/releases/latest) (no admin required). Adds **Unzippy ▸** to the Explorer right-click menu *(Win11: under **Show more options**)*, registers **Open with**, and optionally adds `unzippy` to your `PATH`.
-- **macOS (`Unzippy.app`, Apple Silicon & Intel):** Download `Unzippy-v0.5.2-universal.dmg` from [Releases](https://github.com/feffelicious/unzippy/releases/latest), drag **Unzippy.app** to `/Applications`, then run once (until notarized):
+- **Windows:** Download and run `unzippy-v0.6.0-x86_64-windows-setup.exe` from [Releases](https://github.com/feffelicious/unzippy/releases/latest) (no admin required). Adds **Unzippy ▸** to the Explorer right-click menu, registers **Open with**, and optionally adds `unzippy` to your `PATH`.
+  - *Optional Windows 11 top-level menu (no paid cert):* Run `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Unzippy\win11\register_win11_menu.ps1"` (uses Developer Mode loose registration when enabled, otherwise a local self-signed sparse MSIX; pass `-Uninstall` to remove).
+- **macOS (`Unzippy.app`, Apple Silicon & Intel):** Download `Unzippy-v0.6.0-universal.dmg` from [Releases](https://github.com/feffelicious/unzippy/releases/latest), drag **Unzippy.app** to `/Applications`, then run once (until notarized):
   ```sh
   xattr -cr /Applications/Unzippy.app
   ```
-  Adds Finder Quick Actions, a drag-and-drop window with progress panel, and an **Install CLI Link** button.
+  Adds Finder Quick Actions, a drag-and-drop window with progress panel, password prompts for encrypted archives, and an **Install CLI Link** button.
+
+### Package Managers
+
+```sh
+# macOS (Desktop App + CLI via Homebrew Tap)
+brew install --cask feffelicious/tap/unzippy
+
+# macOS / Linux (CLI-only formula)
+brew install feffelicious/tap/unzippy
+```
+
+```powershell
+# Windows (Scoop manifest in repo)
+scoop install https://raw.githubusercontent.com/feffelicious/unzippy/main/packaging/scoop/unzippy.json
+
+# Windows (Winget local manifest in packaging/winget/)
+winget install --manifest packaging/winget
+```
 
 ### CLI Binaries
 
@@ -51,19 +70,24 @@ Download prebuilt archives from [Releases](https://github.com/feffelicious/unzip
 ```sh
 # macOS (Apple Silicon / Intel)
 ARCH=$([ "$(uname -m)" = "arm64" ] && echo "aarch64" || echo "x86_64")
-curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.5.2-${ARCH}-apple-darwin.tar.gz" | tar -xz
+curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.6.0-${ARCH}-apple-darwin.tar.gz" | tar -xz
 
 # Linux (x86_64)
-curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.5.2-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
+curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.6.0-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
 ```
 
 ```powershell
 # Windows (x86_64 PowerShell)
-Invoke-WebRequest -Uri "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.5.2-x86_64-pc-windows-msvc.zip" -OutFile unzippy.zip
+Invoke-WebRequest -Uri "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.6.0-x86_64-pc-windows-msvc.zip" -OutFile unzippy.zip
 Expand-Archive unzippy.zip -DestinationPath .\unzippy-bin -Force
 ```
 
 Or build from source with Rust stable: `cargo build --release`.
+
+## Supported Formats & Encryption
+
+- **Compression methods:** `Stored` (0), `Deflate` (8, barrier-free parallel), `Deflate64` (9), `BZip2` (12), `LZMA` (14), `Zstd` (93, multi-frame parallel).
+- **Encryption:** Legacy `ZipCrypto` and `WinZip AES-128 / AES-192 / AES-256` (AE-1 & AE-2 with HMAC-SHA1-80 verification). Pass `-P <password>`, set `UNZIPPY_PASSWORD`, answer the interactive TTY prompt, or enter it in the native Windows/macOS GUI dialog.
 
 ## Quick Start
 

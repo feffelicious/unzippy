@@ -191,7 +191,12 @@ def main() -> None:
     write_ico(out_dir / "unzippy.ico", ico_pngs)
     (out_dir / "unzippy_512.png").write_bytes(render_icon(512))
     (out_dir / "unzippy_1024.png").write_bytes(render_icon(1024))
-    print(f"Generated icons in {out_dir}")
+    win11_assets = out_dir.parent / "windows" / "win11" / "Assets"
+    win11_assets.mkdir(parents=True, exist_ok=True)
+    (win11_assets / "Square44x44Logo.png").write_bytes(render_icon(44))
+    (win11_assets / "StoreLogo.png").write_bytes(render_icon(50))
+    (win11_assets / "Square150x150Logo.png").write_bytes(render_icon(150))
+    print(f"Generated icons in {out_dir} and {win11_assets}")
 
 
 if __name__ == "__main__":
