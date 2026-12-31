@@ -799,8 +799,6 @@ pub(crate) struct WorkerState {
     small_out: Vec<u8>,
     lfh_cache_start: u64,
     lfh_cache_len: usize,
-    stream_in: Vec<u8>,
-    stream_out: Vec<u8>,
     whole_count: usize,
     stream_count: usize,
     files_done: usize,
@@ -812,12 +810,7 @@ pub(crate) struct WorkerState {
 }
 
 impl WorkerState {
-    fn new(
-        archive: &ArchiveFile,
-        small_scratch_each: usize,
-        stream_in_each: usize,
-        stream_out_each: usize,
-    ) -> Result<Self> {
+    fn new(archive: &ArchiveFile, small_scratch_each: usize) -> Result<Self> {
         let reader = archive.open_worker_handle()?;
         let dec = LibdeflateDecoder::new()?;
         Ok(Self {
@@ -828,8 +821,6 @@ impl WorkerState {
             small_out: vec![0u8; small_scratch_each],
             lfh_cache_start: 0,
             lfh_cache_len: 0,
-            stream_in: vec![0u8; stream_in_each],
-            stream_out: vec![0u8; stream_out_each],
             whole_count: 0,
             stream_count: 0,
             files_done: 0,
@@ -1343,12 +1334,7 @@ pub fn run(
         .map(|p| ProgressReporter::start(Arc::clone(p), plan.total_uncomp_bytes, t0));
 
     if workers <= 1 {
-        let mut ws = WorkerState::new(
-            &archive,
-            mem_plan.small_scratch_each,
-            mem_plan.stream_in_each,
-            mem_plan.stream_out_each,
-        )?;
+        let mut ws = WorkerState::new(&archive, mem_plan.small_scratch_each)?;
         let mut inline_prog = if show_progress && opts.threads == Some(1) {
             Some(InlineProgress::new(t0, plan.total_uncomp_bytes))
         } else {
@@ -1560,22 +1546,19 @@ pub fn run(
                     let dir_caps_ref = &dir_active_caps;
                     let err_cb = &record_err;
                     let small_each = mem_plan.small_scratch_each;
-                    let sin_each = mem_plan.stream_in_each;
-                    let sout_each = mem_plan.stream_out_each;
                     let eff_sched_mode = sched_mode;
                     let grants_ref = &grant_for_entry;
                     let seek_store_ref = loaded_seek_index.as_ref();
                     let seek_rec_ref = seek_recorder_opt;
 
                     handles.push(s.spawn(move || {
-                        let mut ws =
-                            match WorkerState::new(archive_ref, small_each, sin_each, sout_each) {
-                                Ok(w) => w,
-                                Err(e) => {
-                                    err_cb(e);
-                                    return WorkerOutcome::default();
-                                }
-                            };
+                        let mut ws = match WorkerState::new(archive_ref, small_each) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                err_cb(e);
+                                return WorkerOutcome::default();
+                            }
+                        };
 
                         // Phase A: Drain LPT large_queue descending by uncompressed size.
                         loop {
@@ -1965,6 +1948,33 @@ fn prefetch_lfh_run(
     } else {
         ws.lfh_cache_len = 0;
     }
+}
+
+/// Wave 3B: Reuse mutually exclusive `ws.small_comp` / `ws.small_out` allocations while
+/// slicing per OS & codec to keep L1d/L2 hot and avoid Linux lazy-fault bursts.
+#[inline]
+fn streaming_slice_lens(method: u16, verify_only: bool, buf_len: usize) -> (usize, usize) {
+    const STREAM_64K: usize = 64 * 1024;
+    let (in_want, out_want) = match method {
+        METHOD_ZSTD => (STREAM_64K, STREAM_64K),
+        METHOD_STORED => {
+            if cfg!(windows) {
+                (buf_len, buf_len)
+            } else {
+                (STREAM_64K, STREAM_64K)
+            }
+        }
+        _ => {
+            if cfg!(windows) {
+                (buf_len, buf_len)
+            } else if verify_only {
+                (STREAM_64K, STREAM_64K)
+            } else {
+                (STREAM_64K, buf_len)
+            }
+        }
+    };
+    (in_want.min(buf_len), out_want.min(buf_len))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2561,6 +2571,14 @@ pub(crate) fn process_entry(
                 } else {
                     None
                 };
+                // Wave 3B: Streaming paths reuse `ws.small_comp` / `ws.small_out` (sliced per OS
+                // & codec); unconditionally invalidate any coalesced LFH cache.
+                ws.lfh_cache_len = 0;
+                let (sin_len, sout_len) = streaming_slice_lens(
+                    entry.method,
+                    false,
+                    ws.small_comp.len().min(ws.small_out.len()),
+                );
                 if let Some(mut ov) = overlap {
                     let chunks = std::mem::take(&mut ov.chunks);
                     match entry.method {
@@ -2570,7 +2588,7 @@ pub(crate) fn process_entry(
                             entry.comp_size,
                             entry.uncomp_size,
                             entry.crc32,
-                            &mut ws.stream_in,
+                            &mut ws.small_comp[..sin_len],
                             chunks,
                             &entry.display_name,
                             cancel,
@@ -2613,7 +2631,7 @@ pub(crate) fn process_entry(
                                 entry.uncomp_size,
                                 entry.crc32,
                                 zdec,
-                                &mut ws.stream_in,
+                                &mut ws.small_comp[..sin_len],
                                 chunks,
                                 &entry.display_name,
                                 cancel,
@@ -2636,8 +2654,8 @@ pub(crate) fn process_entry(
                             entry.comp_size,
                             entry.uncomp_size,
                             entry.crc32,
-                            &mut ws.stream_in,
-                            &mut ws.stream_out,
+                            &mut ws.small_comp[..sin_len],
+                            &mut ws.small_out[..sout_len],
                             &entry.display_name,
                             cancel,
                             |chunk| {
@@ -2656,7 +2674,7 @@ pub(crate) fn process_entry(
                             lfh.data_offset,
                             entry.comp_size,
                             entry.crc32,
-                            &mut ws.stream_out,
+                            &mut ws.small_out[..sout_len],
                             &entry.display_name,
                             cancel,
                             |chunk| {
@@ -2685,8 +2703,8 @@ pub(crate) fn process_entry(
                                 entry.uncomp_size,
                                 entry.crc32,
                                 zdec,
-                                &mut ws.stream_in,
-                                &mut ws.stream_out,
+                                &mut ws.small_comp[..sin_len],
+                                &mut ws.small_out[..sout_len],
                                 &entry.display_name,
                                 cancel,
                                 |chunk| {
@@ -2851,6 +2869,13 @@ pub(crate) fn process_entry(
             }
         }
         if !par_done {
+            // Wave 3B: Streaming reuse invalidates any coalesced LFH cache slice.
+            ws.lfh_cache_len = 0;
+            let (sin_len, sout_len) = streaming_slice_lens(
+                entry.method,
+                true,
+                ws.small_comp.len().min(ws.small_out.len()),
+            );
             match entry.method {
                 METHOD_DEFLATE => stream_deflate_entry(
                     &ws.reader,
@@ -2858,8 +2883,8 @@ pub(crate) fn process_entry(
                     entry.comp_size,
                     entry.uncomp_size,
                     entry.crc32,
-                    &mut ws.stream_in,
-                    &mut ws.stream_out,
+                    &mut ws.small_comp[..sin_len],
+                    &mut ws.small_out[..sout_len],
                     &entry.display_name,
                     cancel,
                     |chunk| {
@@ -2877,7 +2902,7 @@ pub(crate) fn process_entry(
                     lfh.data_offset,
                     entry.comp_size,
                     entry.crc32,
-                    &mut ws.stream_out,
+                    &mut ws.small_out[..sout_len],
                     &entry.display_name,
                     cancel,
                     |chunk| {
@@ -2905,8 +2930,8 @@ pub(crate) fn process_entry(
                         entry.uncomp_size,
                         entry.crc32,
                         zdec,
-                        &mut ws.stream_in,
-                        &mut ws.stream_out,
+                        &mut ws.small_comp[..sin_len],
+                        &mut ws.small_out[..sout_len],
                         &entry.display_name,
                         cancel,
                         |chunk| {

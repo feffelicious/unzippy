@@ -797,12 +797,18 @@ pub fn compute_memory_plan(
         }
     };
 
-    let (small_scratch_each, stream_in_each, stream_out_each, baseline_each) =
+    // Wave 3B: streaming buffers (`stream_in`, `stream_out`) alias each worker's mutually
+    // exclusive `small_comp` / `small_out` scratch allocations (with unconditional
+    // `ws.lfh_cache_len = 0` invalidation before every streaming call), upgrading streaming
+    // reads/writes to 256 KiB (comfort) or 128 KiB (tight) while saving 128 KiB/worker.
+    let (small_scratch_each, baseline_each) =
         if workers.saturating_mul(WORKER_COMFORT_BYTES) <= max_mem / 2 {
-            (256 * 1024, 64 * 1024, 64 * 1024, WORKER_COMFORT_BYTES)
+            (256 * 1024, WORKER_COMFORT_BYTES)
         } else {
-            (128 * 1024, 64 * 1024, 64 * 1024, WORKER_MIN_BYTES)
+            (128 * 1024, WORKER_MIN_BYTES)
         };
+    let stream_in_each = small_scratch_each;
+    let stream_out_each = small_scratch_each;
     let shared_pool_cap = max_mem.saturating_sub(workers.saturating_mul(baseline_each));
     Ok(MemoryPlan {
         workers,

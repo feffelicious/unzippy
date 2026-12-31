@@ -2305,3 +2305,102 @@ fn wave2b_windows_positioned_deflate_extract_overwrite_rollback_and_auto_fs_gate
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn wave3b_streaming_reuse_invalidates_coalesced_lfh_cache() {
+    let td = temp_dir("wave3b_lfh_cache_invalidate");
+    let a_plain = vec![b'A'; 128];
+    let b_plain = vec![0x5Au8; 3 * 1024 * 1024]; // Highly repetitive -> < 40 KiB compressed.
+    let c_plain = vec![b'C'; 128];
+
+    // Pack all 3 entries contiguously inside one directory so a single 256 KiB
+    // `prefetch_lfh_run` caches [a_before, b_stream_3m, c_after] in `ws.small_comp`.
+    let make_spec = |name: &'static [u8], method: u16, comp: Vec<u8>, plain: &[u8]| ZipEntrySpec {
+        name,
+        flags: 0x0800,
+        method,
+        crc: crc32(plain),
+        comp,
+        uncomp_size: plain.len() as u64,
+        lfh_extra: Vec::new(),
+        cd_extra: Vec::new(),
+        creator_os: 0,
+        ext_attrs: 0,
+        disk_start: 0,
+        lfh_sig: 0x0403_4B50,
+        cd_sig: 0x0201_4B50,
+        lfh_method_override: None,
+        lfh_flags_override: None,
+    };
+
+    // 1) Deflate streaming middle entry (`b_stream_3m.bin` > 2 MiB `whole_buffer_cap`).
+    let b_deflate = deflate_raw(&b_plain);
+    assert!(
+        b_deflate.len() < 40 * 1024,
+        "expected < 40 KiB compressed, got {}",
+        b_deflate.len()
+    );
+    let z_def = td.join("deflate_run.zip");
+    fs::write(
+        &z_def,
+        build_zip(
+            &[
+                make_spec(b"dir/a_before.txt", 8, deflate_raw(&a_plain), &a_plain),
+                make_spec(b"dir/b_stream_3m.bin", 8, b_deflate, &b_plain),
+                make_spec(b"dir/c_after.txt", 8, deflate_raw(&c_plain), &c_plain),
+            ],
+            b"",
+        ),
+    )
+    .unwrap();
+
+    // 2) Zstd streaming middle entry.
+    let z_zstd = td.join("zstd_run.zip");
+    fs::write(
+        &z_zstd,
+        build_zip(
+            &[
+                make_spec(b"dir/a_before.txt", 8, deflate_raw(&a_plain), &a_plain),
+                make_spec(b"dir/b_stream_3m.bin", 93, zstd_raw(&b_plain), &b_plain),
+                make_spec(b"dir/c_after.txt", 8, deflate_raw(&c_plain), &c_plain),
+            ],
+            b"",
+        ),
+    )
+    .unwrap();
+
+    for (label, zpath) in [("deflate", &z_def), ("zstd", &z_zstd)] {
+        let base_opts = ExtractOptions {
+            threads: Some(1),
+            whole_buffer_cap: 2 * 1024 * 1024,
+            auto_scale_whole_buffer_cap: false,
+            progress: unzippy::extract::ProgressMode::Never,
+            ..ExtractOptions::default()
+        };
+
+        // Extract mode.
+        let out = td.join(format!("out_{label}"));
+        let st = run(zpath, &out, &base_opts, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(st.whole_buffer_entries, 2, "{label} extract whole");
+        assert_eq!(st.streaming_entries, 1, "{label} extract stream");
+        assert_eq!(fs::read(out.join("dir/a_before.txt")).unwrap(), a_plain);
+        assert_eq!(fs::read(out.join("dir/b_stream_3m.bin")).unwrap(), b_plain);
+        assert_eq!(fs::read(out.join("dir/c_after.txt")).unwrap(), c_plain);
+
+        // Verify (`-t`) mode.
+        let st_t = run(
+            zpath,
+            &td.join("unused"),
+            &ExtractOptions {
+                verify_only: true,
+                ..base_opts
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(st_t.whole_buffer_entries, 2, "{label} -t whole");
+        assert_eq!(st_t.streaming_entries, 1, "{label} -t stream");
+    }
+
+    let _ = fs::remove_dir_all(&td);
+}
