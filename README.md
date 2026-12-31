@@ -12,7 +12,7 @@ Ultra-fast, safe, multi-threaded `.zip` extractor for Windows, Linux, and macOS 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-windows-competitors-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-windows-competitors-light.svg">
-    <img alt="Windows 11 Extraction Speed vs. Competitors" src="docs/assets/bench-windows-competitors-light.svg" width="100%">
+    <img alt="Windows 11 Extraction Time vs. Competitors" src="docs/assets/bench-windows-competitors-light.svg" width="100%">
   </picture>
 </p>
 
@@ -110,6 +110,15 @@ unzippy archive.zip -t --stats
 # Opt-in verified seek index for repeated huge-archive reads
 unzippy huge.zip -t --seek-index huge.uzpx --stats
 ```
+
+## Trade-offs & Limitations
+
+- **Higher peak RAM on huge archives:** Parallel DEFLATE uses in-flight worker buffers (e.g., `~296 MiB` RSS on a 1 GiB single-file archive vs `ripunzip`'s `~7 MiB`; `~442 MiB` pool peak on the 5.32 GiB macOS test). Capped by `--max-mem` (default `clamp(25% RAM, 8–512 MiB)`); pass `--max-mem 32M` or `-j 1` on RAM-constrained machines.
+- **Multi-core CPU burst:** Saturates all cores and performs ~10–15% speculative boundary-scan work on huge Deflate streams to minimize wall time; use `-j 4` or `-j 1` on battery or shared hosts.
+- **Storage-bound workloads:** Benchmarks measure warm-cache NVMe (3 synthetic corpora also have high 27–34× compressibility). On cold spinning HDDs or slow network shares, disk I/O caps speed and `-j 1` is recommended.
+- **Extract-only, `.zip` only, seekable files only:** Does not create archives, does not extract `.7z`/`.tar`/`.rar`, and does not stream from `stdin`.
+- **Safety & throughput omissions:** Rejects symlinks, special files, and multipart/split (`.z01`) archives (exit `3`); restores file mtimes but not directory mtimes; skips `fsync` (all `write`/`close` errors are still verified).
+- **Unsigned binaries (currently):** macOS requires a one-time `xattr -cr` to clear Gatekeeper; Windows may show SmartScreen on first run.
 
 ## Documentation
 
