@@ -7,7 +7,7 @@ Ultra-fast, safe, multi-threaded `.zip` extractor written in Rust for Windows, L
 ## Highlights
 
 - **#1 on 11/11 Windows benchmark corpora** vs `ripunzip 2.0.3` (`1.14×–8.85×` faster), `bsdtar 3.8.9` (`1.2×–4.6×`), `7-Zip 26.05` (`1.8×–10×`), and `Info-ZIP 6.00` (`2.5×–28×`).
-- **Barrier-free speculative parallel DEFLATE:** Unpacks single huge Deflate entries across all CPU cores using pipelined zero-alloc Stage A boundary discovery, an M4.1 `< 384 KiB` entropy micro-probe, runtime-dispatched **BMI2** hot marker decoding & Stage A scanning, `Z_SYNC_FLUSH` empty Stored-block skipping, a `4 MiB` L3-hot unhinted chunk cap (exempting `< 1.5×` low-ratio `>= 512 MiB` archives to exact `8 MiB` cap / `4 MiB` nominal and `> 16×` verify), clean-chunk AVX2/NEON narrowing, Stored-start `libdeflate` bypass, and speculative direct cascade—pushing single-entry verification up to **11.3 GiB/s** (or **48.1 GiB/s** with `--seek-index`) and beating macOS `ditto` by **4.10×–4.33×** on real-world multi-gigabyte archives (`3.51s` normal extract, `3.32s` with `--seek-index`, `1.99s` `-t` with `--seek-index`).
+- **Barrier-free speculative parallel DEFLATE:** Unpacks single huge Deflate entries across all CPU cores using pipelined zero-alloc Stage A boundary discovery, an M4.1 `< 384 KiB` entropy micro-probe, runtime-dispatched **BMI2** hot marker decoding & Stage A scanning, `Z_SYNC_FLUSH` empty Stored-block skipping, a `4 MiB` L3-hot unhinted chunk cap (exempting `< 1.5×` low-ratio `>= 512 MiB` archives to exact `8 MiB` cap / `4 MiB` nominal and `> 16×` verify), clean-chunk AVX2/NEON narrowing, Stored-start `libdeflate` bypass, and speculative direct cascade—pushing single-entry verification up to **11.3 GiB/s** (or **48.1 GiB/s** with `--seek-index`) and beating macOS `ditto` by **4.16×–4.30×** on real-world multi-gigabyte archives (`3.46s` normal extract, `3.35s` with `--seek-index`, `2.08s` `-t` with `--seek-index`).
 - **Parallel positioned writes & decoupled Zstd + LFH-coalesced `-t`:** Windows **ReFS** `K=4` `FILE_FLAG_OVERLAPPED` positioned Deflate writes (**1.63×** unindexed, **2.07×** `--seek-index` at **7.34 GiB/s**), decoupled multi-frame Zstd positioned writes (**9.74 GiB/s** on Windows ReFS, **8.4 GiB/s** on Linux `ext4`), Linux `ext4` per-directory active-worker cap (`active4`), OS/codec-sliced mutually exclusive streaming buffers, and global LFH-ordered small-entry `-t` verification (**3.44×** faster `small-nested -t` at `0.003–0.016` read calls/file).
 - **Daily-driver CLI:** Zero-decompression listing (`-l`/`--list`), glob entry filtering (`unzippy archive.zip "*.tif" "docs/*"` with automatic unneeded-directory pruning), integrity verification (`-t`), live TTY progress, and opt-in verified seek-index sidecars (`--seek-index`).
 - **Strict safety & joint bounded memory:** Outermost-first EOCD/ZIP64 discovery (blocks nested comment-ZIP takeover), upfront Central Directory non-overlap & `1032:1` Deflate zip-bomb checks, anchored parent handles (`NtCreateFile` / `openat` + `O_NOFOLLOW`), NTFS `$UpCase`-accurate collision checks (`straße.txt` and `strasse.txt` coexist), atomic `-f` overwrite, universal RAII `FileGuard` cleanup, and exact joint `--max-mem` / `--max-index-mem` accounting across every live buffer.
@@ -156,10 +156,12 @@ Full benchmark history, progression sweeps (`v0.1.2 → v0.3.0`), and archived r
 
 | Tool | Wall Time | Throughput | Speedup vs `ditto` |
 |---|---:|---:|---:|
-| **`unzippy v0.3.0 --seek-index -t`** (8T) | **1.99s** | **2,740.4 MiB/s** | **7.25×** (`2.20×` vs `v0.1.2`) |
-| **`unzippy v0.3.0 -t`** (8T, warm pass 1 / run 1) | **2.31s / 2.64s** | **2,361.1 / 2,063.4 MiB/s** | **6.24× / 5.46×** |
-| **`unzippy v0.3.0 --seek-index`** extract (8T) | **3.32s** | **1,639.3 MiB/s** | **4.33× faster** |
-| **`unzippy v0.3.0`** extract (8T) | **3.51s** | **1,550.1 MiB/s** | **4.10× faster** |
+| **`unzippy v0.4.0 --seek-index -t`** (8T) | **2.08s** | **2,622.5 MiB/s** | **6.93×** (`43 MiB` index, `1,361` splits) |
+| **`unzippy v0.4.0 -t`** (8T, index build / warm) | **2.30s / 2.36s** | **2,363.0 / 2,302.3 MiB/s** | **6.25× / 6.09×** |
+| **`unzippy v0.4.0 --seek-index`** extract (8T) | **3.35s** | **1,627.3 MiB/s** | **4.30× faster** |
+| **`unzippy v0.4.0`** extract (8T) | **3.46s** | **1,574.6 MiB/s** | **4.16× faster** |
+| `unzippy v0.3.0 --seek-index -t` (8T) | 1.99s | 2,740.4 MiB/s | 7.25× |
+| `unzippy v0.3.0` extract (8T) | 3.51s | 1,550.1 MiB/s | 4.10× |
 | `unzippy v0.1.2 -t` (8T) | 4.37s | 1,245.6 MiB/s | 3.29× |
 | `unzippy v0.1.1` extract (8T) | 7.72s | 705.0 MiB/s | 1.86× |
 | macOS `ditto -xk` (Finder engine) | 14.40s | 378.1 MiB/s | 1.00× |
@@ -192,7 +194,7 @@ Full wave-by-wave tables and archived JSON evidence live in [docs/benchmarks.md]
 
 - [`proto/metal_deflate_probe/`](proto/metal_deflate_probe/README.md): Standalone Apple Silicon Metal GPU DEFLATE kill-gate prototype (`swiftc`, zero Xcode dependencies). Tested on Apple M2 (`UMA=true`, 8 CPU cores): **FAIL** (`0.08×–0.13×` vs 8-core CPU `zlib`, `0.04×–0.06×` vs est. `libdeflate`, threshold `>= 1.50×`), so `unzippy` stays CPU-only.
 - [`proto/m5_probes/`](proto/m5_probes/README.md): Standalone Cargo kill-gate probes for Plan v3 `M5.1`–`M5.5` (plus `M5.6a/b` and `M5.7` A/B evaluations documented in [docs/benchmarks.md](docs/benchmarks.md)). **0/7** cleared cross-corpus integration gates, so all failed prototypes were reverted cleanly.
-- [`proto/apfs_pos_probe/`](proto/apfs_pos_probe/README.md): Standalone zero-dependency macOS APFS positioned-write C probe (`M5.3`, `renameatx_np(RENAME_EXCL)`). **DEFERRED** pending Apple Silicon APFS `K=4 >= 1.30×` validation and explicit owner approval for hidden `.tmp` leftovers on `SIGKILL`.
+- [`proto/apfs_pos_probe/`](proto/apfs_pos_probe/README.md): Standalone zero-dependency macOS APFS positioned-write C probe (`M5.3`, `renameatx_np(RENAME_EXCL)`). Tested on Apple M2 APFS: **HARD FAIL** (`1 GiB`: `0.423s` seq vs `0.476s` `K=4` `0.89×`; `5 GiB`: `2.485s` seq vs `3.380s` `K=4` `0.74×`, threshold `>= 1.30×`), so macOS stays on ordered single-writer extraction.
 
 ## Testing, CI & Fuzzing
 
