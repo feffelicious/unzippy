@@ -1,0 +1,91 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-31T08:01:37.850114+00:00",
+    "os": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "cpu_count_logical": 16,
+    "tool_versions": {
+      "unzippy-base": "unzippy 0.3.0",
+      "unzippy": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal",
+    "args_a": [
+      "--max-mem",
+      "32M"
+    ],
+    "args_b": [
+      "--max-mem",
+      "32M"
+    ]
+  },
+  "results": {
+    "zstd-multiframe-huge": {
+      "unzippy-base": {
+        "n": 11,
+        "median_s": 0.13467670499998974,
+        "p95_s": 0.27993138400000817,
+        "min_s": 0.12838026599999353,
+        "max_s": 0.27993138400000817,
+        "mad_s": 0.006296438999996212,
+        "rel_sigma": 0.06931488605542506,
+        "noise": 0.026192998058111736,
+        "peak_rss_max": 29159424,
+        "page_faults_med": 5212,
+        "cpu_s_med": 0.34872499999999995,
+        "diag": {
+          "files": 1,
+          "dirs_checked": 0,
+          "bytes": 1073741824,
+          "elapsed": 0.3893,
+          "throughput": 2630.6,
+          "workers": 3,
+          "whole": 0,
+          "stream": 1,
+          "pool_peak": 20971520,
+          "index_peak": 393,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "unzippy": {
+        "n": 11,
+        "median_s": 0.13702803500000016,
+        "p95_s": 0.26864581300000623,
+        "min_s": 0.11986714900000095,
+        "max_s": 0.26864581300000623,
+        "mad_s": 0.015405381999997303,
+        "rel_sigma": 0.1666813608849895,
+        "noise": 0.0629862474056862,
+        "peak_rss_max": 29159424,
+        "page_faults_med": 4844,
+        "cpu_s_med": 0.5120859999999999,
+        "diag": {
+          "files": 1,
+          "dirs_checked": 0,
+          "bytes": 1073741824,
+          "elapsed": 0.1173,
+          "throughput": 8730.7,
+          "workers": 4,
+          "whole": 0,
+          "stream": 1,
+          "pool_peak": 20971520,
+          "index_peak": 393,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "delta": -0.017459069851839634,
+      "combined_noise": 0.06821539789169713,
+      "gain_threshold": 0.2046461936750914,
+      "regress_threshold": 0.13643079578339426,
+      "verdict": "FLAT",
+      "errors": {}
+    }
+  }
+}

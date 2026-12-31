@@ -1,0 +1,97 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-31T07:56:50.322614+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.7",
+    "cpu_count_logical": 16,
+    "windows_info": [
+      "AMD Ryzen 7 9800X3D 8-Core Processor           ",
+      "33190932480",
+      "DefenderRT=True OnAccess=True",
+      "Excl=N/A: Must be an administrator to view exclusions"
+    ],
+    "tool_versions": {
+      "unzippy-base": "unzippy 0.3.0",
+      "unzippy": "unzippy 0.3.0"
+    },
+    "cache_mode": "warm",
+    "cold_method": "none (warm cache)",
+    "lane": "normal",
+    "args_a": [
+      "--max-mem",
+      "32M"
+    ],
+    "args_b": [
+      "--max-mem",
+      "32M"
+    ]
+  },
+  "results": {
+    "zstd-multiframe-huge": {
+      "unzippy-base": {
+        "n": 11,
+        "median_s": 0.2044942999491468,
+        "p95_s": 0.23512930003926158,
+        "min_s": 0.19679570000153035,
+        "max_s": 0.23512930003926158,
+        "mad_s": 0.005197999882511795,
+        "rel_sigma": 0.037685914119505705,
+        "noise": 0.014240910308372653,
+        "peak_rss_max": 25772032,
+        "page_faults_med": 6481,
+        "cpu_s_med": 0.515625,
+        "diag": {
+          "files": 1,
+          "dirs_checked": 0,
+          "bytes": 1073741824,
+          "elapsed": 0.247,
+          "throughput": 4146.4,
+          "workers": 3,
+          "whole": 0,
+          "stream": 1,
+          "pool_peak": 20971520,
+          "index_peak": 377,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "unzippy": {
+        "n": 11,
+        "median_s": 0.1118425999302417,
+        "p95_s": 0.13347560004331172,
+        "min_s": 0.10519190004561096,
+        "max_s": 0.13347560004331172,
+        "mad_s": 0.004387000110000372,
+        "rel_sigma": 0.058154642033923745,
+        "noise": 0.02197571852959179,
+        "peak_rss_max": 26607616,
+        "page_faults_med": 6692,
+        "cpu_s_med": 0.65625,
+        "diag": {
+          "files": 1,
+          "dirs_checked": 0,
+          "bytes": 1073741824,
+          "elapsed": 0.114,
+          "throughput": 8984.7,
+          "workers": 10,
+          "whole": 0,
+          "stream": 1,
+          "pool_peak": 20971520,
+          "index_peak": 377,
+          "dos_time_os": 1,
+          "dir_active_peak": 1,
+          "hints_ok": 0,
+          "hint_rejected": false
+        }
+      },
+      "delta": 0.4530771764393703,
+      "combined_noise": 0.02618655630859007,
+      "gain_threshold": 0.07855966892577021,
+      "regress_threshold": 0.05237311261718014,
+      "verdict": "GAIN",
+      "errors": {}
+    }
+  }
+}

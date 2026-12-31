@@ -419,6 +419,24 @@ Each sub-wave was gated independently with interleaved A/B pairs (`bench/run.py 
 | **`1F`** (`e93e2b1`) | `pigz_64k_sync -t` (single-block `Z_SYNC_FLUSH`) | Linux `ext4` | 106.5 ms (`workers=1`) | **50.7 ms** (`workers=16`) | **+52.44%** (**2.10×**) | `empty_stored_skipped=140`, `seq_mib: 256 → 0` |
 | **`1F`** | `sync-flush-binary-512m -t` | Linux / Windows | 192.9 / 138.6 ms | **170.8 / 127.5 ms** | **+11.45% / +7.99%** | `empty_stored_skipped=132`, `find_cpu_ms` **2.7×–5.0×** lower; `single-huge*` FLAT |
 
+## Plan v3 — Wave 2 (`2A`, `2B`, `2C-1`, `2C-2`)
+
+Parallel positioned writes (`UZPX0001` unchanged via dedicated `tail_out_offset` reservation cursor and pre-write bounds verification) and Zstd multi-frame decode/write decoupling, independently gated per filesystem (Windows `ReFS`, Windows `NTFS`, Linux `ext4`):
+
+| Sub-Wave | Target Workload / Mode | OS / FS | Baseline | Wave 2 | Delta | Verdict & Mechanism |
+|---|---|---|---:|---:|---:|---|
+| **`2B`** (`d1c2bc5`) | `single-huge-real` unindexed (`n=25`) | Windows `ReFS` | 363.6 ms | **222.6 ms** | **+38.79%** (**1.63×**) | **PASS** — `K=4` `OVERLAPPED` (`p95=232.6 ms`, `max=250.7 ms`, `noise=0.48%`) |
+| **`2B`** | `single-huge-real` `--seek-index` reuse (`n=25`) | Windows `ReFS` | 289.0 ms | **139.5 ms** | **+51.73%** (**2.07×**) | **PASS** — **7.34 GiB/s** extract (`p95=155.4 ms`, `max=158.2 ms`, `noise=0.40%`) |
+| **`2B`** | 150-run tail-latency gate (`single-huge-real`) | Windows `ReFS` | 371.5 ms (`2×=742.9 ms`) | **230.8 ms** `p50` | **1.61×**, **0/150 stalls** | **PASS** — `p95=257.0 ms`, `p99=314.2 ms`, `max=333.2 ms` |
+| **`2B`** | `uneven-binary-512m` / `sync-flush-binary-512m` / `single-comp-30m` | Windows `ReFS` | 210.5 / 228.8 / 48.9 ms | **169.9 / 199.0 / 45.3 ms** | **+19.3% / +13.0% / +7.4%** | **PASS** — `huge-plus-many` & `stored-huge` FLAT (`-0.7%` / `-0.4%`) |
+| **`2B`** | `single-huge-real` forced ON vs OFF / `Auto` control | Windows `NTFS` | 752.7 ms | 1015.6 ms (`max=1.74s`) | −34.93% (VDL stalls) | **GATED OFF ON NTFS** — `Auto` confirms `pos_writers=0` (FLAT) |
+| **`2A`** (`d1c2bc5`) | `single-huge-real` unindexed ON vs OFF (`n=15`) | Linux `ext4` | 301.3 ms | 298.9 ms | +0.80% (FLAT) | **GATED OFF ON LINUX** — `ext4` `i_rwsem` below `1.30×` gate; `Auto` control FLAT |
+| **`2C-1`** *(rejected)* | `single-huge` (`34.4×`, `2 GiB`) `16×` vs `64×` | ReFS / NTFS / `ext4` | 937.3 / 1625.1 / 1023.2 ms | 1310.6 / 1171.4 / 1217.8 ms | **−39.8%** / FLAT / −19.0% | **REJECTED** — serial `zlib-rs` already hits ~2.8 GiB/s (write-bound); kept `16×` extract / `64×` `-t` |
+| **`2C-2`** | `zstd-multiframe-huge` (`16T`, `n=15`) | Windows `ReFS` | 152.0 ms | **105.1 ms** | **+30.87%** (**1.45×**) | **PASS** — **9.74 GiB/s** (`8` dec + `4` wr, L3-hot `<=10×2M`, `noise=0.74%`) |
+| **`2C-2`** | `zstd-multiframe-huge` (`-j 8`, `n=15`) | Windows `ReFS` | 159.7 ms | **105.6 ms** | **+33.89%** (**1.51×**) | **PASS** — **9.70 GiB/s** (`4` dec + `4` wr) |
+| **`2C-2`** | `zstd-multiframe-huge` (`--max-mem 32M` / `64M`) | Windows `ReFS` | 204.5 / 162.9 ms | **111.8 / 112.9 ms** | **+45.3% (1.83×) / +30.7% (1.44×)** | **PASS** — `zstd-multi` (`+1.23%`) & NTFS `C:\` (`+23.0%` med) non-regressing |
+| **`2C-2`** | `zstd-multiframe-huge` (`16T` / `32M`) & `zstd-multi` | Linux `ext4` | 121.6 / 134.7 / 59.5 ms | 123.1 / 137.0 / 64.0 ms | −1.2% / −1.8% / FLAT | **PASS** — Linux stays on L2-local coupled `pwrite` (`8.4 GiB/s`), zero regression |
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |
@@ -477,6 +495,25 @@ Each sub-wave was gated independently with interleaved A/B pairs (`bench/run.py 
 | [`wave1f-single-huge-linux.json`](./benchmarks/wave1f-single-huge-linux.json) | `2026-12-30` | Wave `1F` `single-huge -t` `n=25` non-regression confirmation (Linux `ext4`) |
 | [`wave1f-verify-win.json`](./benchmarks/wave1f-verify-win.json) | `2026-12-30` | Wave `1F` `Z_SYNC_FLUSH` empty Stored skip `-t` gate (Windows) |
 | [`wave1f-extract-win.json`](./benchmarks/wave1f-extract-win.json) | `2026-12-30` | Wave `1F` `sync-flush-binary-512m` extract gate (Windows) |
+| [`wave2a-linux-ext4-control.json`](./benchmarks/wave2a-linux-ext4-control.json) | `2026-12-31` | Wave `2A` Linux `ext4` `Auto=OFF` non-regression control (`n=14..15`) |
+| [`wave2a-linux-ext4-probe-unindexed.json`](./benchmarks/wave2a-linux-ext4-probe-unindexed.json) | `2026-12-31` | Wave `2A` Linux `ext4` unindexed positioned Deflate OFF vs ON probe (`n=15`, below `1.30×` gate) |
+| [`wave2a-linux-ext4-probe-indexed.json`](./benchmarks/wave2a-linux-ext4-probe-indexed.json) | `2026-12-31` | Wave `2A` Linux `ext4` `--seek-index` reuse positioned Deflate OFF vs ON probe (`n=15`) |
+| [`wave2b-refs-unindexed-win.json`](./benchmarks/wave2b-refs-unindexed-win.json) | `2026-12-31` | Wave `2B` Windows `ReFS` unindexed positioned Deflate formal gate (`n=25`) |
+| [`wave2b-refs-indexed-win.json`](./benchmarks/wave2b-refs-indexed-win.json) | `2026-12-31` | Wave `2B` Windows `ReFS` `--seek-index` reuse positioned Deflate formal gate (`n=25`) |
+| [`wave2b-refs-tail150-win.json`](./benchmarks/wave2b-refs-tail150-win.json) | `2026-12-31` | Wave `2B` Windows `ReFS` 150-run tail-latency gate (`0/150` stalls > `2.0×`) |
+| [`wave2b-refs-other-win.json`](./benchmarks/wave2b-refs-other-win.json) | `2026-12-31` | Wave `2B` Windows `ReFS` multi-corpus positioned Deflate & controls |
+| [`wave2b-ntfs-control-win.json`](./benchmarks/wave2b-ntfs-control-win.json) | `2026-12-31` | Wave `2B` Windows `NTFS` (`D:\`) `Auto=OFF` confirmation (`par_pos_writers=0`) |
+| [`wave2b-ntfs-forced-probe-win.json`](./benchmarks/wave2b-ntfs-forced-probe-win.json) | `2026-12-31` | Wave `2B` Windows `NTFS` (`D:\`) forced ON vs OFF probe (VDL regression evidence) |
+| [`wave2c1-probe-refs-win.json`](./benchmarks/wave2c1-probe-refs-win.json) | `2026-12-31` | Wave `2C-1` rejected probe: Windows `ReFS` `16×` vs `64×` (`single-huge` `−39.8%`) |
+| [`wave2c1-probe-ntfs-win.json`](./benchmarks/wave2c1-probe-ntfs-win.json) | `2026-12-31` | Wave `2C-1` rejected probe: Windows `NTFS` (`C:\`) `16×` vs `64×` (FLAT/noisy) |
+| [`wave2c1-probe-linux-ext4.json`](./benchmarks/wave2c1-probe-linux-ext4.json) | `2026-12-31` | Wave `2C-1` rejected probe: Linux `ext4` `16×` vs `64×` (`huge-plus-many` `−49.6%`) |
+| [`wave2c2-zstd-win.json`](./benchmarks/wave2c2-zstd-win.json) | `2026-12-31` | Wave `2C-2` Windows `ReFS` `16T` `zstd-multiframe-huge` (`n=15`) & `zstd-multi` (`n=21`) |
+| [`wave2c2-zstd-j8-win.json`](./benchmarks/wave2c2-zstd-j8-win.json) | `2026-12-31` | Wave `2C-2` Windows `ReFS` `-j 8` `zstd-multiframe-huge` (`n=15`) |
+| [`wave2c2-zstd-mem32m-win.json`](./benchmarks/wave2c2-zstd-mem32m-win.json) | `2026-12-31` | Wave `2C-2` Windows `ReFS` tight `--max-mem 32M` `zstd-multiframe-huge` |
+| [`wave2c2-zstd-mem64m-win.json`](./benchmarks/wave2c2-zstd-mem64m-win.json) | `2026-12-31` | Wave `2C-2` Windows `ReFS` tight `--max-mem 64M` `zstd-multiframe-huge` |
+| [`wave2c2-zstd-ntfs-win.json`](./benchmarks/wave2c2-zstd-ntfs-win.json) | `2026-12-31` | Wave `2C-2` Windows `NTFS` (`C:\`) `zstd-multiframe-huge` non-regression check |
+| [`wave2c2-zstd-linux.json`](./benchmarks/wave2c2-zstd-linux.json) | `2026-12-31` | Wave `2C-2` Linux `ext4` `16T` `zstd-multiframe-huge` & `zstd-multi` non-regression check |
+| [`wave2c2-zstd-mem32m-linux.json`](./benchmarks/wave2c2-zstd-mem32m-linux.json) | `2026-12-31` | Wave `2C-2` Linux `ext4` tight `--max-mem 32M` non-regression check |
 
 ## Reproducing
 
