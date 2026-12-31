@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="392" viewBox="0 0 900 392" role="img" aria-label="macOS Apple M2 Real-World 5.32 GiB Archive Benchmark">
+<defs>
+  <linearGradient id="mac-uz-light" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#0284c7"/>
+    <stop offset="100%" stop-color="#2563eb"/>
+  </linearGradient>
+  <linearGradient id="mac-uz-alt-light" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#0891b2"/>
+    <stop offset="100%" stop-color="#4f46e5"/>
+  </linearGradient>
+</defs>
+<rect x="0.5" y="0.5" width="899" height="391" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+<text x="28" y="38" fill="#1f2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700">macOS Apple M2 — Real-World 5.32 GiB Archive</text>
+<text x="28" y="60" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">sksTradhojd04.zip (2%-compressed GeoTIFF)  •  Wall-clock time (shorter is faster)  •  Apple M2 (8 cores)</text>
+<line x1="248.0" y1="96" x2="248.0" y2="332" stroke="#d0d7de" stroke-width="1"/>
+<text x="248.0" y="90" text-anchor="middle" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">0s</text>
+<line x1="320.0" y1="96" x2="320.0" y2="332" stroke="#eaeef2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="320.0" y="90" text-anchor="middle" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">3s</text>
+<line x1="392.0" y1="96" x2="392.0" y2="332" stroke="#eaeef2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="392.0" y="90" text-anchor="middle" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">6s</text>
+<line x1="464.0" y1="96" x2="464.0" y2="332" stroke="#eaeef2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="464.0" y="90" text-anchor="middle" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">9s</text>
+<line x1="536.0" y1="96" x2="536.0" y2="332" stroke="#eaeef2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="536.0" y="90" text-anchor="middle" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">12s</text>
+<line x1="608.0" y1="96" x2="608.0" y2="332" stroke="#eaeef2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="608.0" y="90" text-anchor="middle" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">15s</text>
+<line x1="680.0" y1="96" x2="680.0" y2="332" stroke="#eaeef2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="680.0" y="90" text-anchor="middle" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">18s</text>
+<text x="232" y="116" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">unzippy -t --seek-index</text>
+<text x="232" y="132" text-anchor="end" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Verify only • cached index</text>
+<rect x="248" y="109" width="49.9" height="26" rx="5" fill="url(#mac-uz-alt-light)"/>
+<text x="696" y="119" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">2.08s</text>
+<text x="696" y="134" fill="#57606a" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">2,623 MiB/s</text>
+<rect x="772" y="110" width="104" height="24" rx="12" fill="#e0f2fe" stroke="#7dd3fc" stroke-width="1"/>
+<text x="824.0" y="126" text-anchor="middle" fill="#0369a1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">6.9× vs Finder</text>
+<rect x="16" y="146" width="868" height="44" rx="8" fill="#f6f8fa" opacity="0.55"/>
+<text x="232" y="164" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">unzippy --seek-index</text>
+<text x="232" y="180" text-anchor="end" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Extract • cached index</text>
+<rect x="248" y="157" width="80.4" height="26" rx="5" fill="url(#mac-uz-light)"/>
+<text x="696" y="167" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">3.35s</text>
+<text x="696" y="182" fill="#57606a" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">1,627 MiB/s</text>
+<rect x="772" y="158" width="104" height="24" rx="12" fill="#e0f2fe" stroke="#7dd3fc" stroke-width="1"/>
+<text x="824.0" y="174" text-anchor="middle" fill="#0369a1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">4.3× faster</text>
+<text x="232" y="212" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">unzippy</text>
+<text x="232" y="228" text-anchor="end" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Extract • default (8 threads)</text>
+<rect x="248" y="205" width="83.0" height="26" rx="5" fill="url(#mac-uz-light)"/>
+<text x="696" y="215" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">3.46s</text>
+<text x="696" y="230" fill="#57606a" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">1,575 MiB/s</text>
+<rect x="772" y="206" width="104" height="24" rx="12" fill="#e0f2fe" stroke="#7dd3fc" stroke-width="1"/>
+<text x="824.0" y="222" text-anchor="middle" fill="#0369a1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">4.2× faster</text>
+<rect x="16" y="242" width="868" height="44" rx="8" fill="#f6f8fa" opacity="0.55"/>
+<text x="232" y="260" text-anchor="end" fill="#1f2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">macOS ditto</text>
+<text x="232" y="276" text-anchor="end" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Built-in Finder engine</text>
+<rect x="248" y="253" width="345.6" height="26" rx="5" fill="#ea580c"/>
+<text x="696" y="263" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600">14.40s</text>
+<text x="696" y="278" fill="#57606a" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">378 MiB/s</text>
+<rect x="772" y="254" width="104" height="24" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="824.0" y="270" text-anchor="middle" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">1.0× baseline</text>
+<text x="232" y="308" text-anchor="end" fill="#1f2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Single-core baseline</text>
+<text x="232" y="324" text-anchor="end" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">unzippy -j 1 -t</text>
+<rect x="248" y="301" width="411.1" height="26" rx="5" fill="#94a3b8"/>
+<text x="696" y="311" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600">17.13s</text>
+<text x="696" y="326" fill="#57606a" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">318 MiB/s</text>
+<rect x="772" y="302" width="104" height="24" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="824.0" y="318" text-anchor="middle" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">0.84×</text>
+<text x="28" y="374" fill="#6e7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">unzippy v0.4.0 vs. macOS built-in ditto (Finder engine). Verify uses --seek-index (43 MiB sidecar).</text>
+</svg>
