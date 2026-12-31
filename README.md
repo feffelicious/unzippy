@@ -14,6 +14,18 @@ Ultra-fast, safe, multi-threaded `.zip` extractor written in Rust for Windows, L
 
 ## Install
 
+### Desktop App & Context Menu (Daily Use)
+
+- **Windows (Installer or Portable):**
+  - Run `unzippy-v*-x86_64-windows-setup.exe` from [Releases](https://github.com/feffelicious/unzippy/releases/latest) (per-user install, no admin required). Adds **Unzippy ▸** to the Explorer right-click menu, registers **Open with → Unzippy**, and optionally adds `unzippy` to your user `PATH`.
+  - Portable ZIP option: extract `unzippy.exe` + `unzippy-gui.exe` and run `unzippy-gui.exe --install --add-to-path` (remove later with `unzippy-gui.exe --uninstall`).
+  - Features a 300 ms delayed dark-mode-aware native Win32 progress window (percentage, throughput, ETA, file count, **Cancel** button, conflict prompt, and *"Open destination folder when done"*).
+  - *Windows 11 note:* Zero-cert HKCU entries appear under **Show more options** (`Shift+F10`) → **Unzippy**. To make Unzippy the default double-click `.zip` app: right-click a `.zip` → **Open with** → **Choose another app** → **Unzippy** → **Always**.
+- **macOS (`Unzippy.app` Universal DMG):**
+  - Open `Unzippy-v*-universal.dmg` from [Releases](https://github.com/feffelicious/unzippy/releases/latest) and drag **Unzippy.app** to `/Applications`.
+  - Until notarized with an Apple Developer ID, run once after copying: `xattr -cr /Applications/Unzippy.app` (or Right-click → Open).
+  - Registers Finder Quick Actions/Services (**Extract with Unzippy**, **Extract to Folder with Unzippy…**), a 300 ms delayed native progress panel with Cancel (`SIGINT`), and an **"Install CLI Link"** button. To replace Archive Utility as the default `.zip` handler: select any `.zip` in Finder → `⌘I` → **Open with → Unzippy** → **Change All…**.
+
 ### Prebuilt Binaries (GitHub Releases)
 
 Download the latest archive from [Releases](https://github.com/feffelicious/unzippy/releases/latest):
@@ -86,7 +98,9 @@ unzippy huge.zip -d ./out --seek-index huge.uzpx --stats
 - **`-t`, `--test`:** Verify archive structure, Deflate/Zstd streams, sizes, and CRC-32 without writing files.
 - **`-f`, `--overwrite`:** Atomically replace existing regular files via an exclusive sibling temp file (preserves external hard-link targets, handles read-only targets on NTFS, refuses symlinks/junctions/directories and self-archive overwrite).
 - **`-j <N>`:** Worker thread count (`0` or omitted = auto; `1` = strictly single-threaded serial mode with zero helper threads).
-- **`-q`, `--quiet` / `--progress`:** Control live progress output on `stderr` (default auto-enables on TTY after 500 ms).
+- **`-q`, `--quiet` / `--progress` / `--progress-json`:** Control live progress output on `stderr` (default auto-enables on TTY after 500 ms), or emit structured NDJSON events (`start`, `progress`, `done`, `error`) to `stdout` for GUI/script integration.
+- **`--smart-dest`:** Treat `-d <DIR>` (or cwd) as the parent folder: extracts archives with a single top-level directory directly (avoiding `foo/foo/`), and multi-item archives into `<archive_stem>/`.
+- **`--auto-rename`:** Avoid clobbering existing destination folders by extracting into `<stem> (2)`, `<stem> (3)`, etc.
 - **`--no-times`:** Skip restoring file modification times.
 - **`--max-mem <SIZE>`:** Cap total retained worker/pool/overlap memory (default `clamp(25% RAM, 8 MiB, 512 MiB)`).
 - **`--max-index-mem <SIZE>`:** Cap Central Directory + planner memory (default `clamp(10% RAM, 128 MiB, 1 GiB)`).

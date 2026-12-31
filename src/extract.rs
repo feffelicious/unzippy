@@ -1,7 +1,7 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::codec::{
@@ -26,6 +26,7 @@ use crate::parallel_deflate::{
 use crate::plan::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS, ExtractionPlan, PlanLimits, PlannedEntry, build_plan,
     collision_key, entry_matches_any, filter_plan, normalize_match_path,
+    validate_default_dest_stem,
 };
 use crate::seek_index::{
     EntryKey, EntrySeekHints, MAX_SIDECAR_BYTES, SeekIndexLoadState, SeekIndexStore,
@@ -349,6 +350,48 @@ pub enum ProgressMode {
     Auto,
     Always,
     Never,
+    Json,
+}
+
+/// Lock-free progress snapshot shared with desktop GUI frontends (e.g. `unzippy-gui`).
+pub struct ProgressState {
+    pub bytes_done: Arc<AtomicU64>,
+    pub total_bytes: AtomicU64,
+    pub files_done: AtomicU64,
+    pub total_files: AtomicU64,
+    /// `0` = planning, `1` = creating directories, `2` = extracting, `3` = done.
+    pub phase: AtomicU8,
+}
+
+impl ProgressState {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            bytes_done: Arc::new(AtomicU64::new(0)),
+            total_bytes: AtomicU64::new(0),
+            files_done: AtomicU64::new(0),
+            total_files: AtomicU64::new(0),
+            phase: AtomicU8::new(0),
+        })
+    }
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +432,8 @@ pub struct ExtractOptions {
     /// Number of positioned write handles/threads carved from the entry worker budget.
     pub positioned_deflate_writers: usize,
     pub progress: ProgressMode,
+    pub smart_dest: bool,
+    pub auto_rename: bool,
     pub patterns: Vec<String>,
     pub seek_index: Option<PathBuf>,
 }
@@ -421,6 +466,8 @@ impl Default for ExtractOptions {
             positioned_deflate: PositionedDeflateMode::Auto,
             positioned_deflate_writers: POSITIONED_WRITER_HANDLES,
             progress: ProgressMode::Auto,
+            smart_dest: false,
+            auto_rename: false,
             patterns: Vec::new(),
             seek_index: None,
         }
@@ -694,6 +741,43 @@ impl ProgressReporter {
             handle: Some(handle),
         }
     }
+
+    fn start_json(state: Arc<ProgressState>, t0: Instant) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let tick = Duration::from_millis(50);
+            let (mu, cv) = &*stop_bg;
+            let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if *guard {
+                    break;
+                }
+                let (g, _) = cv
+                    .wait_timeout(guard, tick)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+                if *guard {
+                    break;
+                }
+                let b_done = state.bytes_done.load(Ordering::Relaxed);
+                let b_tot = state.total_bytes.load(Ordering::Relaxed);
+                let f_done = state.files_done.load(Ordering::Relaxed);
+                let f_tot = state.total_files.load(Ordering::Relaxed);
+                let ms = t0.elapsed().as_millis();
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(
+                    stdout,
+                    "{{\"event\":\"progress\",\"bytes_done\":{b_done},\"total_bytes\":{b_tot},\"files_done\":{f_done},\"total_files\":{f_tot},\"elapsed_ms\":{ms}}}"
+                );
+                let _ = stdout.flush();
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
 }
 
 impl Drop for ProgressReporter {
@@ -764,7 +848,71 @@ pub struct ExtractStats {
     pub workers_used: usize,
     pub seek_hint_chunks_verified: usize,
     pub seek_hint_rejected: bool,
+    pub final_dest: PathBuf,
+    pub reveal_path: PathBuf,
     pub elapsed: Duration,
+}
+
+fn pick_unique_dir(parent: &Path, stem: &str) -> PathBuf {
+    for n in 2..=u32::MAX {
+        let cand = parent.join(format!("{stem} ({n})"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    parent.join(stem)
+}
+
+fn pick_unique_sibling(dest_dir: &Path) -> PathBuf {
+    let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+    let name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extracted");
+    pick_unique_dir(parent, name)
+}
+
+fn resolve_effective_dest(
+    archive_path: &Path,
+    dest_dir: &Path,
+    plan: &ExtractionPlan,
+    opts: &ExtractOptions,
+) -> Result<(PathBuf, PathBuf)> {
+    if opts.verify_only {
+        return Ok((PathBuf::new(), PathBuf::new()));
+    }
+    if opts.smart_dest {
+        let stem = validate_default_dest_stem(archive_path)?;
+        if let Some(top_dir) = plan.single_top_level_dir() {
+            let top_path = dest_dir.join(top_dir);
+            if !top_path.exists() || opts.overwrite {
+                Ok((dest_dir.to_path_buf(), top_path))
+            } else if opts.auto_rename {
+                let unique = pick_unique_dir(dest_dir, &stem);
+                Ok((unique.clone(), unique))
+            } else {
+                Err(UnzippyError::runtime_entry(
+                    top_dir,
+                    "destination already exists (use -f to overwrite)",
+                ))
+            }
+        } else {
+            let base = dest_dir.join(&stem);
+            if !base.exists() || opts.overwrite {
+                Ok((base.clone(), base))
+            } else if opts.auto_rename {
+                let unique = pick_unique_dir(dest_dir, &stem);
+                Ok((unique.clone(), unique))
+            } else {
+                Ok((base.clone(), base))
+            }
+        }
+    } else if opts.auto_rename && dest_dir.exists() && !opts.overwrite {
+        let unique = pick_unique_sibling(dest_dir);
+        Ok((unique.clone(), unique))
+    } else {
+        Ok((dest_dir.to_path_buf(), dest_dir.to_path_buf()))
+    }
 }
 
 #[cfg(windows)]
@@ -1058,6 +1206,16 @@ pub fn run(
     opts: &ExtractOptions,
     cancel: Arc<AtomicBool>,
 ) -> Result<ExtractStats> {
+    run_with_progress(archive_path, dest_dir, opts, cancel, None)
+}
+
+pub fn run_with_progress(
+    archive_path: &Path,
+    dest_dir: &Path,
+    opts: &ExtractOptions,
+    cancel: Arc<AtomicBool>,
+    external_progress: Option<Arc<ProgressState>>,
+) -> Result<ExtractStats> {
     let t0 = Instant::now();
     let dos_calls_before = crate::zip::dos_time_os_calls();
     let auto_threads = std::thread::available_parallelism()
@@ -1088,17 +1246,45 @@ pub fn run(
     drop(index);
     let plan = filter_plan(plan, &opts.patterns);
 
+    let (effective_dest, reveal_path) = resolve_effective_dest(archive_path, dest_dir, &plan, opts)?;
+    let dest_dir = effective_dest.as_path();
+
     if !opts.verify_only
         && let Some(seek_path) = opts.seek_index.as_deref()
     {
         reject_seek_index_matching_planned_outputs(dest_dir, &plan, seek_path)?;
     }
 
+    let is_json = opts.progress == ProgressMode::Json;
+    let prog_state = external_progress.unwrap_or_else(ProgressState::new);
+    prog_state
+        .total_bytes
+        .store(plan.total_uncomp_bytes, Ordering::Relaxed);
+    prog_state
+        .total_files
+        .store(plan.total_files as u64, Ordering::Relaxed);
+
+    if is_json {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(
+            stdout,
+            "{{\"event\":\"start\",\"total_bytes\":{},\"total_files\":{},\"dest\":\"{}\",\"reveal\":\"{}\"}}",
+            plan.total_uncomp_bytes,
+            plan.total_files,
+            json_escape(&effective_dest.to_string_lossy()),
+            json_escape(&reveal_path.to_string_lossy()),
+        );
+        let _ = stdout.flush();
+    }
+
     if plan.entries.is_empty() && !opts.patterns.is_empty() {
+        prog_state.phase.store(3, Ordering::Relaxed);
         return Ok(ExtractStats {
             workers_used: 0,
             peak_index_bytes: plan.planner_bytes,
             dos_time_os_calls: crate::zip::dos_time_os_calls().saturating_sub(dos_calls_before),
+            final_dest: effective_dest,
+            reveal_path,
             elapsed: t0.elapsed(),
             ..ExtractStats::default()
         });
@@ -1143,6 +1329,7 @@ pub fn run(
     }
 
     // Stage 3: Prepare destination root & upfront directories (skip in `-t` mode).
+    prog_state.phase.store(1, Ordering::Relaxed);
     let dest_fs = if opts.verify_only {
         None
     } else {
@@ -1315,24 +1502,30 @@ pub fn run(
         .map(|(pos, &entry_idx)| (entry_idx, launch_plan.grants[pos]))
         .collect();
 
-    let show_progress = plan.total_uncomp_bytes > 0
+    let show_tty_progress = plan.total_uncomp_bytes > 0
         && match opts.progress {
             ProgressMode::Always => true,
-            ProgressMode::Never => false,
+            ProgressMode::Never | ProgressMode::Json => false,
             ProgressMode::Auto => std::io::stderr().is_terminal(),
         };
-    let live_progress = if show_progress && opts.threads != Some(1) {
-        Some(Arc::new(AtomicU64::new(0)))
+    let live_progress: Option<&AtomicU64> = Some(&prog_state.bytes_done);
+    let files_done_atomic: Option<&AtomicU64> = Some(&prog_state.files_done);
+    let _reporter = if is_json {
+        Some(ProgressReporter::start_json(Arc::clone(&prog_state), t0))
+    } else if show_tty_progress && opts.threads != Some(1) {
+        Some(ProgressReporter::start(
+            Arc::clone(&prog_state.bytes_done),
+            plan.total_uncomp_bytes,
+            t0,
+        ))
     } else {
         None
     };
-    let _reporter = live_progress
-        .as_ref()
-        .map(|p| ProgressReporter::start(Arc::clone(p), plan.total_uncomp_bytes, t0));
+    prog_state.phase.store(2, Ordering::Relaxed);
 
     if workers <= 1 {
         let mut ws = WorkerState::new(&archive, mem_plan.small_scratch_each)?;
-        let mut inline_prog = if show_progress && opts.threads == Some(1) {
+        let mut inline_prog = if show_tty_progress && opts.threads == Some(1) {
             Some(InlineProgress::new(t0, plan.total_uncomp_bytes))
         } else {
             None
@@ -1346,7 +1539,6 @@ pub fn run(
                 }
                 return Err(UnzippyError::runtime("cancelled"));
             }
-            let prev_bytes = ws.bytes_done;
             let grant = grant_for_entry.get(&idx).copied().unwrap_or_default();
             let entry_par_workers = if grant.par_helpers >= 1 {
                 1 + grant.par_helpers
@@ -1370,7 +1562,8 @@ pub fn run(
                 opts,
                 &pool,
                 &cancel,
-                live_progress.as_deref(),
+                live_progress,
+                files_done_atomic,
                 inline_prog.as_mut(),
                 &mut ws,
             );
@@ -1379,12 +1572,6 @@ pub fn run(
                     ip.finish();
                 }
                 return Err(e);
-            }
-            if let Some(p) = live_progress.as_deref()
-                && ws.bytes_done > prev_bytes
-                && plan.entries[idx].uncomp_size <= opts.whole_buffer_cap as u64
-            {
-                p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
             }
         }
         if opts.verify_only {
@@ -1398,7 +1585,6 @@ pub fn run(
                 }
                 prefetch_lfh_run(&plan, q, pos, q.len(), &mut ws);
                 let idx = q[pos];
-                let prev_bytes = ws.bytes_done;
                 let res = process_entry(
                     &archive,
                     &plan,
@@ -1414,7 +1600,8 @@ pub fn run(
                     opts,
                     &pool,
                     &cancel,
-                    live_progress.as_deref(),
+                    live_progress,
+                    files_done_atomic,
                     inline_prog.as_mut(),
                     &mut ws,
                 );
@@ -1423,12 +1610,6 @@ pub fn run(
                         ip.finish();
                     }
                     return Err(e);
-                }
-                if let Some(p) = live_progress.as_deref()
-                    && ws.bytes_done > prev_bytes
-                    && plan.entries[idx].uncomp_size <= opts.whole_buffer_cap as u64
-                {
-                    p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
                 }
             }
         } else {
@@ -1458,7 +1639,6 @@ pub fn run(
                     }
                     prefetch_lfh_run(&plan, q, pos, q.len(), &mut ws);
                     let idx = q[pos];
-                    let prev_bytes = ws.bytes_done;
                     let res = process_entry(
                         &archive,
                         &plan,
@@ -1474,7 +1654,8 @@ pub fn run(
                         opts,
                         &pool,
                         &cancel,
-                        live_progress.as_deref(),
+                        live_progress,
+                        files_done_atomic,
                         inline_prog.as_mut(),
                         &mut ws,
                     );
@@ -1483,12 +1664,6 @@ pub fn run(
                             ip.finish();
                         }
                         return Err(e);
-                    }
-                    if let Some(p) = live_progress.as_deref()
-                        && ws.bytes_done > prev_bytes
-                        && plan.entries[idx].uncomp_size <= opts.whole_buffer_cap as u64
-                    {
-                        p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
                     }
                 }
             }
@@ -1583,7 +1758,8 @@ pub fn run(
                     let dest_ref = dest_fs.as_ref();
                     let pool_ref = &pool;
                     let cancel_ref = &cancel;
-                    let progress_ref = live_progress.as_deref();
+                    let progress_ref = live_progress;
+                    let files_done_ref = files_done_atomic;
                     let large_cur_ref = &large_cursor;
                     let global_small_cur_ref = &global_small_cursor;
                     let next_dir_ref = &next_unclaimed_dir;
@@ -1643,6 +1819,7 @@ pub fn run(
                                 pool_ref,
                                 cancel_ref,
                                 progress_ref,
+                                files_done_ref,
                                 None,
                                 &mut ws,
                             ) {
@@ -1689,6 +1866,7 @@ pub fn run(
                                     pool_ref,
                                     cancel_ref,
                                     progress_ref,
+                                    files_done_ref,
                                     None,
                                     &mut ws,
                                 ) {
@@ -1812,6 +1990,7 @@ pub fn run(
                                     pool_ref,
                                     cancel_ref,
                                     progress_ref,
+                                    files_done_ref,
                                     None,
                                     &mut ws,
                                 ) {
@@ -1901,6 +2080,7 @@ pub fn run(
                                             pool_ref,
                                             cancel_ref,
                                             progress_ref,
+                                            files_done_ref,
                                             None,
                                             &mut ws,
                                         ) {
@@ -2005,7 +2185,10 @@ pub fn run(
     stats.peak_pool_retained = pool.peak_retained_bytes();
     stats.peak_index_bytes = peak_index_bytes;
     stats.dos_time_os_calls = crate::zip::dos_time_os_calls().saturating_sub(dos_calls_before);
+    stats.final_dest = effective_dest;
+    stats.reveal_path = reveal_path;
     stats.elapsed = t0.elapsed();
+    prog_state.phase.store(3, Ordering::Relaxed);
     Ok(stats)
 }
 
@@ -2107,6 +2290,7 @@ pub(crate) fn process_entry(
     pool: &SharedBudgetPool,
     cancel: &AtomicBool,
     live_progress: Option<&AtomicU64>,
+    files_done: Option<&AtomicU64>,
     mut inline_prog: Option<&mut InlineProgress>,
     ws: &mut WorkerState,
 ) -> Result<()> {
@@ -2318,6 +2502,12 @@ pub(crate) fn process_entry(
         ws.whole_count += 1;
         ws.files_done += 1;
         ws.bytes_done += entry.uncomp_size;
+        if let Some(p) = live_progress {
+            p.fetch_add(entry.uncomp_size, Ordering::Relaxed);
+        }
+        if let Some(fd) = files_done {
+            fd.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(ip) = inline_prog.as_mut() {
             ip.add(entry.uncomp_size);
         }
@@ -2428,6 +2618,12 @@ pub(crate) fn process_entry(
         ws.whole_count += 1;
         ws.files_done += 1;
         ws.bytes_done += entry.uncomp_size;
+        if let Some(p) = live_progress {
+            p.fetch_add(entry.uncomp_size, Ordering::Relaxed);
+        }
+        if let Some(fd) = files_done {
+            fd.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(ip) = inline_prog.as_mut() {
             ip.add(entry.uncomp_size);
         }
@@ -3065,6 +3261,9 @@ pub(crate) fn process_entry(
     ws.stream_count += 1;
     ws.files_done += 1;
     ws.bytes_done += entry.uncomp_size;
+    if let Some(fd) = files_done {
+        fd.fetch_add(1, Ordering::Relaxed);
+    }
     Ok(())
 }
 

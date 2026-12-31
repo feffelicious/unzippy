@@ -98,6 +98,24 @@ impl ExtractionPlan {
                 .sum()
         }
     }
+
+    /// Returns `Some(name)` when every non-directory entry sits inside a single top-level
+    /// directory (and no loose files sit at root), so `--smart-dest` can avoid `foo/foo/`.
+    pub fn single_top_level_dir(&self) -> Option<&str> {
+        if self.entries.iter().any(|e| !e.is_dir && e.parent_dir == 0) {
+            return None;
+        }
+        let mut only_name: Option<&str> = None;
+        for d in self.dirs.iter().skip(1) {
+            if d.parent == 0 {
+                if only_name.is_some() {
+                    return None;
+                }
+                only_name = Some(d.name.as_str());
+            }
+        }
+        only_name
+    }
 }
 
 struct BudgetTracker {

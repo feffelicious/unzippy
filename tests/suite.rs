@@ -2564,3 +2564,139 @@ fn wave3c_global_lfh_verify_coalesces_cross_directory_interleaved_and_filtered()
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn smart_dest_auto_rename_and_progress_json() {
+    let td = temp_dir("smart_dest_json");
+    let bin = env!("CARGO_BIN_EXE_unzippy");
+
+    // 1) Single top-level directory archive -> extracts directly to <parent>/pkg/ (no pkg/pkg/).
+    let single_zip = td.join("wrapper.zip");
+    fs::write(
+        &single_zip,
+        build_zip(
+            &[
+                ZipEntrySpec::deflated("pkg/hello.txt", b"hello world"),
+                ZipEntrySpec::deflated("pkg/sub/data.bin", b"0123456789"),
+            ],
+            b"",
+        ),
+    )
+    .unwrap();
+    let parent1 = td.join("out_single");
+    fs::create_dir_all(&parent1).unwrap();
+    let out1 = Command::new(bin)
+        .args([
+            single_zip.to_str().unwrap(),
+            "-d",
+            parent1.to_str().unwrap(),
+            "--smart-dest",
+            "--progress-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "stderr: {}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(fs::read(parent1.join("pkg/hello.txt")).unwrap(), b"hello world");
+    assert_eq!(fs::read(parent1.join("pkg/sub/data.bin")).unwrap(), b"0123456789");
+    assert!(!parent1.join("wrapper").exists());
+    let stdout1 = String::from_utf8(out1.stdout).unwrap();
+    let lines1: Vec<&str> = stdout1.lines().collect();
+    assert!(lines1.first().is_some_and(|l| l.contains("\"event\":\"start\"")), "stdout: {stdout1}");
+    assert!(lines1.last().is_some_and(|l| l.contains("\"event\":\"done\"") && l.contains("\"files\":2")), "stdout: {stdout1}");
+
+    // 2) Conflict without --auto-rename returns exit 1 + JSON error event.
+    let conflict = Command::new(bin)
+        .args([
+            single_zip.to_str().unwrap(),
+            "-d",
+            parent1.to_str().unwrap(),
+            "--smart-dest",
+            "--progress-json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(1));
+    let conflict_out = String::from_utf8(conflict.stdout).unwrap();
+    assert!(
+        conflict_out.contains("\"event\":\"error\"") && conflict_out.contains("\"code\":1"),
+        "conflict stdout: {conflict_out}"
+    );
+
+    // 3) --auto-rename extracts into wrapper (2)/pkg/hello.txt without clobbering pkg/.
+    let renamed = Command::new(bin)
+        .args([
+            single_zip.to_str().unwrap(),
+            "-d",
+            parent1.to_str().unwrap(),
+            "--smart-dest",
+            "--auto-rename",
+        ])
+        .output()
+        .unwrap();
+    assert!(renamed.status.success(), "stderr: {}", String::from_utf8_lossy(&renamed.stderr));
+    assert_eq!(
+        fs::read(parent1.join("wrapper (2)/pkg/hello.txt")).unwrap(),
+        b"hello world"
+    );
+
+    // 4) Multi-item root archive -> extracts into <parent>/multi/.
+    let multi_zip = td.join("multi.zip");
+    fs::write(
+        &multi_zip,
+        build_zip(
+            &[
+                ZipEntrySpec::deflated("a.txt", b"aaa"),
+                ZipEntrySpec::deflated("b.txt", b"bbb"),
+            ],
+            b"",
+        ),
+    )
+    .unwrap();
+    let parent2 = td.join("out_multi");
+    fs::create_dir_all(&parent2).unwrap();
+    let out2 = Command::new(bin)
+        .args([
+            multi_zip.to_str().unwrap(),
+            "-d",
+            parent2.to_str().unwrap(),
+            "--smart-dest",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(fs::read(parent2.join("multi/a.txt")).unwrap(), b"aaa");
+    assert_eq!(fs::read(parent2.join("multi/b.txt")).unwrap(), b"bbb");
+
+    // 5) -l --progress-json rejected with exit 2.
+    let bad = Command::new(bin)
+        .args(["-l", "--progress-json", multi_zip.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    // 6) Direct library ProgressState check via run_with_progress.
+    let prog = unzippy::extract::ProgressState::new();
+    let st = unzippy::extract::run_with_progress(
+        &multi_zip,
+        &parent2,
+        &ExtractOptions {
+            smart_dest: true,
+            auto_rename: true,
+            progress: unzippy::extract::ProgressMode::Never,
+            ..ExtractOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        Some(Arc::clone(&prog)),
+    )
+    .unwrap();
+    assert_eq!(st.files, 2);
+    assert_eq!(st.bytes, 6);
+    assert!(st.final_dest.ends_with("multi (2)"));
+    assert_eq!(prog.bytes_done.load(std::sync::atomic::Ordering::Relaxed), 6);
+    assert_eq!(prog.total_bytes.load(std::sync::atomic::Ordering::Relaxed), 6);
+    assert_eq!(prog.files_done.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(prog.total_files.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(prog.phase.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+    let _ = fs::remove_dir_all(&td);
+}

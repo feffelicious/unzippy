@@ -17,9 +17,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo build --release
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --release --workspace
 
   linux:
     runs-on: ubuntu-latest
@@ -29,8 +29,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
       - run: cargo build --release
       - name: Verify RLIMIT_NOFILE=64 clamping
         shell: bash
@@ -69,11 +69,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
       - run: cargo build --release
       - name: Compile-check M4.5 Metal probe
         run: swiftc -O -lz -framework Metal -framework Foundation proto/metal_deflate_probe/main.swift -o /tmp/metal_deflate_probe
+      - name: Compile-check Unzippy.app Swift frontend
+        run: swiftc -O -framework AppKit -framework Foundation packaging/macos/src/main.swift -o /tmp/unzippy_app_check
 
   fuzz-smoke:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

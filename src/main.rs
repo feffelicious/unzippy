@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use unzippy::error::{ExitCode, Result, UnzippyError};
 use unzippy::extract::{
     ExtractOptions, PositionedDeflateMode, ProgressMode, SchedMode, format_list_table,
-    list_archive, run,
+    json_escape, list_archive, run,
 };
 use unzippy::plan::validate_default_dest_stem;
 
@@ -180,6 +180,9 @@ fn parse_args() -> Result<Option<CliArgs>> {
                      \x20 -j <N>                Worker thread count (0 = auto, 1 = strictly single-threaded)\n\
                      \x20 -q, --quiet           Suppress progress output\n\
                      \x20 --progress            Force progress output even when stderr is not a TTY\n\
+                     \x20 --progress-json       Emit NDJSON progress events to stdout\n\
+                     \x20 --smart-dest          Extract single-top-dir archives directly, else <stem>/\n\
+                     \x20 --auto-rename         Auto-number existing destination folders (<stem> (2))\n\
                      \x20 --no-times            Skip restoring file modification times\n\
                      \x20 --max-mem <SIZE>      Total worker/buffer RAM cap (e.g. 256M, 1G)\n\
                      \x20 --max-index-mem <SZ>  Central Directory + plan memory cap\n\
@@ -217,6 +220,9 @@ fn parse_args() -> Result<Option<CliArgs>> {
             "-t" | "--test" => opts.verify_only = true,
             "-q" | "--quiet" => opts.progress = ProgressMode::Never,
             "--progress" => opts.progress = ProgressMode::Always,
+            "--progress-json" => opts.progress = ProgressMode::Json,
+            "--smart-dest" => opts.smart_dest = true,
+            "--auto-rename" => opts.auto_rename = true,
             "--no-times" => opts.restore_times = false,
             "--stats" => stats = true,
             "--max-mem" => {
@@ -273,6 +279,11 @@ fn parse_args() -> Result<Option<CliArgs>> {
             "-l/--list cannot be combined with --seek-index",
         ));
     }
+    if list_only && opts.progress == ProgressMode::Json {
+        return Err(UnzippyError::usage(
+            "-l/--list cannot be combined with --progress-json",
+        ));
+    }
 
     let archive = archive.ok_or_else(|| UnzippyError::usage("missing <ARCHIVE> argument"))?;
     Ok(Some(CliArgs {
@@ -284,10 +295,11 @@ fn parse_args() -> Result<Option<CliArgs>> {
     }))
 }
 
-fn main_inner() -> Result<()> {
+fn main_inner(json_mode: &mut bool) -> Result<()> {
     let Some(cli) = parse_args()? else {
         return Ok(());
     };
+    *json_mode = cli.opts.progress == ProgressMode::Json;
     if cli.list_only {
         let summary = list_archive(&cli.archive, &cli.opts)?;
         let mut stdout = std::io::stdout().lock();
@@ -299,6 +311,8 @@ fn main_inner() -> Result<()> {
         PathBuf::new()
     } else if let Some(d) = cli.dest {
         d
+    } else if cli.opts.smart_dest {
+        PathBuf::from(".")
     } else {
         // Owner decision #3: auto-create `<archive_stem>/` in cwd when `-d` is omitted.
         let stem = validate_default_dest_stem(&cli.archive)?;
@@ -309,6 +323,20 @@ fn main_inner() -> Result<()> {
     let cancel_for_run = global_cancel();
 
     let res = run(&cli.archive, &dest, &cli.opts, cancel_for_run)?;
+    if *json_mode {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(
+            stdout,
+            "{{\"event\":\"done\",\"files\":{},\"bytes\":{},\"elapsed_ms\":{},\"dest\":\"{}\",\"reveal\":\"{}\"}}",
+            res.files,
+            res.bytes,
+            res.elapsed.as_millis(),
+            json_escape(&res.final_dest.to_string_lossy()),
+            json_escape(&res.reveal_path.to_string_lossy()),
+        );
+        let _ = stdout.flush();
+    }
     if cli.stats {
         let secs = res.elapsed.as_secs_f64();
         let mib = res.bytes as f64 / (1024.0 * 1024.0);
@@ -336,9 +364,21 @@ fn main_inner() -> Result<()> {
 }
 
 fn main() -> StdExitCode {
-    match main_inner() {
+    let mut json_mode = false;
+    match main_inner(&mut json_mode) {
         Ok(()) => StdExitCode::from(ExitCode::Ok as u8),
         Err(err) => {
+            if json_mode {
+                use std::io::Write;
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(
+                    stdout,
+                    "{{\"event\":\"error\",\"code\":{},\"message\":\"{}\"}}",
+                    err.code as u8,
+                    json_escape(&err.to_string()),
+                );
+                let _ = stdout.flush();
+            }
             eprintln!("unzippy: {err}");
             StdExitCode::from(err.code as u8)
         }
