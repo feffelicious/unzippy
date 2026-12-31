@@ -1,0 +1,34 @@
+{
+    "version": "0.6.0",
+    "description": "Ultra-fast, safe, multi-threaded .zip extractor with native Win32 UI and Explorer context menu",
+    "homepage": "https://github.com/feffelicious/unzippy",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/feffelicious/unzippy/releases/download/v0.6.0/unzippy-v0.6.0-x86_64-pc-windows-msvc.zip",
+            "hash": "6af164060bbaa7142beea2f07d68dfafee95f90a625e3490dc4094ea03496a76"
+        }
+    },
+    "bin": [
+        "unzippy.exe",
+        "unzippy-gui.exe"
+    ],
+    "shortcuts": [
+        [
+            "unzippy-gui.exe",
+            "Unzippy"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/feffelicious/unzippy/releases/download/v$version/unzippy-v$version-x86_64-pc-windows-msvc.zip"
+            }
+        }
+    },
+    "notes": [
+        "To add Explorer right-click menu & Open With: run 'unzippy-gui.exe --install'",
+        "To enable Windows 11 top-level menu: run 'powershell -ExecutionPolicy Bypass -File \"$dir\\win11\\register_win11_menu.ps1\"'"
+    ]
+}

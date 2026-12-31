@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: feffelicious.Unzippy
+PackageVersion: 0.6.0
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+FileExtensions:
+  - zip
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/feffelicious/unzippy/releases/download/v0.6.0/unzippy-v0.6.0-x86_64-windows-setup.exe
+    InstallerSha256: F6BA64E1A074C23379D03D973630E0026908198D1DED4C3C1512CEC738797EE6
+ManifestType: installer
+ManifestVersion: 1.6.0

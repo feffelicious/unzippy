@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: feffelicious.Unzippy
+PackageLocale: en-US
+Publisher: feffelicious
+PublisherUrl: https://github.com/feffelicious/unzippy
+PublisherSupportUrl: https://github.com/feffelicious/unzippy/issues
+PackageName: Unzippy
+PackageUrl: https://github.com/feffelicious/unzippy
+License: MIT
+LicenseUrl: https://github.com/feffelicious/unzippy/blob/main/LICENSE
+ShortDescription: Ultra-fast, safe, multi-threaded .zip extractor with native Win32 UI and Explorer context menu.
+Description: |-
+  Unzippy is a high-speed, safe, multi-threaded ZIP archive extractor written in Rust.
+  It supports Stored, Deflate (barrier-free parallel), Deflate64, BZip2, LZMA, Zstd (parallel multi-frame),
+  ZipCrypto, and WinZip AES-128/192/256 encryption, alongside a tiny native Win32 UI and Explorer menu integration.
+Tags:
+  - zip
+  - unzip
+  - archive
+  - extractor
+  - compression
+  - deflate
+  - zstd
+ReleaseNotesUrl: https://github.com/feffelicious/unzippy/releases/tag/v0.6.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
