@@ -75,7 +75,7 @@ jobs:
       - name: Compile-check M4.5 Metal probe
         run: swiftc -O -lz -framework Metal -framework Foundation proto/metal_deflate_probe/main.swift -o /tmp/metal_deflate_probe
       - name: Build and verify Unzippy.app bundle
-        run: bash packaging/macos/build_app.sh --version 0.5.1 --cli target/release/unzippy --out-dir /tmp/app-smoke
+        run: bash packaging/macos/build_app.sh --version 0.5.2 --cli target/release/unzippy --out-dir /tmp/app-smoke
 
   fuzz-smoke:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

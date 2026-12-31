@@ -19,7 +19,7 @@ private func formatRate(_ bps: Double) -> String {
     return String(format: "%.1f MiB/s", bps / mib)
 }
 
-final class ProgressPanelController: NSObject {
+final class ProgressPanelController: NSObject, NSWindowDelegate {
     let panel: NSPanel
     private let headerLabel: NSTextField
     private let destLabel: NSTextField
@@ -39,6 +39,7 @@ final class ProgressPanelController: NSObject {
             defer: true
         )
         panel.title = "Unzippy"
+        panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = false
         panel.hidesOnDeactivate = false
         panel.center()
@@ -75,6 +76,7 @@ final class ProgressPanelController: NSObject {
         cancelButton.frame = NSRect(x: 356, y: 14, width: 84, height: 28)
 
         super.init()
+        panel.delegate = self
         cancelButton.target = self
         cancelButton.action = #selector(cancelTapped)
 
@@ -126,6 +128,11 @@ final class ProgressPanelController: NSObject {
 
     func hide() {
         panel.orderOut(nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        cancelTapped()
+        return false
     }
 
     @objc private func cancelTapped() {
@@ -238,6 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        currentProcess?.interrupt()
+        NSApp.servicesProvider = nil
+        launcherWindow = nil
+    }
+
     @objc func extractWithUnzippy(
         _ pboard: NSPasteboard,
         userData: String,
@@ -280,6 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defer: false
         )
         win.title = "Unzippy"
+        win.isReleasedWhenClosed = false
         win.center()
 
         let drop = DropView(frame: rect)
@@ -555,4 +569,6 @@ let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let delegate = AppDelegate()
 app.delegate = delegate
-app.run()
+withExtendedLifetime(delegate) {
+    app.run()
+}

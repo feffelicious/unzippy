@@ -69,7 +69,7 @@ jobs:
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
           $ver = $tag.TrimStart('v')
-          if ($ver -eq "dev" -or -not ($ver -match '^\d+\.\d+\.\d+')) { $ver = "0.5.1" }
+          if ($ver -eq "dev" -or -not ($ver -match '^\d+\.\d+\.\d+')) { $ver = "0.5.2" }
           $pkg = "unzippy-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/unzippy.exe" "dist/$pkg/"
@@ -118,7 +118,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-v0.5.1}"
+          TAG="${GITHUB_REF_NAME:-v0.5.2}"
           VER="${TAG#v}"
           mkdir -p /tmp/mac-in
           tar -xzf mac-arm64/unzippy-*-aarch64-apple-darwin.tar.gz -C /tmp/mac-in
