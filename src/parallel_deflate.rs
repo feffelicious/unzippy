@@ -3,6 +3,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn use_bmi2_fast_path() -> bool {
+    static USE_BMI2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE_BMI2.get_or_init(|| {
+        let disabled = std::env::var("UNZIPPY_DISABLE_BMI2").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        !disabled && std::arch::is_x86_feature_detected!("bmi2")
+    })
+}
+
 use zlib_rs::crc32::crc32_combine;
 use zlib_rs::{Inflate, InflateFlush, Status};
 
@@ -440,6 +455,7 @@ fn is_valid_huffman_lengths(lengths: &[u8], allow_single_code: bool, allow_empty
     left == 0 || (allow_single_code && total_syms == 1 && max_bits == 1)
 }
 
+#[inline(always)]
 fn parse_dynamic_lengths(br: &mut FastBitReader<'_>) -> Option<([u8; 316], usize, usize)> {
     let hlit = br.read_bits(5)? as usize + 257;
     let hdist = br.read_bits(5)? as usize + 1;
@@ -618,7 +634,7 @@ impl FastLLTable {
         })
     }
 
-    #[cold]
+    #[inline(always)]
     fn decode_slow_reg(&self, bitbuf: &mut u64, bits_in_buf: &mut u32) -> Option<u16> {
         if self.max_bits == 0 {
             return None;
@@ -639,7 +655,7 @@ impl FastLLTable {
         None
     }
 
-    #[cold]
+    #[inline(always)]
     fn decode_slow_buf(&self, br: &mut FastBitReader<'_>) -> Option<u16> {
         self.decode_slow_reg(&mut br.bitbuf, &mut br.bits_in_buf)
     }
@@ -790,7 +806,7 @@ impl FastDistTable {
         })
     }
 
-    #[cold]
+    #[inline(always)]
     fn decode_slow_reg(&self, bitbuf: &mut u64, bits_in_buf: &mut u32) -> Option<u16> {
         if self.max_bits == 0 {
             return None;
@@ -811,7 +827,7 @@ impl FastDistTable {
         None
     }
 
-    #[cold]
+    #[inline(always)]
     fn decode_slow_buf(&self, br: &mut FastBitReader<'_>) -> Option<u16> {
         self.decode_slow_reg(&mut br.bitbuf, &mut br.bits_in_buf)
     }
@@ -1056,7 +1072,8 @@ unsafe fn copy_match_u16_fast(
 /// branchless 64-bit bitbuffer refill, 3-literal / literal+match speculation, and raw `u64`/`u128`
 /// LZ77 copies with zero per-token bounds/capacity checks in the hot loop.
 #[allow(clippy::too_many_arguments)]
-fn decode_chunk_markers_fast(
+#[inline(always)]
+fn decode_chunk_markers_fast_impl(
     data: &[u8],
     start_bit: usize,
     stop_bit: usize,
@@ -1402,6 +1419,74 @@ fn decode_chunk_markers_fast(
             }
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_chunk_markers_fast_bmi2(
+    data: &[u8],
+    start_bit: usize,
+    stop_bit: usize,
+    is_last_chunk: bool,
+    max_symbols: usize,
+    check_early_handoff: bool,
+    prefix: &mut Vec<u16>,
+    max_win_dist: &mut u16,
+    fixed: &(FastLLTable, FastDistTable),
+) -> MarkerStep {
+    decode_chunk_markers_fast_impl(
+        data,
+        start_bit,
+        stop_bit,
+        is_last_chunk,
+        max_symbols,
+        check_early_handoff,
+        prefix,
+        max_win_dist,
+        fixed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_chunk_markers_fast(
+    data: &[u8],
+    start_bit: usize,
+    stop_bit: usize,
+    is_last_chunk: bool,
+    max_symbols: usize,
+    check_early_handoff: bool,
+    prefix: &mut Vec<u16>,
+    max_win_dist: &mut u16,
+    fixed: &(FastLLTable, FastDistTable),
+) -> MarkerStep {
+    #[cfg(target_arch = "x86_64")]
+    if use_bmi2_fast_path() {
+        return unsafe {
+            decode_chunk_markers_fast_bmi2(
+                data,
+                start_bit,
+                stop_bit,
+                is_last_chunk,
+                max_symbols,
+                check_early_handoff,
+                prefix,
+                max_win_dist,
+                fixed,
+            )
+        };
+    }
+    decode_chunk_markers_fast_impl(
+        data,
+        start_bit,
+        stop_bit,
+        is_last_chunk,
+        max_symbols,
+        check_early_handoff,
+        prefix,
+        max_win_dist,
+        fixed,
+    )
 }
 
 /// Scalar 8x-unrolled `u16 -> u8` resolve via a 64 KiB lookup table into raw `dst`.
@@ -1770,6 +1855,7 @@ fn scan_stored_block_start(
 
 /// Single-pass O(1)-memory Huffman block validator using packed `u32` tables.
 /// Returns `(tokens, out_bytes)` on EOB (`256`) if `tokens > 0`.
+#[inline(always)]
 fn decode_huff_block_verify(
     br: &mut FastBitReader<'_>,
     ll: &FastLLTable,
@@ -1940,6 +2026,7 @@ fn decode_huff_block_verify(
 ///
 /// Wave 1F: Empty `Z_SYNC_FLUSH` Stored blocks (`BTYPE=00, LEN=0, NLEN=0xFFFF`) are stepped
 /// over without incrementing `blocks_ok` (capped at `MAX_CONSECUTIVE_EMPTY_STORED`).
+#[inline(always)]
 fn verify_block_chain_fast(
     window: &[u8],
     start_bit: usize,
@@ -2048,7 +2135,8 @@ fn verify_block_chain_fast(
 ///    `FastLLTable`/`FastDistTable` verification (reusing parsed tables for block 1).
 ///
 /// When `skip_stored_pass` is true and Pass 2 finds nothing, falls back to Pass 1.
-fn find_candidate_block_start(
+#[inline(always)]
+fn find_candidate_block_start_impl(
     window: &[u8],
     scan_end_bit: usize,
     total_window_bits: usize,
@@ -2122,6 +2210,57 @@ fn find_candidate_block_start(
         );
     }
     None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn find_candidate_block_start_bmi2(
+    window: &[u8],
+    scan_end_bit: usize,
+    total_window_bits: usize,
+    fixed_fast: &(FastLLTable, FastDistTable),
+    skip_stored_pass: bool,
+    empty_stored_skipped: &mut usize,
+) -> Option<usize> {
+    find_candidate_block_start_impl(
+        window,
+        scan_end_bit,
+        total_window_bits,
+        fixed_fast,
+        skip_stored_pass,
+        empty_stored_skipped,
+    )
+}
+
+fn find_candidate_block_start(
+    window: &[u8],
+    scan_end_bit: usize,
+    total_window_bits: usize,
+    fixed_fast: &(FastLLTable, FastDistTable),
+    skip_stored_pass: bool,
+    empty_stored_skipped: &mut usize,
+) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if use_bmi2_fast_path() {
+        return unsafe {
+            find_candidate_block_start_bmi2(
+                window,
+                scan_end_bit,
+                total_window_bits,
+                fixed_fast,
+                skip_stored_pass,
+                empty_stored_skipped,
+            )
+        };
+    }
+    find_candidate_block_start_impl(
+        window,
+        scan_end_bit,
+        total_window_bits,
+        fixed_fast,
+        skip_stored_pass,
+        empty_stored_skipped,
+    )
 }
 
 /// M4.1: Sample up to two 192 KiB windows (`< 1 MiB` total) on large compressible entries
@@ -3242,6 +3381,12 @@ enum WorkerJob {
 /// Barrier-free sliding-window parallel DEFLATE decoder with pipelined Stage A discovery,
 /// speculative direct cascade, Stored-start bypass (M2.2), opt-in verified seek-index hints
 /// (M4.2), fast `u32` Huffman tables, 64 KiB branchless LUT resolve, parallel CRC-32, and
+/// Cap unhinted normal-ratio Deflate chunk buffers at 4 MiB (Wave 3A-2) so each slot's
+/// `u16` marker buffer (<= 8 MiB) + output buffer stays L3-hot instead of inflating to
+/// 7-16 MiB on 512 MiB default budgets (`-10%` to `-24%` decode/resolve CPU and fewer
+/// first-touch page faults). High-ratio verify (`>16x`) keeps full 16 MiB cap so
+/// `MIN_CHUNK_COMP_BYTES * ratio` chunks stay parallel.
+const UNHINTED_L3_CHUNK_CAP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RING_SLOTS: usize = 32;
 const WORKER_FIXED_HINT_BYTES: usize = 80 * 1024;
 const WORKER_FIXED_UNHINT_BYTES: usize = SCAN_WINDOW_BYTES as usize + LUT_LEN + WINDOW_SIZE + 48 * 1024;
@@ -3636,6 +3781,24 @@ fn compute_deflate_joint_plan(
             wq = res.1;
             cap = res.2;
         }
+        let min_chunk_out_headroom = if comp_size > 0 {
+            ((MIN_CHUNK_COMP_BYTES as u128).saturating_mul(uncomp_size as u128)
+                / (comp_size as u128))
+                .saturating_mul(2)
+                .min(MAX_CHUNK_OUT_CAP_BYTES as u128) as usize
+        } else {
+            UNHINTED_L3_CHUNK_CAP_BYTES
+        };
+        let l3_cap_limit = if high_ratio_verify {
+            MAX_CHUNK_OUT_CAP_BYTES
+        } else {
+            UNHINTED_L3_CHUNK_CAP_BYTES
+                .max(min_chunk_out_headroom)
+                .min(MAX_CHUNK_OUT_CAP_BYTES)
+        };
+        if cap > l3_cap_limit {
+            cap = l3_cap_limit;
+        }
         if cap < 512 * 1024 {
             return None;
         }
@@ -3714,7 +3877,8 @@ fn compute_deflate_joint_plan(
             overflow_reserve_bytes,
             skip_write,
             false,
-        );
+        )
+        .min(l3_cap_limit);
         if updated_cap < 512 * 1024 {
             return None;
         }
@@ -8337,5 +8501,132 @@ mod tests {
         assert_eq!(g.buf, plain, "oversize retry positioned bytes mismatch");
         drop(archive);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn wave3a_bmi2_decoder_and_scanner_match_baseline() {
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        let (_plain, comp, _crc) = make_wave2_test_stream(2);
+        let fixed = fixed_fast_tables();
+        let total_bits = comp.len() * 8;
+
+        // 1) Scanner parity across several interior windows (both stored-first and skip-stored).
+        for &offset_frac in &[1usize, 3, 5, 7] {
+            let start = (comp.len() * offset_frac / 10).min(comp.len().saturating_sub(1));
+            let win = &comp[start..];
+            let scan_end = win.len().saturating_sub(16) * 8;
+            let win_bits = win.len() * 8;
+            for &skip_stored in &[false, true] {
+                let mut e_base = 0usize;
+                let mut e_bmi2 = 0usize;
+                let r_base = find_candidate_block_start_impl(
+                    win,
+                    scan_end,
+                    win_bits,
+                    &fixed,
+                    skip_stored,
+                    &mut e_base,
+                );
+                let r_bmi2 = unsafe {
+                    find_candidate_block_start_bmi2(
+                        win,
+                        scan_end,
+                        win_bits,
+                        &fixed,
+                        skip_stored,
+                        &mut e_bmi2,
+                    )
+                };
+                assert_eq!(
+                    r_base, r_bmi2,
+                    "scanner mismatch at offset_frac={offset_frac} skip_stored={skip_stored}"
+                );
+                assert_eq!(e_base, e_bmi2);
+            }
+        }
+
+        // 2) Marker decoder parity from stream start (full stream) and from a discovered split.
+        let mut starts = vec![0usize];
+        let win = &comp[comp.len() / 4..];
+        let mut e = 0usize;
+        if let Some(rel) = find_candidate_block_start_impl(
+            win,
+            win.len().saturating_sub(16) * 8,
+            win.len() * 8,
+            &fixed,
+            true,
+            &mut e,
+        ) {
+            starts.push((comp.len() / 4) * 8 + rel);
+        }
+        for start_bit in starts {
+            let mut p_base = Vec::new();
+            let mut p_bmi2 = Vec::new();
+            let mut d_base = 0u16;
+            let mut d_bmi2 = 0u16;
+            let s_base = decode_chunk_markers_fast_impl(
+                &comp,
+                start_bit,
+                total_bits,
+                true,
+                3 * 1024 * 1024,
+                false,
+                &mut p_base,
+                &mut d_base,
+                &fixed,
+            );
+            let s_bmi2 = unsafe {
+                decode_chunk_markers_fast_bmi2(
+                    &comp,
+                    start_bit,
+                    total_bits,
+                    true,
+                    3 * 1024 * 1024,
+                    false,
+                    &mut p_bmi2,
+                    &mut d_bmi2,
+                    &fixed,
+                )
+            };
+            match (s_base, s_bmi2) {
+                (
+                    MarkerStep::ReachedEnd {
+                        saw_bfinal: b1,
+                        end_bit: e1,
+                    },
+                    MarkerStep::ReachedEnd {
+                        saw_bfinal: b2,
+                        end_bit: e2,
+                    },
+                ) => {
+                    assert_eq!((b1, e1), (b2, e2));
+                }
+                (MarkerStep::Failed, MarkerStep::Failed)
+                | (MarkerStep::ExceededMaxOut, MarkerStep::ExceededMaxOut) => {}
+                (
+                    MarkerStep::Cleared {
+                        handoff_bit: h1,
+                        dict: d1,
+                    },
+                    MarkerStep::Cleared {
+                        handoff_bit: h2,
+                        dict: d2,
+                    },
+                ) => {
+                    assert_eq!(h1, h2);
+                    assert_eq!(d1, d2);
+                }
+                (a, b) => panic!(
+                    "MarkerStep mismatch: base={} bmi2={}",
+                    std::mem::discriminant(&a).eq(&std::mem::discriminant(&MarkerStep::Failed)),
+                    std::mem::discriminant(&b).eq(&std::mem::discriminant(&MarkerStep::Failed))
+                ),
+            }
+            assert_eq!(d_base, d_bmi2);
+            assert_eq!(p_base, p_bmi2);
+        }
     }
 }
