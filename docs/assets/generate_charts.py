@@ -230,8 +230,7 @@ def render_windows_svg(theme_name: str) -> str:
     c = THEMES[theme_name]
     w, h = 900, 742
     plot_x = 216
-    plot_w = 470
-    val_x = plot_x + plot_w + 10
+    plot_w = 466
     pill_x = 768
     pill_w = 104
     top_y = 126
@@ -240,7 +239,7 @@ def render_windows_svg(theme_name: str) -> str:
     bar_gap = 3
 
     parts: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="Windows 11 Extraction Speed vs. Competitors">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="Windows 11 Extraction Time vs. Competitors">',
         "<defs>",
         f'  <linearGradient id="win-uz-{theme_name}" x1="0%" y1="0%" x2="100%" y2="0%">',
         f'    <stop offset="0%" stop-color="{c["unzippy_start"]}"/>',
@@ -249,8 +248,8 @@ def render_windows_svg(theme_name: str) -> str:
         "</defs>",
         f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{c["bg"]}" stroke="{c["border"]}"/>',
         # Header
-        f'<text x="28" y="38" fill="{c["title"]}" font-family="{FONT_SANS}" font-size="19" font-weight="700">Windows 11 — Extraction Speed vs. Competitors</text>',
-        f'<text x="28" y="60" fill="{c["muted"]}" font-family="{FONT_SANS}" font-size="12.5">Relative speed per workload (unzippy = 100%, longer is faster)  •  Ryzen 7 9800X3D, NVMe, warm cache  •  100% SHA-256 verified</text>',
+        f'<text x="28" y="38" fill="{c["title"]}" font-family="{FONT_SANS}" font-size="19" font-weight="700">Windows 11 — Extraction Time vs. Competitors</text>',
+        f'<text x="28" y="60" fill="{c["muted"]}" font-family="{FONT_SANS}" font-size="12.5">Wall-clock time per workload, scaled per row to slowest tool (shorter is faster)  •  Ryzen 7 9800X3D, NVMe, warm cache  •  100% SHA-256 verified</text>',
     ]
 
     # Legend
@@ -282,8 +281,9 @@ def render_windows_svg(theme_name: str) -> str:
         parts.append(
             f'<line x1="{gx:.1f}" y1="{top_y - 10}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="{stroke}" stroke-width="1"{dash}/>'
         )
+        grid_label = "100% (slowest)" if pct == 100 else f"{pct}%"
         parts.append(
-            f'<text x="{gx:.1f}" y="{top_y - 16}" text-anchor="middle" fill="{c["subtle"]}" font-family="{FONT_MONO}" font-size="10">{pct}%</text>'
+            f'<text x="{gx:.1f}" y="{top_y - 16}" text-anchor="middle" fill="{c["subtle"]}" font-family="{FONT_MONO}" font-size="10">{grid_label}</text>'
         )
 
     # Groups
@@ -303,7 +303,9 @@ def render_windows_svg(theme_name: str) -> str:
             f'<text x="{plot_x - 16}" y="{mid_y + 15}" text-anchor="end" fill="{c["muted"]}" font-family="{FONT_SANS}" font-size="10.5">{esc(item["desc"])}</text>'
         )
 
-        uz_time = float(item["times"]["unzippy"])
+        max_time = max(
+            float(v) for v in item["times"].values() if isinstance(v, (int, float))
+        )
         for ti, (key, _label) in enumerate(TOOLS):
             by = gy + ti * (bar_h + bar_gap)
             val = item["times"][key]
@@ -313,14 +315,14 @@ def render_windows_svg(theme_name: str) -> str:
                 )
                 continue
 
-            ratio = uz_time / val
-            bw = max(6.0, ratio * plot_w)
+            ratio = val / max_time
+            bw = max(12.0, ratio * plot_w)
             fill = f"url(#win-uz-{theme_name})" if key == "unzippy" else c[key]
             parts.append(
                 f'<rect x="{plot_x}" y="{by}" width="{bw:.1f}" height="{bar_h}" rx="3" fill="{fill}"/>'
             )
-            label_x = (plot_x + bw + 7) if key != "unzippy" else val_x
-            label_fill = c["title"] if key == "unzippy" else c["muted"]
+            label_x = plot_x + bw + 7
+            label_fill = c["pill_text"] if key == "unzippy" else c["muted"]
             label_weight = "700" if key == "unzippy" else "500"
             parts.append(
                 f'<text x="{label_x:.1f}" y="{by + 8.5}" fill="{label_fill}" font-family="{FONT_MONO}" font-size="10" font-weight="{label_weight}">{fmt_sec(val)}</text>'
