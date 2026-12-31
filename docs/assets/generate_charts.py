@@ -369,7 +369,7 @@ def render_macos_svg(theme_name: str) -> str:
         "</defs>",
         f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{c["bg"]}" stroke="{c["border"]}"/>',
         f'<text x="28" y="38" fill="{c["title"]}" font-family="{FONT_SANS}" font-size="19" font-weight="700">macOS Apple M2 — Real-World 5.32 GiB Archive</text>',
-        f'<text x="28" y="60" fill="{c["muted"]}" font-family="{FONT_SANS}" font-size="12.5">sksTradhojd04.zip (2%-compressed GeoTIFF)  •  Wall-clock time (shorter is faster)  •  Apple M2 (8 cores)</text>',
+        f'<text x="28" y="60" fill="{c["muted"]}" font-family="{FONT_SANS}" font-size="12.5">Single 5.32 GiB GeoTIFF (Deflate, 2% compression)  •  Wall-clock time (shorter is faster)  •  Apple M2 (8 cores)</text>',
     ]
 
     grid_bottom = top_y + len(MACOS_DATA) * row_step - 12
