@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 private func formatBytes(_ bytes: Double) -> String {
     let gib = 1024.0 * 1024.0 * 1024.0
@@ -165,7 +166,7 @@ final class DropView: NSView {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launcherWindow: NSWindow?
-    private let progressController = ProgressPanelController()
+    private lazy var progressController = ProgressPanelController()
     private var launchedWithFiles = false
     private var isProcessing = false
     private var queue: [(URL, URL?)] = []
@@ -174,14 +175,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func cliURL() -> URL {
         let exeDir = Bundle.main.executableURL!.deletingLastPathComponent()
-        let bundled = exeDir.appendingPathComponent("unzippy")
+        let bundled = exeDir.appendingPathComponent("unzippy-cli")
         if FileManager.default.isExecutableFile(atPath: bundled.path) {
             return bundled
         }
         return URL(fileURLWithPath: "/usr/local/bin/unzippy")
     }
 
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: "Quit Unzippy",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenuItem.submenu = appMenu
+
+        let fileMenuItem = NSMenuItem()
+        mainMenu.addItem(fileMenuItem)
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(
+            withTitle: "Close Window",
+            action: #selector(NSWindow.performClose(_:)),
+            keyEquivalent: "w"
+        )
+        fileMenuItem.submenu = fileMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -189,6 +217,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.showLauncher()
             }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag && !isProcessing {
+            showLauncher()
+        }
+        return true
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -297,7 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.allowedFileTypes = ["zip"]
+        panel.allowedContentTypes = [.zip]
         if panel.runModal() == .OK && !panel.urls.isEmpty {
             enqueue(panel.urls, parentOverride: nil)
         }

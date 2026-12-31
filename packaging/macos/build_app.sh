@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.5.0"
+VERSION="0.5.1"
 CLI_PATH=""
 OUT_DIR="dist"
 UNIVERSAL=0
@@ -33,20 +33,20 @@ mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources"
 
 # Compile pure AppKit frontend (Universal or native arch).
 if [[ "${UNIVERSAL}" -eq 1 ]]; then
-  swiftc -O -target arm64-apple-macosx12.0 -framework AppKit -framework Foundation \
+  swiftc -O -target arm64-apple-macosx12.0 -framework AppKit -framework Foundation -framework UniformTypeIdentifiers \
     "${SCRIPT_DIR}/src/main.swift" -o "${OUT_DIR}/Unzippy-arm64"
-  swiftc -O -target x86_64-apple-macosx12.0 -framework AppKit -framework Foundation \
+  swiftc -O -target x86_64-apple-macosx12.0 -framework AppKit -framework Foundation -framework UniformTypeIdentifiers \
     "${SCRIPT_DIR}/src/main.swift" -o "${OUT_DIR}/Unzippy-x86_64"
   lipo -create -output "${CONTENTS}/MacOS/Unzippy" "${OUT_DIR}/Unzippy-arm64" "${OUT_DIR}/Unzippy-x86_64"
   rm -f "${OUT_DIR}/Unzippy-arm64" "${OUT_DIR}/Unzippy-x86_64"
 else
-  swiftc -O -framework AppKit -framework Foundation \
+  swiftc -O -framework AppKit -framework Foundation -framework UniformTypeIdentifiers \
     "${SCRIPT_DIR}/src/main.swift" -o "${CONTENTS}/MacOS/Unzippy"
 fi
 
-# Bundle CLI engine beside GUI executable.
-cp "${CLI_PATH}" "${CONTENTS}/MacOS/unzippy"
-chmod +x "${CONTENTS}/MacOS/Unzippy" "${CONTENTS}/MacOS/unzippy"
+# Bundle CLI engine beside GUI executable with a distinct name (APFS is case-insensitive).
+cp "${CLI_PATH}" "${CONTENTS}/MacOS/unzippy-cli"
+chmod +x "${CONTENTS}/MacOS/Unzippy" "${CONTENTS}/MacOS/unzippy-cli"
 
 # Generate Info.plist with exact version.
 sed "s/__VERSION__/${VERSION}/g" "${SCRIPT_DIR}/Info.plist" > "${CONTENTS}/Info.plist"
@@ -68,8 +68,23 @@ fi
 
 # Ad-hoc code sign for Apple Silicon execution.
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "${APP_DIR}"
+  codesign --force --sign - "${CONTENTS}/MacOS/unzippy-cli"
+  codesign --force --sign - "${APP_DIR}"
+  codesign --verify --deep --strict "${APP_DIR}"
 fi
+
+# Guard against case-insensitive APFS collisions or corrupted bundles.
+GUI_INODE="$(stat -f %i "${CONTENTS}/MacOS/Unzippy")"
+CLI_INODE="$(stat -f %i "${CONTENTS}/MacOS/unzippy-cli")"
+if [[ "${GUI_INODE}" == "${CLI_INODE}" ]]; then
+  echo "error: Unzippy and unzippy-cli share inode ${GUI_INODE} (case collision!)" >&2
+  exit 1
+fi
+if ! otool -L "${CONTENTS}/MacOS/Unzippy" | grep -q "AppKit"; then
+  echo "error: Contents/MacOS/Unzippy does not link AppKit (GUI binary corrupted or overwritten)" >&2
+  exit 1
+fi
+"${CONTENTS}/MacOS/unzippy-cli" --version
 
 if [[ "${MAKE_DMG}" -eq 1 ]]; then
   DMG_STAGE="${OUT_DIR}/dmg-stage"
