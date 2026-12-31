@@ -7,10 +7,10 @@ Ultra-fast, safe, multi-threaded `.zip` extractor written in Rust for Windows, L
 ## Highlights
 
 - **#1 on 11/11 Windows benchmark corpora** vs `ripunzip 2.0.3` (`1.14×–8.85×` faster), `bsdtar 3.8.9` (`1.2×–4.6×`), `7-Zip 26.05` (`1.8×–10×`), and `Info-ZIP 6.00` (`2.5×–28×`).
-- **Barrier-free speculative parallel DEFLATE:** Unpacks single huge Deflate entries across all CPU cores using pipelined zero-alloc Stage A boundary discovery, an M4.1 `< 384 KiB` entropy micro-probe, a register-hoisted branchless `u64` marker decoder, clean-chunk AVX2/NEON narrowing, Stored-start `libdeflate` bypass, and speculative direct cascade—pushing single-entry verification up to **11.3 GiB/s** (or **48.1 GiB/s** with `--seek-index`) and beating macOS `ditto` by **4.10×–4.33×** on real-world multi-gigabyte archives (`3.51s` normal extract, `3.32s` with `--seek-index`, `1.99s` `-t` with `--seek-index`).
-- **Parallel Stored & multi-frame Zstd + positioned async I/O:** Multi-core chunked Stored & multi-frame Zstd decompression with zero-copy multi-handle Windows `FILE_FLAG_OVERLAPPED` writes and Linux `O_TMPFILE` + `pwrite` + atomic `linkat` publication (`4.35 GiB/s` on Linux `ext4`).
+- **Barrier-free speculative parallel DEFLATE:** Unpacks single huge Deflate entries across all CPU cores using pipelined zero-alloc Stage A boundary discovery, an M4.1 `< 384 KiB` entropy micro-probe, runtime-dispatched **BMI2** hot marker decoding & Stage A scanning, `Z_SYNC_FLUSH` empty Stored-block skipping, a `4 MiB` L3-hot unhinted chunk cap (exempting `< 1.5×` low-ratio `>= 512 MiB` archives to exact `8 MiB` cap / `4 MiB` nominal and `> 16×` verify), clean-chunk AVX2/NEON narrowing, Stored-start `libdeflate` bypass, and speculative direct cascade—pushing single-entry verification up to **11.3 GiB/s** (or **48.1 GiB/s** with `--seek-index`) and beating macOS `ditto` by **4.10×–4.33×** on real-world multi-gigabyte archives (`3.51s` normal extract, `3.32s` with `--seek-index`, `1.99s` `-t` with `--seek-index`).
+- **Parallel positioned writes & decoupled Zstd + LFH-coalesced `-t`:** Windows **ReFS** `K=4` `FILE_FLAG_OVERLAPPED` positioned Deflate writes (**1.63×** unindexed, **2.07×** `--seek-index` at **7.34 GiB/s**), decoupled multi-frame Zstd positioned writes (**9.74 GiB/s** on Windows ReFS, **8.4 GiB/s** on Linux `ext4`), Linux `ext4` per-directory active-worker cap (`active4`), OS/codec-sliced mutually exclusive streaming buffers, and global LFH-ordered small-entry `-t` verification (**3.44×** faster `small-nested -t` at `0.003–0.016` read calls/file).
 - **Daily-driver CLI:** Zero-decompression listing (`-l`/`--list`), glob entry filtering (`unzippy archive.zip "*.tif" "docs/*"` with automatic unneeded-directory pruning), integrity verification (`-t`), live TTY progress, and opt-in verified seek-index sidecars (`--seek-index`).
-- **Strict safety & bounded memory:** Outermost-first EOCD/ZIP64 discovery (blocks nested comment-ZIP takeover), upfront Central Directory non-overlap & `1032:1` Deflate zip-bomb checks, anchored parent handles (`NtCreateFile` / `openat` + `O_NOFOLLOW`), NTFS `$UpCase`-accurate collision checks (`straße.txt` and `strasse.txt` coexist), atomic `-f` overwrite, universal RAII `FileGuard` cleanup, and hard `--max-mem` / `--max-index-mem` caps.
+- **Strict safety & joint bounded memory:** Outermost-first EOCD/ZIP64 discovery (blocks nested comment-ZIP takeover), upfront Central Directory non-overlap & `1032:1` Deflate zip-bomb checks, anchored parent handles (`NtCreateFile` / `openat` + `O_NOFOLLOW`), NTFS `$UpCase`-accurate collision checks (`straße.txt` and `strasse.txt` coexist), atomic `-f` overwrite, universal RAII `FileGuard` cleanup, and exact joint `--max-mem` / `--max-index-mem` accounting across every live buffer.
 
 ## Install
 
@@ -21,19 +21,19 @@ Download the latest archive from [Releases](https://github.com/feffelicious/unzi
 **macOS (Apple Silicon / Intel):**
 ```sh
 ARCH=$([ "$(uname -m)" = "arm64" ] && echo "aarch64" || echo "x86_64")
-curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.3.0-${ARCH}-apple-darwin.tar.gz" | tar -xz
-./unzippy-v0.3.0-${ARCH}-apple-darwin/unzippy --version
+curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.4.0-${ARCH}-apple-darwin.tar.gz" | tar -xz
+./unzippy-v0.4.0-${ARCH}-apple-darwin/unzippy --version
 ```
 
 **Linux (`x86_64`):**
 ```sh
-curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.3.0-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
-./unzippy-v0.3.0-x86_64-unknown-linux-gnu/unzippy --version
+curl -fL "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.4.0-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
+./unzippy-v0.4.0-x86_64-unknown-linux-gnu/unzippy --version
 ```
 
 **Windows (PowerShell `x86_64`):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.3.0-x86_64-pc-windows-msvc.zip" -OutFile unzippy.zip
+Invoke-WebRequest -Uri "https://github.com/feffelicious/unzippy/releases/latest/download/unzippy-v0.4.0-x86_64-pc-windows-msvc.zip" -OutFile unzippy.zip
 Expand-Archive unzippy.zip -DestinationPath .\unzippy-bin -Force
 .\unzippy-bin\unzippy.exe --version
 ```
@@ -97,7 +97,9 @@ unzippy huge.zip -d ./out --seek-index huge.uzpx --stats
 
 ### Optional Tuning Environment Variables
 
-- `UNZIPPY_SCHED=dirbatch|unrestricted|open<N>`: Override small-file scheduler (default: `dirbatch` on Windows, `unrestricted` on Unix).
+- `UNZIPPY_SCHED=dirbatch|unrestricted|open<N>`: Override small-file scheduler (default: `dirbatch` on Windows, `unrestricted` on Unix; Linux uses per-directory active-worker cap `active4` for small files).
+- `UNZIPPY_POS_DEFLATE=auto|on|off`: Override positioned parallel Deflate writes (default `auto`: enabled on Windows ReFS, off on NTFS and Linux `ext4`).
+- `UNZIPPY_DISABLE_BMI2=1`: Disable runtime-dispatched x86-64 BMI2 hot Deflate decoder/scanner paths.
 - `UNZIPPY_MACOS_NOCACHE=1` / `UNZIPPY_MACOS_RDADVISE=1`: Opt-in macOS `F_NOCACHE` / `F_RDADVISE` I/O hints for archives/files `>= 64 MiB` (off by default).
 - `UNZIPPY_PAR_DEFLATE=0|1`, `UNZIPPY_PAR_DEFLATE_MIN=<SIZE>`, `UNZIPPY_PAR_DEFLATE_MAX_RATIO=<N>`, `UNZIPPY_PAR_DEFLATE_DEBUG=1`: Parallel DEFLATE tuning & diagnostics.
 
@@ -177,9 +179,20 @@ Full benchmark history, progression sweeps (`v0.1.2 → v0.3.0`), and archived r
 | Linux `ext4` `single-huge` (2 GiB) | `-t` | 0.1940s | **0.0509s** | **3.81×** | **40.2 GiB/s** |
 | Linux `ext4` `single-huge` (2 GiB) | extract | 1.5443s | **1.0175s** | **1.52×** | — |
 
+### Plan v3 Highlights (`v0.3.0 → v0.4.0`, Waves 0–3)
+
+Full wave-by-wave tables and archived JSON evidence live in [docs/benchmarks.md](docs/benchmarks.md):
+
+- **Wave 0 (`0.1`–`0.4`):** Joint worst-case live-memory accounting across all parallel Deflate buffers (fixing the `192 MiB` cliff) and verified `--seek-index` sizing.
+- **Wave 1 (`1A`–`1F`):** Lazy DOS-time skip & bounded cache, Linux `ext4` per-directory active-worker cap (`active4`), worker-scaled `whole_buffer_cap`, `8 MiB` Deflate parallel launch threshold, ASCII `collision_key` fast path, and `Z_SYNC_FLUSH` empty Stored-block skipping (`+11.5% / +8.0%` on `sync-flush-binary-512m -t`, `find_cpu_ms` `2.7×–5.0×` lower).
+- **Wave 2 (`2A`, `2B`, `2C-2`):** Windows **ReFS** `K=4` `OVERLAPPED` positioned Deflate writes (`UZPX0001` unchanged via `tail_out_offset` reservation cursor): **+38.8% (1.63×)** unindexed (`222.6 ms`), **+51.7% (2.07×)** `--seek-index` (**7.34 GiB/s**, `139.5 ms`), `0/150` tail stalls > `2.0×` (gated off on NTFS and Linux `ext4`). Decoupled multi-frame Zstd positioned writes on Windows ReFS: **+30.9% (1.45×, 9.74 GiB/s)** at `16T` and **+45.3% (1.83×)** at `--max-mem 32M`.
+- **Wave 3 (`3A`–`3C`) + low-ratio exemption:** Runtime-dispatched **BMI2** hot Deflate decoder & scanner (`find_cpu_ms` `−17%` to `−78%`), `4 MiB` unhinted L3 chunk cap (`+25.7%` `sync-flush-binary-512m -t`, `+14.7%` `single-huge-real` extract on ReFS; `< 1.5×` low-ratio `>= 512 MiB` archives exempt to exact `8 MiB` cap / `4 MiB` nominal), OS/codec-sliced mutually exclusive streaming buffer reuse (`+8.4%–11.5%` on `stored-large` / `real-bins-1m-16m`), and global LFH-ordered `-t` small-entry verification (**`small-nested -t` +70.9% / 3.44×** on Windows, `0.003–0.016` read calls/file).
+
 ## Experimental Prototypes
 
 - [`proto/metal_deflate_probe/`](proto/metal_deflate_probe/README.md): Standalone Apple Silicon Metal GPU DEFLATE kill-gate prototype (`swiftc`, zero Xcode dependencies). Tested on Apple M2 (`UMA=true`, 8 CPU cores): **FAIL** (`0.08×–0.13×` vs 8-core CPU `zlib`, `0.04×–0.06×` vs est. `libdeflate`, threshold `>= 1.50×`), so `unzippy` stays CPU-only.
+- [`proto/m5_probes/`](proto/m5_probes/README.md): Standalone Cargo kill-gate probes for Plan v3 `M5.1`–`M5.5` (plus `M5.6a/b` and `M5.7` A/B evaluations documented in [docs/benchmarks.md](docs/benchmarks.md)). **0/7** cleared cross-corpus integration gates, so all failed prototypes were reverted cleanly.
+- [`proto/apfs_pos_probe/`](proto/apfs_pos_probe/README.md): Standalone zero-dependency macOS APFS positioned-write C probe (`M5.3`, `renameatx_np(RENAME_EXCL)`). **DEFERRED** pending Apple Silicon APFS `K=4 >= 1.30×` validation and explicit owner approval for hidden `.tmp` leftovers on `SIGKILL`.
 
 ## Testing, CI & Fuzzing
 
