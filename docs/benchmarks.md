@@ -437,6 +437,24 @@ Parallel positioned writes (`UZPX0001` unchanged via dedicated `tail_out_offset`
 | **`2C-2`** | `zstd-multiframe-huge` (`--max-mem 32M` / `64M`) | Windows `ReFS` | 204.5 / 162.9 ms | **111.8 / 112.9 ms** | **+45.3% (1.83×) / +30.7% (1.44×)** | **PASS** — `zstd-multi` (`+1.23%`) & NTFS `C:\` (`+23.0%` med) non-regressing |
 | **`2C-2`** | `zstd-multiframe-huge` (`16T` / `32M`) & `zstd-multi` | Linux `ext4` | 121.6 / 134.7 / 59.5 ms | 123.1 / 137.0 / 64.0 ms | −1.2% / −1.8% / FLAT | **PASS** — Linux stays on L2-local coupled `pwrite` (`8.4 GiB/s`), zero regression |
 
+## Plan v3 — Wave 3 (`3A`, `3B`, `3C`)
+
+Runtime-dispatched BMI2 hot Deflate decoder/scanner, `4 MiB` unhinted L3 chunk cap, OS/codec-sliced mutually exclusive streaming buffer reuse, and global LFH-ordered `-t` small-entry verification:
+
+| Sub-Wave | Target Workload / Mode | OS / FS | Baseline | Wave 3 | Delta | Verdict & Mechanism |
+|---|---|---|---:|---:|---:|---|
+| **`3A-1`** (`a5e3058`) | `single-huge-real` `-t` / extract | Linux `ext4` | 185.9 / 469.4 ms | **171.3 / 433.6 ms** | **+7.8% / +7.6%** | **PASS** — BMI2 `210+82` insns, `0` leaked; `find_cpu_ms` `−72%`, CPU `−4.9% / −3.4%` |
+| **`3A-1`** | `single-huge` / `uneven-binary-512m` / `sync-flush-binary-512m` `-t` | Linux `ext4` | 285.2 / 151.5 / 162.3 ms | **270.2 / 147.4 / 161.7 ms** | **+5.2% / +2.7% / +0.4%** | **PASS** — `find_cpu_ms` `−36%` to `−54%`; Windows `find_cpu_ms` `−17%` to `−78%` |
+| **`3A-2`** (`a5e3058`) | `sync-flush-binary-512m` `-t` / extract | Windows `ReFS` | 147.9 / 233.7 ms | **110.0 / 192.3 ms** | **+25.7% (1.34×) / +17.7% (1.22×)** | **PASS** — `4 MiB` L3 chunk cap (`high_ratio_verify` keeps `16 MiB`); `0` recoveries |
+| **`3A-2`** | `single-huge-real` / `uneven-binary-512m` extract | Windows `ReFS` | 288.5 / 199.5 ms | **246.2 / 175.3 ms** | **+14.7% (1.17×) / +12.1% (1.14×)** | **PASS** — `single-huge-real -t` `+4.4%`, `192M` cliff `+1.7%` FLAT |
+| **`3A-2`** | `sync-flush-binary-512m` `-t` / extract, `single-comp-30m -t` | Linux `ext4` | 149.3 / 297.0 / 42.5 ms | **121.3 / 238.4 / 34.9 ms** | **+18.8% / +19.7% / +18.0%** | **PASS** — `single-huge-real -t` `n=25` `−0.4%` FLAT (`p95`/`max` better, CPU `−14.1%`) |
+| **`3B`** (`7a0d59d`) | `stored-large` extract / `-t` / `--max-mem 32M` | Windows `ReFS` | 114.0 / 62.9 / 106.6 ms | **104.4 / 57.0 / 96.3 ms** | **+8.4% / +9.4% / +9.7%** | **PASS** — `small_comp`/`small_out` reuse (`−128 KiB/worker`, `−512` faults) + `lfh_cache_len=0` |
+| **`3B`** | `large-multi -t` / `real-bins-1m-16m` ext & `-t` | Windows `ReFS` | 19.6 / 151.0 / 114.6 ms | **17.8 / 139.6 / 107.0 ms** | **+9.4% / +7.6% / +6.6%** | **PASS** — `zstd-multi` `32M` `−0.4%` FLAT (`64 KiB` slice) |
+| **`3B`** | `real-bins-1m-16m` / `large-multi` extract (`32M`) | Linux `ext4` | 143.6 / 59.0 (65.9) ms | **127.1 / 53.9 (54.8) ms** | **+11.5% / +8.8% (+16.8%)** | **PASS** — OS/codec slicing cut `stored-large` `pf` `−32%` & `zstd-multi` CPU `−4.4%` |
+| **`3C`** | `small-nested` / `many-dirs` / `mixed-tree` `-t` | Windows | 125.1 / 44.8 / 21.7 ms | **36.4 / 31.1 / 16.8 ms** | **+70.9% (3.44×) / +30.7% (1.44×) / +22.6%** | **PASS** — global LFH queue + `256 KiB` LPT split; `0.016` read calls/file (`small-nested` CPU `3×` lower) |
+| **`3C`** | `small-nested` / `many-dirs` `-t -j 1` | Windows | 237.0 / 132.2 ms | **148.4 / 97.0 ms** | **+37.4% (1.60×) / +26.7% (1.36×)** | **PASS** — **`0.004` / `0.003` read calls/file** (~250×–366× coalescing!) |
+| **`3C`** | `small-nested` / `many-dirs` `-t` (`-j 1`) | Linux `ext4` | 32.1 / 26.4 (155.4 / 100.5) ms | **29.7 / 24.1 (134.8 / 87.4) ms** | **+7.3% / +8.8% (+13.2% / +13.1%)** | **PASS** — `0.016` (`0.003–0.004` `-j 1`) read calls/file; `dir-ordered-tree` & core controls FLAT (`mixed-tree` `11.9→12.9 ms`) |
+
 ## Archived Raw JSON Index
 
 | File | Timestamp (UTC) | Scope |
@@ -514,6 +532,29 @@ Parallel positioned writes (`UZPX0001` unchanged via dedicated `tail_out_offset`
 | [`wave2c2-zstd-ntfs-win.json`](./benchmarks/wave2c2-zstd-ntfs-win.json) | `2026-12-31` | Wave `2C-2` Windows `NTFS` (`C:\`) `zstd-multiframe-huge` non-regression check |
 | [`wave2c2-zstd-linux.json`](./benchmarks/wave2c2-zstd-linux.json) | `2026-12-31` | Wave `2C-2` Linux `ext4` `16T` `zstd-multiframe-huge` & `zstd-multi` non-regression check |
 | [`wave2c2-zstd-mem32m-linux.json`](./benchmarks/wave2c2-zstd-mem32m-linux.json) | `2026-12-31` | Wave `2C-2` Linux `ext4` tight `--max-mem 32M` non-regression check |
+| [`wave3a-bmi2-verify-win.json`](./benchmarks/wave3a-bmi2-verify-win.json) | `2026-12-31` | Wave `3A-1` BMI2 vs baseline `-t` A/B gate (Windows) |
+| [`wave3a-bmi2-extract-win.json`](./benchmarks/wave3a-bmi2-extract-win.json) | `2026-12-31` | Wave `3A-1` BMI2 vs baseline extract A/B gate (Windows `ReFS`) |
+| [`wave3a-bmi2-verify-linux.json`](./benchmarks/wave3a-bmi2-verify-linux.json) | `2026-12-31` | Wave `3A-1` BMI2 vs baseline `-t` A/B gate (Linux `ext4`) |
+| [`wave3a-bmi2-extract-linux.json`](./benchmarks/wave3a-bmi2-extract-linux.json) | `2026-12-31` | Wave `3A-1` BMI2 vs baseline extract A/B gate (Linux `ext4`) |
+| [`wave3a-l3cap-verify-win.json`](./benchmarks/wave3a-l3cap-verify-win.json) | `2026-12-31` | Wave `3A-2` `4 MiB` L3 chunk cap `-t` gate (Windows) |
+| [`wave3a-l3cap-extract-win.json`](./benchmarks/wave3a-l3cap-extract-win.json) | `2026-12-31` | Wave `3A-2` `4 MiB` L3 chunk cap extract gate (Windows `ReFS`) |
+| [`wave3a-l3cap-192m-win.json`](./benchmarks/wave3a-l3cap-192m-win.json) | `2026-12-31` | Wave `3A-2` `--max-mem 192M` cliff control (Windows) |
+| [`wave3a-l3cap-verify-linux.json`](./benchmarks/wave3a-l3cap-verify-linux.json) | `2026-12-31` | Wave `3A-2` `4 MiB` L3 chunk cap `-t` gate (Linux `ext4`) |
+| [`wave3a-l3cap-extract-linux.json`](./benchmarks/wave3a-l3cap-extract-linux.json) | `2026-12-31` | Wave `3A-2` `4 MiB` L3 chunk cap extract gate (Linux `ext4`) |
+| [`wave3a-l3cap-192m-linux.json`](./benchmarks/wave3a-l3cap-192m-linux.json) | `2026-12-31` | Wave `3A-2` `--max-mem 192M` cliff control (Linux `ext4`) |
+| [`wave3a-l3cap-shr-verify-linux.json`](./benchmarks/wave3a-l3cap-shr-verify-linux.json) | `2026-12-31` | Wave `3A-2` `single-huge-real -t` `n=25` confirmation (Linux `ext4`) |
+| [`wave3b-extract-win.json`](./benchmarks/wave3b-extract-win.json) | `2026-12-31` | Wave `3B` OS/codec-sliced streaming reuse extract gate (Windows `ReFS`) |
+| [`wave3b-verify-win.json`](./benchmarks/wave3b-verify-win.json) | `2026-12-31` | Wave `3B` OS/codec-sliced streaming reuse `-t` gate (Windows) |
+| [`wave3b-mem32m-win.json`](./benchmarks/wave3b-mem32m-win.json) | `2026-12-31` | Wave `3B` tight `--max-mem 32M` extract gate (Windows `ReFS`) |
+| [`wave3b-extract-linux.json`](./benchmarks/wave3b-extract-linux.json) | `2026-12-31` | Wave `3B` OS/codec-sliced streaming reuse extract gate (Linux `ext4`) |
+| [`wave3b-verify-linux.json`](./benchmarks/wave3b-verify-linux.json) | `2026-12-31` | Wave `3B` OS/codec-sliced streaming reuse `-t` gate (Linux `ext4`) |
+| [`wave3b-mem32m-linux.json`](./benchmarks/wave3b-mem32m-linux.json) | `2026-12-31` | Wave `3B` tight `--max-mem 32M` extract gate (Linux `ext4`) |
+| [`wave3c-verify-win.json`](./benchmarks/wave3c-verify-win.json) | `2026-12-31` | Wave `3C` global LFH-ordered `-t` gate + `read_calls` telemetry (Windows) |
+| [`wave3c-j1-verify-win.json`](./benchmarks/wave3c-j1-verify-win.json) | `2026-12-31` | Wave `3C` `-j 1 -t` cross-directory coalescing gate (Windows) |
+| [`wave3c-extract-control-win.json`](./benchmarks/wave3c-extract-control-win.json) | `2026-12-31` | Wave `3C` extract non-regression control (Windows `ReFS`) |
+| [`wave3c-verify-linux.json`](./benchmarks/wave3c-verify-linux.json) | `2026-12-31` | Wave `3C` global LFH-ordered `-t` gate + `read_calls` telemetry (Linux `ext4`) |
+| [`wave3c-j1-verify-linux.json`](./benchmarks/wave3c-j1-verify-linux.json) | `2026-12-31` | Wave `3C` `-j 1 -t` cross-directory coalescing gate (Linux `ext4`) |
+| [`wave3c-extract-control-linux.json`](./benchmarks/wave3c-extract-control-linux.json) | `2026-12-31` | Wave `3C` extract non-regression control (Linux `ext4`) |
 
 ## Reproducing
 

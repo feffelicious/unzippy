@@ -78,6 +78,7 @@ impl ArchiveFile {
         apply_macos_read_hints(&f, self.len);
         Ok(ArchiveReader {
             file: f,
+            read_calls: std::sync::atomic::AtomicU64::new(0),
             #[cfg(target_os = "macos")]
             archive_len: self.len,
         })
@@ -90,19 +91,29 @@ impl ArchiveFile {
 
 pub struct ArchiveReader {
     file: File,
+    read_calls: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     archive_len: u64,
 }
 
 impl ArchiveReader {
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         maybe_macos_rdadvise_next(&self.file, self.archive_len, offset, buf.len());
         pread_exact(&self.file, offset, buf)
     }
 
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         pread(&self.file, offset, buf)
+    }
+
+    #[inline]
+    pub fn read_calls(&self) -> u64 {
+        self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

@@ -759,6 +759,7 @@ pub struct ExtractStats {
     pub peak_pool_retained: usize,
     pub peak_index_bytes: usize,
     pub dos_time_os_calls: u64,
+    pub read_calls: u64,
     pub dir_active_peak: usize,
     pub workers_used: usize,
     pub seek_hint_chunks_verified: usize,
@@ -1081,6 +1082,7 @@ pub fn run(
         max_dirs: opts.max_dirs,
         max_output: opts.max_output,
         resolve_times: !opts.verify_only && opts.restore_times,
+        verify_only: opts.verify_only,
     };
     let plan = build_plan(&index, &limits)?;
     drop(index);
@@ -1230,13 +1232,8 @@ pub fn run(
     };
 
     // M1.3 + M1.4: Conditional headroom + deterministic 4-step launch allocation.
-    let other_small_count: usize = plan.dir_queues.iter().map(|q| q.len()).sum();
-    let other_small_bytes: u64 = plan
-        .dir_queues
-        .iter()
-        .flat_map(|q| q.iter())
-        .map(|&i| plan.entries[i].uncomp_size)
-        .sum();
+    let other_small_count = plan.small_entry_count();
+    let other_small_bytes = plan.small_entry_bytes();
     let has_non_huge_pool_users = other_small_count > 0
         || plan
             .large_queue
@@ -1390,23 +1387,8 @@ pub fn run(
                 p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
             }
         }
-        for (d, q) in plan.dir_queues.iter().enumerate() {
-            if q.is_empty() {
-                continue;
-            }
-            let anchored = match dest_fs.as_ref() {
-                Some(fs) => match fs.open_dir_ref(&plan.dirs, d as u32) {
-                    Ok(a) => Some(a),
-                    Err(e) => {
-                        if let Some(ip) = inline_prog.take() {
-                            ip.finish();
-                        }
-                        return Err(e);
-                    }
-                },
-                None => None,
-            };
-            let dir_h = anchored.as_ref().map(|a| a.raw());
+        if opts.verify_only {
+            let q = &plan.global_small_queue;
             for pos in 0..q.len() {
                 if cancel.load(Ordering::Relaxed) {
                     if let Some(ip) = inline_prog.take() {
@@ -1421,10 +1403,10 @@ pub fn run(
                     &archive,
                     &plan,
                     &plan.entries[idx],
-                    dest_fs.as_ref(),
-                    dir_h,
                     None,
-                    base_allow_overlap,
+                    None,
+                    None,
+                    false,
                     0,
                     0,
                     None,
@@ -1449,6 +1431,67 @@ pub fn run(
                     p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
                 }
             }
+        } else {
+            for (d, q) in plan.dir_queues.iter().enumerate() {
+                if q.is_empty() {
+                    continue;
+                }
+                let anchored = match dest_fs.as_ref() {
+                    Some(fs) => match fs.open_dir_ref(&plan.dirs, d as u32) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            if let Some(ip) = inline_prog.take() {
+                                ip.finish();
+                            }
+                            return Err(e);
+                        }
+                    },
+                    None => None,
+                };
+                let dir_h = anchored.as_ref().map(|a| a.raw());
+                for pos in 0..q.len() {
+                    if cancel.load(Ordering::Relaxed) {
+                        if let Some(ip) = inline_prog.take() {
+                            ip.finish();
+                        }
+                        return Err(UnzippyError::runtime("cancelled"));
+                    }
+                    prefetch_lfh_run(&plan, q, pos, q.len(), &mut ws);
+                    let idx = q[pos];
+                    let prev_bytes = ws.bytes_done;
+                    let res = process_entry(
+                        &archive,
+                        &plan,
+                        &plan.entries[idx],
+                        dest_fs.as_ref(),
+                        dir_h,
+                        None,
+                        base_allow_overlap,
+                        0,
+                        0,
+                        None,
+                        None,
+                        opts,
+                        &pool,
+                        &cancel,
+                        live_progress.as_deref(),
+                        inline_prog.as_mut(),
+                        &mut ws,
+                    );
+                    if let Err(e) = res {
+                        if let Some(ip) = inline_prog.take() {
+                            ip.finish();
+                        }
+                        return Err(e);
+                    }
+                    if let Some(p) = live_progress.as_deref()
+                        && ws.bytes_done > prev_bytes
+                        && plan.entries[idx].uncomp_size <= opts.whole_buffer_cap as u64
+                    {
+                        p.fetch_add(ws.bytes_done - prev_bytes, Ordering::Relaxed);
+                    }
+                }
+            }
         }
         if let Some(ip) = inline_prog.take() {
             ip.finish();
@@ -1458,6 +1501,7 @@ pub fn run(
         stats.bytes = ws.bytes_done;
         stats.whole_buffer_entries = ws.whole_count;
         stats.streaming_entries = ws.stream_count;
+        stats.read_calls = ws.reader.read_calls();
         stats.seek_hint_chunks_verified = ws.seek_hint_chunks_verified;
         stats.seek_hint_rejected = ws.seek_hint_rejected;
         stats.dir_active_peak = usize::from(ws.files_done > 0);
@@ -1467,6 +1511,8 @@ pub fn run(
     } else {
         let num_dirs = plan.dir_queues.len();
         let large_cursor = AtomicUsize::new(0);
+        let global_small_cursor = AtomicUsize::new(0);
+        let verify_batch = (plan.global_small_queue.len() / (workers * 2)).clamp(16, 64);
         let next_unclaimed_dir = AtomicUsize::new(0);
         let dir_cursors: Vec<AtomicUsize> = (0..num_dirs).map(|_| AtomicUsize::new(0)).collect();
         // M1.5: `-t` verification writes zero files, so DirBatch / DirOpenGate provide
@@ -1522,6 +1568,7 @@ pub fn run(
             bytes: u64,
             whole: usize,
             stream: usize,
+            read_calls: u64,
             par_workers: usize,
             hint_verified: usize,
             hint_rejected: bool,
@@ -1538,6 +1585,7 @@ pub fn run(
                     let cancel_ref = &cancel;
                     let progress_ref = live_progress.as_deref();
                     let large_cur_ref = &large_cursor;
+                    let global_small_cur_ref = &global_small_cursor;
                     let next_dir_ref = &next_unclaimed_dir;
                     let dir_curs_ref = &dir_cursors;
                     let dir_gates_ref = &dir_gates;
@@ -1602,6 +1650,69 @@ pub fn run(
                                 break;
                             }
                         }
+
+                    // Wave 3C: In `-t` verify mode, drain one global LFH-ordered small/dir queue
+                    // across all directories for maximum cross-directory multi-LFH coalescing.
+                    if opts.verify_only {
+                        let q = &plan_ref.global_small_queue;
+                        let mut failed_verify = false;
+                        loop {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let start_pos =
+                                global_small_cur_ref.fetch_add(verify_batch, Ordering::Relaxed);
+                            if start_pos >= q.len() {
+                                break;
+                            }
+                            let end_pos = (start_pos + verify_batch).min(q.len());
+                            for pos in start_pos..end_pos {
+                                if cancel_ref.load(Ordering::Relaxed) {
+                                    failed_verify = true;
+                                    break;
+                                }
+                                prefetch_lfh_run(plan_ref, q, pos, end_pos, &mut ws);
+                                let entry = &plan_ref.entries[q[pos]];
+                                if let Err(e) = process_entry(
+                                    archive_ref,
+                                    plan_ref,
+                                    entry,
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                    0,
+                                    0,
+                                    None,
+                                    None,
+                                    opts,
+                                    pool_ref,
+                                    cancel_ref,
+                                    progress_ref,
+                                    None,
+                                    &mut ws,
+                                ) {
+                                    err_cb(e);
+                                    failed_verify = true;
+                                    break;
+                                }
+                            }
+                            if failed_verify {
+                                break;
+                            }
+                        }
+                        return WorkerOutcome {
+                            files: ws.files_done,
+                            dirs: ws.dirs_done,
+                            bytes: ws.bytes_done,
+                            whole: ws.whole_count,
+                            stream: ws.stream_count,
+                            read_calls: ws.reader.read_calls(),
+                            par_workers: ws.par_workers_used,
+                            hint_verified: ws.seek_hint_chunks_verified,
+                            hint_rejected: ws.seek_hint_rejected,
+                        };
+                    }
 
                     // Phase B: Claim unclaimed directories first (high locality, low contention).
                     // Hold one anchored parent directory handle across the directory batch and
@@ -1819,6 +1930,7 @@ pub fn run(
                         bytes: ws.bytes_done,
                         whole: ws.whole_count,
                         stream: ws.stream_count,
+                        read_calls: ws.reader.read_calls(),
                         par_workers: ws.par_workers_used,
                         hint_verified: ws.seek_hint_chunks_verified,
                         hint_rejected: ws.seek_hint_rejected,
@@ -1841,6 +1953,7 @@ pub fn run(
             stats.bytes += w.bytes;
             stats.whole_buffer_entries += w.whole;
             stats.streaming_entries += w.stream;
+            stats.read_calls += w.read_calls;
             stats.seek_hint_chunks_verified += w.hint_verified;
             stats.seek_hint_rejected |= w.hint_rejected;
             if w.par_workers > stats.workers_used {

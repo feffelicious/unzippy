@@ -13,6 +13,10 @@ pub const MAX_NORMALIZED_PATH_BYTES: usize = 4096;
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 pub const DEFAULT_MAX_DIRS: usize = 262_144;
 pub const LARGE_ENTRY_THRESHOLD: u64 = 4 * 1024 * 1024;
+/// In `-t` verify mode (`global_small_queue`), route medium entries (`> 256 KiB`) into the
+/// LPT-sorted `large_queue` so clustered medium files never create a batch tail straggler,
+/// while pure small files (`<= 256 KiB`) coalesce maximally across directories.
+pub const VERIFY_LARGE_ENTRY_THRESHOLD: u64 = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PlanLimits {
@@ -22,6 +26,9 @@ pub struct PlanLimits {
     pub max_output: Option<u64>,
     /// Whether file DOS timestamps must be converted to local `SystemTime` (false in `-t` / `--no-times`).
     pub resolve_times: bool,
+    /// Wave 3C: When verifying (`-t`), build one global LFH-ordered small-entry queue across
+    /// directories instead of per-directory queues (retaining `large_queue` LPT scheduling).
+    pub verify_only: bool,
 }
 
 /// Compact directory trie node: NEVER stores full concatenated path strings.
@@ -58,11 +65,39 @@ pub struct ExtractionPlan {
     pub entries: Vec<PlannedEntry>,
     /// Indices into `entries` for large files (> 4 MiB), sorted descending by `uncomp_size`.
     pub large_queue: Vec<usize>,
-    /// Per-directory queues (`dir_queues[dir_id]`), ordered by `lfh_offset`.
+    /// Per-directory queues (`dir_queues[dir_id]`), ordered by `lfh_offset` (extract mode).
     pub dir_queues: Vec<Vec<usize>>,
+    /// Global LFH-ordered small/dir queue populated only in `-t` verify mode (Wave 3C).
+    pub global_small_queue: Vec<usize>,
+    pub verify_only: bool,
     pub total_files: usize,
     pub total_uncomp_bytes: u64,
     pub planner_bytes: usize,
+}
+
+impl ExtractionPlan {
+    pub fn small_entry_count(&self) -> usize {
+        if self.verify_only {
+            self.global_small_queue.len()
+        } else {
+            self.dir_queues.iter().map(|q| q.len()).sum()
+        }
+    }
+
+    pub fn small_entry_bytes(&self) -> u64 {
+        if self.verify_only {
+            self.global_small_queue
+                .iter()
+                .map(|&i| self.entries[i].uncomp_size)
+                .sum()
+        } else {
+            self.dir_queues
+                .iter()
+                .flat_map(|q| q.iter())
+                .map(|&i| self.entries[i].uncomp_size)
+                .sum()
+        }
+    }
 }
 
 struct BudgetTracker {
@@ -427,27 +462,44 @@ pub fn build_plan(index: &ArchiveIndex, limits: &PlanLimits) -> Result<Extractio
         entries[cur].next_lfh_offset = next_off;
     }
 
-    // Build two-level work queues: LPT large queue + per-directory slices ordered by LFH offset.
+    // Build two-level work queues: LPT large queue + either one global LFH-ordered small queue
+    // (`-t`, Wave 3C) or per-directory slices ordered by LFH offset (extract mode).
     let mut large_queue = Vec::new();
-    let mut dir_queues = vec![Vec::new(); dirs.len()];
-    budget.charge(dirs.len().saturating_mul(std::mem::size_of::<Vec<usize>>()))?;
-    for (idx, e) in entries.iter().enumerate() {
-        if !e.is_dir && e.uncomp_size > LARGE_ENTRY_THRESHOLD {
-            large_queue.push(idx);
-        } else {
-            dir_queues[e.parent_dir as usize].push(idx);
+    let (dir_queues, global_small_queue) = if limits.verify_only {
+        let mut gsq = Vec::with_capacity(entries.len());
+        for &idx in &order {
+            let e = &entries[idx];
+            if !e.is_dir && e.uncomp_size > VERIFY_LARGE_ENTRY_THRESHOLD {
+                large_queue.push(idx);
+            } else {
+                gsq.push(idx);
+            }
         }
-    }
+        (Vec::new(), gsq)
+    } else {
+        let mut dqs = vec![Vec::new(); dirs.len()];
+        budget.charge(dirs.len().saturating_mul(std::mem::size_of::<Vec<usize>>()))?;
+        for (idx, e) in entries.iter().enumerate() {
+            if !e.is_dir && e.uncomp_size > LARGE_ENTRY_THRESHOLD {
+                large_queue.push(idx);
+            } else {
+                dqs[e.parent_dir as usize].push(idx);
+            }
+        }
+        for q in &mut dqs {
+            q.sort_unstable_by_key(|&i| entries[i].lfh_offset);
+        }
+        (dqs, Vec::new())
+    };
     large_queue.sort_unstable_by(|&a, &b| entries[b].uncomp_size.cmp(&entries[a].uncomp_size));
-    for q in &mut dir_queues {
-        q.sort_unstable_by_key(|&i| entries[i].lfh_offset);
-    }
 
     Ok(ExtractionPlan {
         dirs,
         entries,
         large_queue,
         dir_queues,
+        global_small_queue,
+        verify_only: limits.verify_only,
         total_files,
         total_uncomp_bytes,
         planner_bytes: budget.used,
@@ -610,16 +662,28 @@ pub fn filter_plan(plan: ExtractionPlan, patterns: &[String]) -> ExtractionPlan 
     let mut total_files = 0usize;
     let mut total_uncomp_bytes = 0u64;
     let mut large_queue = Vec::new();
-    let mut dir_queues = vec![Vec::new(); new_dirs.len()];
+    let mut dir_queues = if plan.verify_only {
+        Vec::new()
+    } else {
+        vec![Vec::new(); new_dirs.len()]
+    };
+    let mut global_small_queue = Vec::new();
 
+    let large_threshold = if plan.verify_only {
+        VERIFY_LARGE_ENTRY_THRESHOLD
+    } else {
+        LARGE_ENTRY_THRESHOLD
+    };
     for (idx, entry) in kept_entries.iter_mut().enumerate() {
         entry.parent_dir = old_to_new[entry.parent_dir as usize];
         if !entry.is_dir {
             total_files += 1;
             total_uncomp_bytes = total_uncomp_bytes.saturating_add(entry.uncomp_size);
         }
-        if !entry.is_dir && entry.uncomp_size > LARGE_ENTRY_THRESHOLD {
+        if !entry.is_dir && entry.uncomp_size > large_threshold {
             large_queue.push(idx);
+        } else if plan.verify_only {
+            global_small_queue.push(idx);
         } else {
             dir_queues[entry.parent_dir as usize].push(idx);
         }
@@ -627,8 +691,12 @@ pub fn filter_plan(plan: ExtractionPlan, patterns: &[String]) -> ExtractionPlan 
     large_queue.sort_unstable_by(|&a, &b| {
         kept_entries[b].uncomp_size.cmp(&kept_entries[a].uncomp_size)
     });
-    for q in &mut dir_queues {
-        q.sort_unstable_by_key(|&i| kept_entries[i].lfh_offset);
+    if plan.verify_only {
+        global_small_queue.sort_unstable_by_key(|&i| kept_entries[i].lfh_offset);
+    } else {
+        for q in &mut dir_queues {
+            q.sort_unstable_by_key(|&i| kept_entries[i].lfh_offset);
+        }
     }
 
     ExtractionPlan {
@@ -636,6 +704,8 @@ pub fn filter_plan(plan: ExtractionPlan, patterns: &[String]) -> ExtractionPlan 
         entries: kept_entries,
         large_queue,
         dir_queues,
+        global_small_queue,
+        verify_only: plan.verify_only,
         total_files,
         total_uncomp_bytes,
         planner_bytes: plan.planner_bytes,

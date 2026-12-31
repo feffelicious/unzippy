@@ -873,6 +873,7 @@ fn fuzz_parse_plan_seeds_no_panic() {
         max_dirs: DEFAULT_MAX_DIRS,
         max_output: Some(64 * 1024 * 1024),
         resolve_times: true,
+        verify_only: false,
     };
     for seed in &seeds {
         let Ok(index) = parse_index_from_slice(seed, 4 * 1024 * 1024) else {
@@ -2401,6 +2402,165 @@ fn wave3b_streaming_reuse_invalidates_coalesced_lfh_cache() {
         assert_eq!(st_t.whole_buffer_entries, 2, "{label} -t whole");
         assert_eq!(st_t.streaming_entries, 1, "{label} -t stream");
     }
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn wave3c_global_lfh_verify_coalesces_cross_directory_interleaved_and_filtered() {
+    let td = temp_dir("wave3c_global_lfh_verify");
+    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut specs: Vec<ZipEntrySpec<'_>> = Vec::new();
+
+    // 200 tiny Deflate files interleaved round-robin across 20 directories.
+    for f in 0..10usize {
+        for d in 0..20usize {
+            let name = format!("d{d:02}/f{f}.txt");
+            let body = format!("payload-{d}-{f}-{}", "xyz".repeat(8)).into_bytes();
+            owned.push((name, body));
+        }
+    }
+    let big1_body = vec![0x33u8; 5 * 1024 * 1024]; // > LARGE_ENTRY_THRESHOLD (4 MiB)
+    let big2_body = vec![0x77u8; 5 * 1024 * 1024];
+
+    for (name, body) in &owned {
+        specs.push(ZipEntrySpec {
+            name: name.as_bytes(),
+            flags: 0x0800,
+            method: 8,
+            crc: crc32(body),
+            comp: deflate_raw(body),
+            uncomp_size: body.len() as u64,
+            lfh_extra: Vec::new(),
+            cd_extra: Vec::new(),
+            creator_os: 0,
+            ext_attrs: 0,
+            disk_start: 0,
+            lfh_sig: 0x0403_4B50,
+            cd_sig: 0x0201_4B50,
+            lfh_method_override: None,
+            lfh_flags_override: None,
+        });
+    }
+    specs.push(ZipEntrySpec {
+        name: b"empty_dir/",
+        flags: 0x0800,
+        method: 0,
+        crc: 0,
+        comp: Vec::new(),
+        uncomp_size: 0,
+        lfh_extra: Vec::new(),
+        cd_extra: Vec::new(),
+        creator_os: 3,
+        ext_attrs: 0o040755 << 16,
+        disk_start: 0,
+        lfh_sig: 0x0403_4B50,
+        cd_sig: 0x0201_4B50,
+        lfh_method_override: None,
+        lfh_flags_override: None,
+    });
+    for (name, body) in [(b"big1.bin".as_slice(), &big1_body), (b"big2.bin".as_slice(), &big2_body)]
+    {
+        specs.push(ZipEntrySpec {
+            name,
+            flags: 0x0800,
+            method: 8,
+            crc: crc32(body),
+            comp: deflate_raw(body),
+            uncomp_size: body.len() as u64,
+            lfh_extra: Vec::new(),
+            cd_extra: Vec::new(),
+            creator_os: 0,
+            ext_attrs: 0,
+            disk_start: 0,
+            lfh_sig: 0x0403_4B50,
+            cd_sig: 0x0201_4B50,
+            lfh_method_override: None,
+            lfh_flags_override: None,
+        });
+    }
+
+    let zpath = td.join("interleaved.zip");
+    fs::write(&zpath, build_zip(&specs, b"")).unwrap();
+
+    // 1) `-j 1 -t` MUST coalesce across directories (< 30 read_calls vs > 200 without coalescing).
+    let st_j1 = run(
+        &zpath,
+        &td.join("unused"),
+        &ExtractOptions {
+            verify_only: true,
+            threads: Some(1),
+            progress: unzippy::extract::ProgressMode::Never,
+            ..ExtractOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_j1.files, 202);
+    assert_eq!(st_j1.dirs_validated, 1);
+    assert!(
+        st_j1.read_calls < 30,
+        "expected cross-directory coalescing with read_calls < 30, got {}",
+        st_j1.read_calls
+    );
+
+    // 2) `-j 4 -t` MUST also pass cleanly with coalesced reads.
+    let st_j4 = run(
+        &zpath,
+        &td.join("unused"),
+        &ExtractOptions {
+            verify_only: true,
+            threads: Some(4),
+            progress: unzippy::extract::ProgressMode::Never,
+            ..ExtractOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_j4.files, 202);
+    assert_eq!(st_j4.dirs_validated, 1);
+    assert!(
+        st_j4.read_calls < 30,
+        "expected parallel cross-directory coalescing with read_calls < 30, got {}",
+        st_j4.read_calls
+    );
+
+    // 3) Filtered `-t` (`d0*/`) verifies exact subset (dirs d00..d09 * 10 files = 100 files).
+    let st_filt = run(
+        &zpath,
+        &td.join("unused"),
+        &ExtractOptions {
+            verify_only: true,
+            threads: Some(4),
+            patterns: vec!["d0*/".to_owned()],
+            progress: unzippy::extract::ProgressMode::Never,
+            ..ExtractOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_filt.files, 100);
+    assert_eq!(st_filt.dirs_validated, 0);
+
+    // 4) Extract mode still extracts all 202 files identically.
+    let out = td.join("out");
+    let st_ext = run(
+        &zpath,
+        &out,
+        &ExtractOptions {
+            threads: Some(4),
+            progress: unzippy::extract::ProgressMode::Never,
+            ..ExtractOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(st_ext.files, 202);
+    for (name, body) in &owned {
+        assert_eq!(&fs::read(out.join(name)).unwrap(), body);
+    }
+    assert_eq!(fs::read(out.join("big1.bin")).unwrap(), big1_body);
+    assert_eq!(fs::read(out.join("big2.bin")).unwrap(), big2_body);
 
     let _ = fs::remove_dir_all(&td);
 }
